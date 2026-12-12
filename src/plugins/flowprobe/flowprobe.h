@@ -96,6 +96,13 @@ typedef struct
   timestamp_nsec_t flow_end;
   f64 last_updated;
   f64 last_exported;
+  /** Handle of the passive timer armed for this entry, or ~0 when none is
+   * armed.  Only the worker that owns this pool element arms, stops or
+   * clears it.  The wheel frees an expired slot before delivering the
+   * expiry, so a handle whose timer already fired names a free slot;
+   * flowprobe_expired_timer_callback clears the handle of every live entry
+   * it reports, before that entry is looked at again, which is what keeps a
+   * stop from reaching such a slot. */
   u32 passive_timer_handle;
   union
   {

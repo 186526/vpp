@@ -1116,6 +1116,11 @@ flowprobe_walker_process (vlib_main_t * vm,
   ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
   u32 cpu_index = os_get_thread_index ();
 
+  /*
+   * A flush owns the pools until it completes.  Nothing here drains the
+   * queue or advances the wheel, so this path has no new work to publish:
+   * keep the last hint and let the next walk update it.
+   */
   if (clib_atomic_load_acq_n (&fm->flush_in_progress))
     return 0;
 
