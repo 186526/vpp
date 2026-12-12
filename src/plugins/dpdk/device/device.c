@@ -489,10 +489,14 @@ dpdk_clear_hw_interface_counters (u32 instance)
 
   /* dpdk_update_counters() measures the next delta against the sample cached
    * in xd->stats, so seed both caches with the post-reset sample; leaving the
-   * pre-reset values there reports the next delta as a decrease and drops the
+   * pre-reset values there makes the next poll report a decrease and drop the
    * counters collected after the reset. rte_eth_stats_get() zeroes xd->stats
-   * before it can fail, so last_stats only follows a sample that succeeded.
-   * Counters collected between the reset and this sample are not credited. */
+   * before it can fail, so last_stats only follows a sample DPDK reported as
+   * successful. A failed reset leaves both caches untouched, so a PMD that
+   * cleared its counters before reporting the error loses up to one poll
+   * interval of credit and credits again afterwards, because
+   * dpdk_update_counters() replaces last_stats before it compares. Counters
+   * collected between the reset and this sample are not credited. */
   if (rte_eth_stats_reset (xd->port_id) == 0 && rte_eth_stats_get (xd->port_id, &xd->stats) == 0)
     clib_memcpy_fast (&xd->last_stats, &xd->stats, sizeof (xd->last_stats));
 }
