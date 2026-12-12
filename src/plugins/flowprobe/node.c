@@ -1166,6 +1166,16 @@ flowprobe_walker_process (vlib_main_t * vm,
      * prefix of the backlog forever. */
     consumed++;
 
+    /*
+     * Passive expiry is off, so nothing in the table has a timer of its
+     * own: this index is left over from a passive lifetime that ended
+     * before the parameters changed.  The pool element may already belong
+     * to a different flow, and its age cannot be compared against a zero
+     * interval without expiring it at once, so drop the reference.
+     */
+    if (fm->passive_timer == 0)
+      continue;
+
     if (pool_is_free_index (fm->pool_per_worker[cpu_index], *i))
       {
 	/* The entry was already removed, by a teardown or by an earlier
