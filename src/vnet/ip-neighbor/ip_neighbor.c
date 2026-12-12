@@ -105,6 +105,37 @@ vlib_simple_counter_main_t ip_neighbor_if_counters[N_IP_NEIGHBOR_IF_CTRS] = {
 /** Pool for All IP neighbors */
 static ip_neighbor_t *ip_neighbor_pool;
 
+/*
+ * The modules watching neighbour destruction. A destroy notifies them before
+ * the entry leaves the pool, so state they keep for the entry is dropped with
+ * the lifetime of the entry it describes rather than the address it was keyed
+ * on, which a later entry can reuse.
+ */
+static ip_neighbor_destroy_cb_t *ip_neighbor_destroy_listeners;
+
+void
+ip_neighbor_destroy_register (ip_neighbor_destroy_cb_t fn)
+{
+  ip_neighbor_destroy_cb_t *listener;
+
+  vec_foreach (listener, ip_neighbor_destroy_listeners)
+    {
+      if (*listener == fn)
+	return;
+    }
+
+  vec_add1 (ip_neighbor_destroy_listeners, fn);
+}
+
+static void
+ip_neighbor_destroy_notify (const ip_neighbor_t *ipn)
+{
+  ip_neighbor_destroy_cb_t *listener;
+
+  vec_foreach (listener, ip_neighbor_destroy_listeners)
+    (*listener) (&ipn->ipn_key->ipnk_ip, ipn->ipn_key->ipnk_sw_if_index);
+}
+
 /** protocol specific lists of time sorted neighbors */
 index_t ip_neighbor_list_head[N_AF];
 
@@ -701,6 +732,14 @@ ip_neighbor_destroy (ip_neighbor_t * ipn)
   IP_NEIGHBOR_DBG ("free: %U", format_ip_neighbor,
 		   vlib_time_now (vlib_get_main ()),
 		   ip_neighbor_get_index (ipn));
+
+  /*
+   * The entry's own lifetime ends here, and so does anything a module keeps
+   * for it. The notification runs while the entry is still in the pool and
+   * its key is still allocated, so a listener reads the address and interface
+   * of the entry being destroyed rather than of one installed later.
+   */
+  ip_neighbor_destroy_notify (ipn);
 
   ip_neighbor_publish (ip_neighbor_get_index (ipn),
 		       IP_NEIGHBOR_EVENT_REMOVED);

@@ -22,6 +22,19 @@ __clib_export extern int ip_neighbor_add (const ip_address_t *ip, const mac_addr
 					  u32 *stats_index);
 __clib_export extern int ip_neighbor_del (const ip_address_t *ip, u32 sw_if_index);
 
+/**
+ * @brief Called on the main thread as a neighbour is destroyed, while it is
+ * still in the pool, with the address and interface it was keyed on.
+ *
+ * A module that keeps its own state for a neighbour registers here rather than
+ * holding that state past the entry: address and interface can name a later
+ * entry, so a record that outlived its entry would apply to one the module
+ * never wrote. The callback must not add, delete or walk neighbours.
+ */
+typedef void (*ip_neighbor_destroy_cb_t) (const ip_address_t *ip, u32 sw_if_index);
+
+__clib_export extern void ip_neighbor_destroy_register (ip_neighbor_destroy_cb_t fn);
+
 /* Main thread only. Look up a canonical IP on the exact interface. Both
  * outputs are required and are written only when the neighbor is found. */
 __clib_export extern bool ip_neighbor_lookup (const ip_address_t *ip, u32 sw_if_index,

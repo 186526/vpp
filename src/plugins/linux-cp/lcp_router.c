@@ -197,6 +197,12 @@ lcp_router_neigh_refuse (void)
  * may only correct an entry it installed itself. This records which those
  * are, and the link layer address the plugin wrote, so an entry an operator
  * reprogrammed in the meantime is left alone.
+ *
+ * A record lives exactly as long as the entry it describes. The neighbour
+ * module tells its listeners as an entry is destroyed, so a delete in VPP,
+ * a correction and an interface flush all drop the record with the entry,
+ * and an entry later installed at the same address is not read as the one
+ * the record was made for.
  */
 typedef struct
 {
@@ -257,6 +263,12 @@ lcp_router_neigh_static_record (const ip_address_t *ip, u32 sw_if_index, const m
  * plugin wrote and adds the dynamic one the kernel reported, so the entry is
  * no longer static and the record goes with the ownership. A delete of the
  * entry, or of its interface, ends the ownership the same way.
+ *
+ * The neighbour module's destroy notification is the primary caller: it runs
+ * wherever an entry is destroyed, including a delete an operator makes in
+ * VPP while the kernel holds a record for the address, which no netlink
+ * message reports. The callers on the delete and add paths keep the record
+ * from outliving the entry by more than the step that removes one.
  */
 static void
 lcp_router_neigh_static_forget (const ip_address_t *ip, u32 sw_if_index)
@@ -268,6 +280,17 @@ lcp_router_neigh_static_forget (const ip_address_t *ip, u32 sw_if_index)
 
   lcp_router_neigh_static_key (&key, ip, sw_if_index);
   hash_unset_mem_free (&lcp_router_neigh_static_db, &key);
+}
+
+/*
+ * A neighbour was destroyed, so whatever the plugin recorded for it names no
+ * entry: a static entry installed later at the same address is someone
+ * else's, and the record must not make it the plugin's to correct or remove.
+ */
+static void
+lcp_router_neigh_static_destroy_cb (const ip_address_t *ip, u32 sw_if_index)
+{
+  lcp_router_neigh_static_forget (ip, sw_if_index);
 }
 
 /* The link layer address the plugin wrote for the entry at a key. */
@@ -1460,11 +1483,12 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
       rv = ip_neighbor_del (&nh, sw_if_index);
 
       /*
-       * Either result ends the plugin's ownership of the entry. A success
-       * removed it, and a missing entry is already gone: an operator deleted
-       * it in VPP, or the interface flush took it. A record left behind would
-       * make a fresh static entry an operator installs at the same key read as
-       * the plugin's to correct, on the next record or delete.
+       * The neighbour module's destroy notification has already dropped the
+       * record for an entry it removed. Dropping it here as well keeps the
+       * delete path independent of that notification: whether the entry was
+       * there or already gone, this delete leaves no ownership behind, and a
+       * fresh static entry an operator installs at the same key is not read
+       * as one the plugin wrote.
        */
       lcp_router_neigh_static_forget (&nh, sw_if_index);
 
@@ -3863,6 +3887,15 @@ lcp_router_init (vlib_main_t *vm)
   };
 
   lcp_itf_pair_register_vft (&lcp_router_interface_pair_vft);
+
+  /*
+   * The neighbour module destroys an entry from every path that removes one,
+   * including a delete an operator makes in VPP and the interface flush, and
+   * none of those comes back through netlink. The ownership record for a
+   * static neighbour therefore follows the entry's lifetime rather than the
+   * address it was keyed on, which a later entry can reuse.
+   */
+  ip_neighbor_destroy_register (lcp_router_neigh_static_destroy_cb);
 
   VNET_SW_INTERFACE_TABLE_BIND_V4_CB (lcp_router_table_bind_v4);
   VNET_SW_INTERFACE_TABLE_BIND_V6_CB (lcp_router_table_bind_v6);

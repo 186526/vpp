@@ -235,13 +235,25 @@ drops it otherwise: an operator has reprogrammed the entry since, and
 the record would otherwise let a later record or delete destroy the
 entry the operator wrote.
 
-A delete ends the plugin's ownership of an entry whatever the module
-answers. ``ip_neighbor_del()`` removes the entry on success and reports
-``VNET_API_ERROR_NO_SUCH_ENTRY`` when it is already gone, removed by an
-operator in VPP or by an interface flush, and either result proves the
-entry the record names no longer exists. The record is dropped in both
-cases, so a static entry an operator later installs at the same address
-is not mistaken for one the plugin wrote.
+An ownership record lives exactly as long as the entry it was made for.
+The neighbour module notifies its listeners as it destroys an entry, and
+the plugin drops the record for that entry then, so no record outlives
+the entry it describes. That covers every path that destroys one,
+including the paths no netlink message reports: an operator who deletes
+the entry in VPP, and an interface flush. An entry later installed at
+the same address and interface, whether by an operator or by the
+kernel, is a different entry, and the plugin treats it as one it never
+wrote until a record of its own installs it. Keying ownership on the
+address and interface alone would let the record of a removed entry
+apply to the entry that replaced it.
+
+A delete the kernel reports also ends the plugin's ownership whatever
+the module answers. ``ip_neighbor_del()`` removes the entry on success
+and reports ``VNET_API_ERROR_NO_SUCH_ENTRY`` when it is already gone,
+removed by an operator in VPP or by an interface flush, and either
+result proves the entry the record names no longer exists. Dropping the
+record for both answers keeps a static entry an operator later installs
+at the same address from being mistaken for one the plugin wrote.
 
 Refusals are counted, whether or not the plugin can correct them. Three
 cumulative counters are kept for the lifetime of the process, and
