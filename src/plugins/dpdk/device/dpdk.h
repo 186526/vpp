@@ -158,6 +158,53 @@ typedef union
 
 STATIC_ASSERT_SIZEOF (dpdk_port_conf_t, 24);
 
+/*
+ * Whether a queue setup call accepts the requested descriptor count, matching
+ * the check in rte_eth_rx_queue_setup() and rte_eth_tx_queue_setup(). Used to
+ * test a value before it is narrowed to the u16 fields above, so a count the
+ * driver rejects is reported instead of truncated into one it accepts. A zero
+ * count is accepted because the queue setup calls read it as a request for the
+ * driver default.
+ */
+static_always_inline int
+dpdk_desc_count_valid (uword n_desc, const struct rte_eth_desc_lim *lim)
+{
+  return n_desc == 0 ||
+	 (n_desc >= lim->nb_min && n_desc <= lim->nb_max && n_desc % lim->nb_align == 0);
+}
+
+/*
+ * Normalize a descriptor count to the limits above, for the startup path where
+ * a count the driver would reject is adjusted instead of being passed on. A
+ * zero count is returned unchanged because the queue setup calls read it as a
+ * request for the driver default. The result is zero or a multiple of nb_align
+ * within nb_min and nb_max; a limit set that admits no such count at all
+ * yields zero, which asks the driver for its default.
+ */
+static_always_inline uword
+dpdk_desc_count_clamp (uword n_desc, const struct rte_eth_desc_lim *lim)
+{
+  if (dpdk_desc_count_valid (n_desc, lim))
+    return n_desc;
+
+  n_desc = clib_clamp (n_desc, (uword) lim->nb_min, (uword) lim->nb_max);
+  n_desc -= n_desc % lim->nb_align;
+
+  /* nb_min is not required to be a multiple of nb_align, so rounding down can
+     land below it. The next aligned value is the smallest count the driver
+     accepts. */
+  if (n_desc < (uword) lim->nb_min)
+    n_desc += lim->nb_align;
+
+  /* The aligned value can pass nb_max when nb_min sits close to it and is
+     itself unaligned; no count in the range is acceptable then, and zero
+     leaves the driver to choose. */
+  if (n_desc > (uword) lim->nb_max)
+    return 0;
+
+  return n_desc;
+}
+
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);

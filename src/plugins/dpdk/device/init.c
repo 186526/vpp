@@ -535,24 +535,49 @@ dpdk_lib_init (dpdk_main_t * dm)
 		      di.max_lro_pkt_size);
       dpdk_log_debug ("[%u] driver frame overhead is %u", port_id, xd->driver_frame_overhead);
 
-      /* number of RX and TX tescriptors */
-      if (devconf->num_rx_desc)
-	xd->conf.n_rx_desc = devconf->num_rx_desc;
-      else if (dr && dr->n_rx_desc)
-	xd->conf.n_rx_desc = dr->n_rx_desc;
+      /* number of RX and TX descriptors */
+      {
+	uword n_rx_desc = xd->conf.n_rx_desc;
+	uword n_tx_desc = xd->conf.n_tx_desc;
 
-      if (devconf->num_tx_desc)
-	xd->conf.n_tx_desc = devconf->num_tx_desc;
-      else if (dr && dr->n_tx_desc)
-	xd->conf.n_tx_desc = dr->n_tx_desc;
+	if (devconf->num_rx_desc)
+	  n_rx_desc = devconf->num_rx_desc;
+	else if (dr && dr->n_rx_desc)
+	  n_rx_desc = dr->n_rx_desc;
 
-      if (xd->conf.n_tx_desc > di.tx_desc_lim.nb_max)
-	{
-	  dpdk_log_warn ("[%u] Configured number of TX descriptors (%u) is "
-			 "bigger than maximum supported (%u)",
-			 port_id, xd->conf.n_tx_desc, di.tx_desc_lim.nb_max);
-	  xd->conf.n_tx_desc = di.tx_desc_lim.nb_max;
-	}
+	if (devconf->num_tx_desc)
+	  n_tx_desc = devconf->num_tx_desc;
+	else if (dr && dr->n_tx_desc)
+	  n_tx_desc = dr->n_tx_desc;
+
+	/* The startup values are uword while the fields below and the driver
+	   limits are u16, so adjust before narrowing: a count above the
+	   maximum used to be truncated first, which landed on a different
+	   value the driver accepts instead of being reported. A count below
+	   the minimum or not a multiple of the alignment was passed to the
+	   queue setup calls unchanged, which rejected it and left the port in
+	   error with nothing naming the descriptor value. */
+	if (n_rx_desc > (uword) di.rx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of RX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_rx_desc, di.rx_desc_lim.nb_max);
+	  }
+
+	n_rx_desc = dpdk_desc_count_clamp (n_rx_desc, &di.rx_desc_lim);
+
+	if (n_tx_desc > (uword) di.tx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of TX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_tx_desc, di.tx_desc_lim.nb_max);
+	  }
+
+	n_tx_desc = dpdk_desc_count_clamp (n_tx_desc, &di.tx_desc_lim);
+
+	xd->conf.n_rx_desc = (u16) n_rx_desc;
+	xd->conf.n_tx_desc = (u16) n_tx_desc;
+      }
 
       dpdk_log_debug (
 	"[%u] n_rx_queues: %u n_tx_queues: %u n_rx_desc: %u n_tx_desc: %u",
@@ -1049,14 +1074,18 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
   unformat_skip_white_space (input);
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
+      u32 n;
+
       if (unformat (input, "num-rx-queues %u", &devconf->num_rx_queues))
 	;
       else if (unformat (input, "num-tx-queues %u", &devconf->num_tx_queues))
 	;
-      else if (unformat (input, "num-rx-desc %u", &devconf->num_rx_desc))
-	;
-      else if (unformat (input, "num-tx-desc %u", &devconf->num_tx_desc))
-	;
+      /* %u stores an int, while the fields are uword; parse into the width
+	 the formatter writes so the whole field is defined. */
+      else if (unformat (input, "num-rx-desc %u", &n))
+	devconf->num_rx_desc = n;
+      else if (unformat (input, "num-tx-desc %u", &n))
+	devconf->num_tx_desc = n;
       else if (unformat (input, "name %v", &devconf->name))
 	;
       else if (unformat (input, "tag %s", &devconf->tag))
