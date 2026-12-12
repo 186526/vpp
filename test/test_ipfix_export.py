@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import time
 import unittest
 from ipaddress import IPv4Address
 
@@ -66,7 +67,13 @@ class TestIpfixExporter(VppTestCase):
         )
 
     def ensure_classify_stream(self):
-        """Return the configured classify stream, setting one up if absent"""
+        """Return the classify stream pair, configuring the default if unset
+
+        The dump reports a zero port until a stream has been configured, and
+        the set handler skips the stream lookup for that case. Calling it while
+        the dump reports a pair instead makes the handler resolve that stored
+        pair, which asserts when the corresponding report no longer exists.
+        """
         stream = self.vapi.ipfix_classify_stream_dump()[0]
         if stream.src_port:
             return stream.domain_id, stream.src_port
@@ -89,10 +96,11 @@ class TestIpfixExporter(VppTestCase):
         self.vapi.classify_add_del_table(is_add=False, table_index=table, **table_args)
 
     def test_template_wakeup_keeps_earliest_deadline(self):
-        """An exporter without reports keeps the earliest template deadline"""
+        """A report-less exporter keeps the earliest template deadline"""
 
         self.pg_enable_capture([self.pg0])
         self.configure_exporter(self.pg0.remote_ip4, 2)
+        table, table_args, stream = self.add_classify_report()
         extra_exporter = dict(
             collector_address=self.pg1.remote_ip4,
             src_address=self.pg0.local_ip4,
@@ -100,24 +108,36 @@ class TestIpfixExporter(VppTestCase):
             path_mtu=512,
             template_interval=20,
         )
-        self.vapi.ipfix_exporter_create_delete(is_create=True, **extra_exporter)
-        table, table_args, stream = self.add_classify_report()
         try:
             self.vapi.cli("ipfix flush")
             self.assertEqual(self.capture_template_stream(), stream)
-            # the report-less exporter used to reset the wakeup to the 5s
-            # default, delaying the resend well past the 2s interval
+            # with the report in place the 2s interval drives the resends
             self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+            # adding an exporter without reports used to reset the wakeup to
+            # the 5s default in every loop iteration that visited it, so the
+            # resend must still follow the 2s interval
+            self.vapi.ipfix_exporter_create_delete(is_create=True, **extra_exporter)
+            self.vapi.cli("ipfix flush")
+            try:
+                self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+                self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+            finally:
+                self.vapi.ipfix_exporter_create_delete(
+                    is_create=False, **extra_exporter
+                )
         finally:
             self.remove_classify_report(table, table_args)
-            self.vapi.ipfix_exporter_create_delete(is_create=False, **extra_exporter)
 
-    def count_templates(self, timeout, limit):
-        """Count template packets captured within the timeout window"""
+    def count_templates(self, window, limit):
+        """Count template packets captured within one window of seconds"""
+        deadline = time.time() + window
         count = 0
         while count < limit:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
             try:
-                self.capture_template_stream(timeout=timeout)
+                self.capture_template_stream(timeout=remaining)
             except CaptureTimeoutError:
                 break
             count += 1
@@ -134,7 +154,7 @@ class TestIpfixExporter(VppTestCase):
             self.assertEqual(self.capture_template_stream(), stream)
             # a spinning process would emit templates without pause; the
             # fixed cadence yields at most the flush-triggered one here
-            self.assertLessEqual(self.count_templates(timeout=1, limit=4), 1)
+            self.assertLessEqual(self.count_templates(window=1, limit=4), 1)
             exporters = self.vapi.ipfix_exporter_dump()
             exp = self.find_exp_by_collector_addr(exporters, self.pg0.remote_ip4)
             self.verify_exporter_detail(
