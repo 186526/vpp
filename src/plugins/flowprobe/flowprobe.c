@@ -918,12 +918,22 @@ flowprobe_interface_add_del_feature (flowprobe_main_t *fm, u32 sw_if_index,
 
   if (is_add)
     {
-	  if (!fm->initialized || (fm->active_timer && !fm->hash_per_worker))
-	    {
+      /*
+       * The parameters can only change while no interface has the feature
+       * enabled, so the tables of the previous mode may still be missing
+       * here: an enable in the stateful mode leaves the stateless entry
+       * vector unallocated, and the reverse leaves the hash and the timer
+       * wheels unallocated.  Decide from the tables of the mode that is
+       * about to be used, not from the first enable alone.
+       */
+      bool need_state_tables =
+	!fm->initialized || (fm->active_timer ? !fm->hash_per_worker : !fm->stateless_entry);
+      if (need_state_tables)
+	{
 	  flowprobe_create_state_tables (fm->active_timer);
 	  if (fm->active_timer)
 	    vlib_process_signal_event (vm, flowprobe_timer_node.index, 1, 0);
-	    }
+	}
       flowprobe_feature_enable_disable (sw_if_index, which, direction, 1);
     }
   else
