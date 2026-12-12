@@ -262,8 +262,8 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
   vnet_hw_interface_t *hw;
   dpdk_device_t *xd;
   u32 hw_if_index = (u32) ~ 0;
-  s32 nb_rx_desc = 0;
-  s32 nb_tx_desc = 0;
+  i32 nb_rx_desc = 0;
+  i32 nb_tx_desc = 0;
   u8 rx_given = 0, tx_given = 0;
   clib_error_t *error = NULL;
   int rx_changed, tx_changed;
