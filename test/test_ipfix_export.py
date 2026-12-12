@@ -80,19 +80,25 @@ class TestIpfixExporter(VppTestCase):
         self.vapi.set_ipfix_classify_stream(domain_id=1, src_port=4739)
         return 1, 4739
 
-    def add_classify_report(self):
-        """Register an ip4/udp classify report on the first exporter"""
-        stream = self.ensure_classify_stream()
+    def add_classify_table(self):
+        """Allocate the classify table used by the ip4/udp report"""
         mask = b"\x00" * 26 + b"\xff" * 12 + b"\x00" * 10
         table_args = dict(mask=mask, mask_len=len(mask), match_n_vectors=3)
         table = self.vapi.classify_add_del_table(
             is_add=True, **table_args
         ).new_table_index
-        self.vapi.cli(f"ipfix classify table add {table} ip4 udp")
-        return table, table_args, stream
+        return table, table_args
 
-    def remove_classify_report(self, table, table_args):
+    def add_classify_report(self, table):
+        """Register an ip4/udp classify report on the first exporter"""
+        stream = self.ensure_classify_stream()
+        self.vapi.cli(f"ipfix classify table add {table} ip4 udp")
+        return stream
+
+    def remove_classify_report(self, table):
         self.vapi.cli(f"ipfix classify table del {table} ip4 udp")
+
+    def remove_classify_table(self, table, table_args):
         self.vapi.classify_add_del_table(is_add=False, table_index=table, **table_args)
 
     def test_template_wakeup_keeps_earliest_deadline(self):
@@ -100,7 +106,6 @@ class TestIpfixExporter(VppTestCase):
 
         self.pg_enable_capture([self.pg0])
         self.configure_exporter(self.pg0.remote_ip4, 2)
-        table, table_args, stream = self.add_classify_report()
         extra_exporter = dict(
             collector_address=self.pg1.remote_ip4,
             src_address=self.pg0.local_ip4,
@@ -108,25 +113,30 @@ class TestIpfixExporter(VppTestCase):
             path_mtu=512,
             template_interval=20,
         )
+        table, table_args = self.add_classify_table()
         try:
-            self.vapi.cli("ipfix flush")
-            self.assertEqual(self.capture_template_stream(), stream)
-            # with the report in place the 2s interval drives the resends
-            self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
-            # adding an exporter without reports used to reset the wakeup to
-            # the 5s default in every loop iteration that visited it, so the
-            # resend must still follow the 2s interval
-            self.vapi.ipfix_exporter_create_delete(is_create=True, **extra_exporter)
-            self.vapi.cli("ipfix flush")
+            stream = self.add_classify_report(table)
             try:
+                self.vapi.cli("ipfix flush")
+                self.assertEqual(self.capture_template_stream(), stream)
+                # with the report in place the 2s interval drives the resends
                 self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
-                self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+                # adding an exporter without reports used to reset the wakeup
+                # to the 5s default in every loop iteration that visited it, so
+                # the resend must still follow the 2s interval
+                self.vapi.ipfix_exporter_create_delete(is_create=True, **extra_exporter)
+                try:
+                    self.vapi.cli("ipfix flush")
+                    self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+                    self.assertEqual(self.capture_template_stream(timeout=3.5), stream)
+                finally:
+                    self.vapi.ipfix_exporter_create_delete(
+                        is_create=False, **extra_exporter
+                    )
             finally:
-                self.vapi.ipfix_exporter_create_delete(
-                    is_create=False, **extra_exporter
-                )
+                self.remove_classify_report(table)
         finally:
-            self.remove_classify_report(table, table_args)
+            self.remove_classify_table(table, table_args)
 
     def count_templates(self, window, limit):
         """Count template packets captured within one window of seconds"""
@@ -148,24 +158,28 @@ class TestIpfixExporter(VppTestCase):
 
         self.pg_enable_capture([self.pg0])
         self.configure_exporter(self.pg0.remote_ip4, 0)
-        table, table_args, stream = self.add_classify_report()
+        table, table_args = self.add_classify_table()
         try:
-            self.vapi.cli("ipfix flush")
-            self.assertEqual(self.capture_template_stream(), stream)
-            # a spinning process would emit templates without pause; the
-            # fixed cadence yields at most the flush-triggered one here
-            self.assertLessEqual(self.count_templates(window=1, limit=4), 1)
-            exporters = self.vapi.ipfix_exporter_dump()
-            exp = self.find_exp_by_collector_addr(exporters, self.pg0.remote_ip4)
-            self.verify_exporter_detail(
-                exp,
-                IPv4Address(self.pg0.remote_ip4),
-                IPv4Address(self.pg0.local_ip4),
-                mtu=512,
-                interval=0,
-            )
+            stream = self.add_classify_report(table)
+            try:
+                self.vapi.cli("ipfix flush")
+                self.assertEqual(self.capture_template_stream(), stream)
+                # a spinning process would emit templates without pause; the
+                # fixed cadence yields at most the flush-triggered one here
+                self.assertLessEqual(self.count_templates(window=1, limit=4), 1)
+                exporters = self.vapi.ipfix_exporter_dump()
+                exp = self.find_exp_by_collector_addr(exporters, self.pg0.remote_ip4)
+                self.verify_exporter_detail(
+                    exp,
+                    IPv4Address(self.pg0.remote_ip4),
+                    IPv4Address(self.pg0.local_ip4),
+                    mtu=512,
+                    interval=0,
+                )
+            finally:
+                self.remove_classify_report(table)
         finally:
-            self.remove_classify_report(table, table_args)
+            self.remove_classify_table(table, table_args)
 
     @unittest.skipIf(
         "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
