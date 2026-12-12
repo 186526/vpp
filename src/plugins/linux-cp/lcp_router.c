@@ -323,16 +323,20 @@ lcp_router_neigh_find (const ip_address_t *ip, u32 sw_if_index)
 }
 
 /*
- * Whether the static entry at a key is still the plugin's to change: the
- * plugin wrote it, and the entry still carries the link layer address the
- * plugin wrote. An operator who reprogrammed the entry since owns it now, and
- * an entry the plugin never installed is not its own either.
+ * Whether the entry at a key is still the plugin's to change: the plugin
+ * wrote it, and the entry still carries the link layer address the plugin
+ * wrote, without the no-fib-entry flag. An operator who reprogrammed the
+ * entry since owns it now, and an entry the plugin never installed is not its
+ * own either.
  */
 static u8
 lcp_router_neigh_static_owned_mac (const ip_address_t *ip, u32 sw_if_index,
-				   const mac_address_t *current)
+				   const mac_address_t *current, ip_neighbor_flags_t current_flags)
 {
   mac_address_t recorded;
+
+  if (current_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY)
+    return 0;
 
   if (!lcp_router_neigh_static_recorded (ip, sw_if_index, &recorded))
     return 0;
@@ -349,7 +353,7 @@ lcp_router_neigh_static_owned (const ip_address_t *ip, u32 sw_if_index)
   if (!ip_neighbor_lookup (ip, sw_if_index, &current, &current_flags))
     return 0;
 
-  return lcp_router_neigh_static_owned_mac (ip, sw_if_index, &current);
+  return lcp_router_neigh_static_owned_mac (ip, sw_if_index, &current, current_flags);
 }
 
 /*
@@ -361,6 +365,11 @@ lcp_router_neigh_static_owned (const ip_address_t *ip, u32 sw_if_index)
  * whatever entry it names. A record the kernel marks permanent or NUD_NOARP
  * would therefore change an entry the plugin never wrote, or one an operator
  * reprogrammed since, and a delete of either would remove it.
+ *
+ * An operator's static re-add of the address is one of those reprogrammings
+ * even when it names the address the entry already holds: the module toggles
+ * the no-fib-entry flag and moves the adj-fib with it, so the entry no longer
+ * holds the configuration the plugin wrote.
  *
  * The link layer address the module holds for the entry is returned to the
  * caller. The caller leaves the entry alone whatever address it holds; the
@@ -379,7 +388,7 @@ lcp_router_neigh_static_unowned (const ip_address_t *ip, u32 sw_if_index, mac_ad
   if (!(current_flags & IP_NEIGHBOR_FLAG_STATIC))
     return 0;
 
-  return !lcp_router_neigh_static_owned_mac (ip, sw_if_index, current);
+  return !lcp_router_neigh_static_owned_mac (ip, sw_if_index, current, current_flags);
 }
 
 /*
@@ -392,14 +401,18 @@ lcp_router_neigh_static_unowned (const ip_address_t *ip, u32 sw_if_index, mac_ad
  * afterwards.
  *
  * A dynamic add never writes a static entry, and never makes the plugin the
- * owner of one. The module answers a dynamic add on a static entry with the
- * address the entry already holds without writing anything, so such a record
- * says the kernel sees the address, not that the entry is the plugin's. When
+ * owner of one. The module answers a dynamic add on a static entry whose link
+ * layer address matches by clearing only the stale and refused marks, so such
+ * a record says the kernel sees the address, not that the entry is the
+ * plugin's. When
  * the kernel confirms an address an operator reprogrammed after the plugin
  * wrote it, the record is dropped rather than moved to the address the
  * operator wrote: moving it would license the plugin to destroy that entry
  * with the next record or delete. A record the entry still matches is kept,
  * because that entry is one the plugin wrote and the kernel only confirmed it.
+ * An operator who re-added the address with the no-fib-entry flag has
+ * reprogrammed it as surely as one who changed its address, so that flag drops
+ * the record too.
  */
 static void
 lcp_router_neigh_static_reconcile (const ip_address_t *ip, u32 sw_if_index,
@@ -422,7 +435,8 @@ lcp_router_neigh_static_reconcile (const ip_address_t *ip, u32 sw_if_index,
     return;
 
   if (!ip_neighbor_lookup (ip, sw_if_index, &current, &current_flags) ||
-      !(current_flags & IP_NEIGHBOR_FLAG_STATIC) || 0 != mac_address_cmp (&current, &recorded))
+      !(current_flags & IP_NEIGHBOR_FLAG_STATIC) ||
+      (current_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY) || 0 != mac_address_cmp (&current, &recorded))
     lcp_router_neigh_static_forget (ip, sw_if_index);
 }
 
@@ -1427,19 +1441,32 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
 	   * it is reported at debug level instead.
 	   */
 	  if (lcp_router_neigh_sync_active)
-	    LCP_ROUTER_DBG ("ignore neighbour del of a static entry: %U %U", format_ip_address, &nh,
-			    format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	    {
+	      LCP_ROUTER_DBG ("ignore neighbour del of a static entry: %U %U", format_ip_address,
+			      &nh, format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	    }
 	  else
-	    LCP_ROUTER_ERROR ("refuse neighbor del: %U %U, the static entry is not "
-			      "the plugin's",
-			      format_ip_address, &nh, format_vnet_sw_if_index_name,
-			      vnet_get_main (), sw_if_index);
+	    {
+	      LCP_ROUTER_ERROR ("refuse neighbor del: %U %U, the static entry is not "
+				"the plugin's",
+				format_ip_address, &nh, format_vnet_sw_if_index_name,
+				vnet_get_main (), sw_if_index);
+	    }
 
 	  lcp_router_neigh_static_forget (&nh, sw_if_index);
 	  return;
 	}
 
       rv = ip_neighbor_del (&nh, sw_if_index);
+
+      /*
+       * Either result ends the plugin's ownership of the entry. A success
+       * removed it, and a missing entry is already gone: an operator deleted
+       * it in VPP, or the interface flush took it. A record left behind would
+       * make a fresh static entry an operator installs at the same key read as
+       * the plugin's to correct, on the next record or delete.
+       */
+      lcp_router_neigh_static_forget (&nh, sw_if_index);
 
       /* ip_neighbor_del() only ever fails with
        * VNET_API_ERROR_NO_SUCH_ENTRY, so a plain if (rv) covers every
@@ -1452,14 +1479,6 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
 	}
       else
 	{
-	  /*
-	   * The entry is gone, so any ownership record for it is stale. It is
-	   * dropped here rather than left behind: the address can be learned
-	   * again, and a left-over record would make the plugin treat the new
-	   * entry as its own to correct.
-	   */
-	  lcp_router_neigh_static_forget (&nh, sw_if_index);
-
 	  LCP_ROUTER_DBG ("neighbor del: %U %U", format_ip_address, &nh,
 			  format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
 	}

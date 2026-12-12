@@ -199,6 +199,13 @@ counted as replaced. The correction is not made when the entry no
 longer carries the address the plugin wrote: an operator has
 reprogrammed it since, and it is that owner's to change.
 
+An operator re-adding the address with the no-fib-entry flag is one of
+those reprogrammings, even when the link layer address is unchanged.
+``ip_neighbor_add()`` toggles the flag and moves the adj-fib with it, so
+the entry no longer holds the configuration the plugin wrote. Such an
+entry is not the plugin's, and the plugin neither corrects nor removes
+it.
+
 The rule also covers the static entries the plugin never wrote, on the
 paths the neighbour module leaves open to the kernel. The module refuses
 a dynamic add on a static entry, but a static add rewrites the link
@@ -212,20 +219,29 @@ operator programmed survives every record the kernel reports for its
 address, and keeps the adj-fib its no-fib-entry flag describes. A
 refusal is counted the same way a rejection by the module is, except a
 static record that carries the address the entry already holds, which
-writes nothing the plugin could see and is not counted; counting it
-would add one refusal per resynchronization for a record that changes
-no state. Deciding it takes one lookup: on a delete, and on a static
-add, which a dynamic add does not take.
+is not counted: a dump repeats it on every resynchronization, and
+counting it would add one refusal per pass for a record the plugin
+refuses without changing the entry. Deciding it takes one lookup: on a
+delete, and on a static add, which a dynamic add does not take.
 
 The kernel confirming an address never makes the plugin the owner of a
 static entry. A dynamic record on a static entry is answered by
-``ip_neighbor_add()`` with the address the entry holds, without writing
-anything, so it says the kernel sees the address, not that the entry is
-the plugin's. The plugin keeps its ownership record when the entry still
-carries the address the record names, and drops it when the entry no
-longer does: an operator has reprogrammed the entry since, and the
-record would otherwise let a later record or delete destroy the entry
-the operator wrote.
+``ip_neighbor_add()``, which leaves the link layer address and the
+static flag as they are and clears only the stale and refused marks, so
+it says the kernel sees the address, not that the entry is the plugin's.
+The plugin keeps its ownership record when the entry still carries the
+address the record names and has not gained the no-fib-entry flag, and
+drops it otherwise: an operator has reprogrammed the entry since, and
+the record would otherwise let a later record or delete destroy the
+entry the operator wrote.
+
+A delete ends the plugin's ownership of an entry whatever the module
+answers. ``ip_neighbor_del()`` removes the entry on success and reports
+``VNET_API_ERROR_NO_SUCH_ENTRY`` when it is already gone, removed by an
+operator in VPP or by an interface flush, and either result proves the
+entry the record names no longer exists. The record is dropped in both
+cases, so a static entry an operator later installs at the same address
+is not mistaken for one the plugin wrote.
 
 Refusals are counted, whether or not the plugin can correct them. Three
 cumulative counters are kept for the lifetime of the process, and

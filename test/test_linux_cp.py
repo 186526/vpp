@@ -4503,10 +4503,12 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
         self._operator_static_neighbor(sw_if_index, address, operator_mac)
 
         # The kernel confirming the address it now holds is answered by the
-        # neighbour module without writing anything: the entry is static and
-        # the address matches. That says nothing about who owns the entry, so
-        # the plugin must not adopt the operator's address as its own. If it
-        # did, the next record or delete would destroy the operator's entry.
+        # neighbour module by clearing only the stale and refused marks: the
+        # entry is static and the address matches, so the link layer address
+        # and the static flag are left as they are.
+        # That says nothing about who owns the entry, so the plugin must not
+        # adopt the operator's address as its own. If it did, the next record
+        # or delete would destroy the operator's entry.
         refused_before = self._neigh_totals()["refused"]
         self.assertTrue(
             self._add_kernel_neighbor(address, operator_mac, "reachable"),
@@ -4563,6 +4565,200 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
             self._neigh_static_entry(sw_if_index, address, operator_mac),
             "a kernel delete removed the operator's entry the plugin had "
             "recorded as its own",
+        )
+
+    def test_neigh_same_mac_operator_override_is_preserved(self):
+        """An operator re-add with no-fib-entry takes the entry from the plugin"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.127"
+        barrier_address = "10.10.1.128"
+        plugin_mac = "02:01:02:03:04:44"
+        kernel_mac = "02:01:02:03:04:45"
+        barrier_mac = "02:01:02:03:04:46"
+        self.addCleanup(self._del_kernel_neighbor, address)
+        self.addCleanup(self._del_kernel_neighbor, barrier_address)
+
+        # The plugin writes the entry from a kernel permanent record, so the
+        # entry is its own ...
+        self.assertTrue(self._add_kernel_neighbor(address, plugin_mac, "permanent"))
+        self.poll_for(
+            f"{address} in VPP with {plugin_mac}",
+            lambda: self._neigh_static_entry(sw_if_index, address, plugin_mac),
+            True,
+        )
+
+        # ... and an operator re-adds the same address with the same link
+        # layer address but with no-fib-entry. The neighbour module toggles
+        # the flag and removes the adj-fib, so the entry no longer holds the
+        # configuration the plugin wrote, although neither its address nor its
+        # static flag changed. That is a reprogramming the plugin must notice.
+        operator_flags = self._operator_static_neighbor(
+            sw_if_index, address, plugin_mac, no_fib_entry=True
+        )
+
+        # A kernel confirmation of the address the entry holds arrives first.
+        # The module answers it by clearing only the stale and refused marks,
+        # so the plugin must not read it as the entry being its own: the
+        # operator pinned the entry with no-fib-entry after the plugin wrote it.
+        refused_before = self._neigh_totals()["refused"]
+        self.assertTrue(
+            self._add_kernel_neighbor(address, plugin_mac, "reachable"),
+            "the kernel did not keep the record in REACHABLE",
+        )
+
+        # The kernel then pins the address again. A permanent record at the
+        # entry's own address would clear the no-fib-entry flag on an entry
+        # the plugin still owned; here it is refused. Neither record is
+        # counted: the first changes no address or flag, and the second
+        # repeats on every resynchronization because a dump carries it again.
+        self.assertTrue(
+            self._add_kernel_neighbor(address, plugin_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+
+        # A barrier record's arrival in VPP proves every record above was
+        # processed, so the checks below read a settled entry.
+        self.assertTrue(
+            self._add_kernel_neighbor(barrier_address, barrier_mac, "reachable"),
+            "the kernel did not keep the barrier record in REACHABLE",
+        )
+        self.poll_for(
+            f"{barrier_address} in VPP",
+            lambda: self._neigh_entry(sw_if_index, barrier_address) is not None,
+            True,
+        )
+        self.assertEqual(
+            self._neigh_entry(sw_if_index, address).flags,
+            operator_flags,
+            "a record at the entry's own address cleared the operator's "
+            "no-fib-entry pin",
+        )
+        self.assertEqual(
+            self._neigh_totals()["refused"],
+            refused_before,
+            "a record that was refused without changing the entry was counted",
+        )
+
+        # A permanent record with a different address must not replace the
+        # entry, even though the ownership record would still match its link
+        # layer address.
+        self.assertTrue(
+            self._add_kernel_neighbor(address, kernel_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+        self.poll_for(
+            "the changed permanent record was refused",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertEqual(
+            self._neigh_entry(sw_if_index, address).flags,
+            operator_flags,
+            "the permanent record cleared the operator's no-fib-entry pin",
+        )
+        self.assertEqual(
+            str(self._neigh_entry(sw_if_index, address).mac_address),
+            plugin_mac,
+            "the permanent record overwrote the operator's entry",
+        )
+
+        # A delete names the entry whatever its kind, so it must not remove an
+        # entry the plugin does not own.
+        refused_before = self._neigh_totals()["refused"]
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+        self.poll_for(
+            "the refused delete was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertEqual(
+            self._neigh_entry(sw_if_index, address).flags,
+            operator_flags,
+            "a kernel delete removed the operator's no-fib-entry entry",
+        )
+
+    def test_neigh_missing_delete_forgets_ownership(self):
+        """A delete of an entry already gone forgets the plugin's ownership"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.129"
+        barrier_address = "10.10.1.130"
+        plugin_mac = "02:01:02:03:04:47"
+        kernel_mac = "02:01:02:03:04:48"
+        barrier_mac = "02:01:02:03:04:49"
+        self.addCleanup(self._del_kernel_neighbor, address)
+        self.addCleanup(self._del_kernel_neighbor, barrier_address)
+
+        # The plugin writes the entry from a kernel permanent record ...
+        self.assertTrue(self._add_kernel_neighbor(address, plugin_mac, "permanent"))
+        self.poll_for(
+            f"{address} in VPP with {plugin_mac}",
+            lambda: self._neigh_static_entry(sw_if_index, address, plugin_mac),
+            True,
+        )
+
+        # ... and an operator removes it directly in VPP. The kernel still
+        # holds its record, so its own delete arrives below with the entry
+        # already gone, which the neighbour module answers with
+        # VNET_API_ERROR_NO_SUCH_ENTRY.
+        self.vapi.ip_neighbor_add_del(
+            sw_if_index,
+            plugin_mac,
+            address,
+            is_add=0,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        self.assertIsNone(
+            self._neigh_entry(sw_if_index, address),
+            "the operator's delete did not remove the plugin's entry",
+        )
+
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+        # The delete above is processed when a later record reaches VPP, so a
+        # barrier record stands in for the answer of a missing entry.
+        self.assertTrue(
+            self._add_kernel_neighbor(barrier_address, barrier_mac, "reachable"),
+            "the kernel did not keep the barrier record in REACHABLE",
+        )
+        self.poll_for(
+            f"{barrier_address} in VPP",
+            lambda: self._neigh_entry(sw_if_index, barrier_address) is not None,
+            True,
+        )
+
+        # An operator now installs a fresh static entry at the address. The
+        # plugin must not read its own record from before the delete into it.
+        self._operator_static_neighbor(sw_if_index, address, plugin_mac)
+
+        # A permanent record with another address would be corrected on an
+        # entry the plugin still owns; here it must be refused instead.
+        refused_before = self._neigh_totals()["refused"]
+        self.assertTrue(
+            self._add_kernel_neighbor(address, kernel_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+        self.poll_for(
+            "the permanent record on the operator's fresh entry was refused",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            self._neigh_static_entry(sw_if_index, address, plugin_mac),
+            "a stale ownership record let the plugin rewrite the operator's "
+            "fresh entry",
+        )
+
+        # The same record also must not let a delete remove that entry.
+        refused_before = self._neigh_totals()["refused"]
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+        self.poll_for(
+            "the refused delete was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            self._neigh_static_entry(sw_if_index, address, plugin_mac),
+            "a stale ownership record let a kernel delete remove the operator's "
+            "fresh entry",
         )
 
     def test_neigh_owned_static_delete_still_reaches_vpp(self):
