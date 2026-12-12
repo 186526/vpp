@@ -199,6 +199,62 @@ counted as replaced. The correction is not made when the entry no
 longer carries the address the plugin wrote: an operator has
 reprogrammed it since, and it is that owner's to change.
 
+An operator re-adding the address with the no-fib-entry flag is one of
+those reprogrammings, even when the link layer address is unchanged.
+``ip_neighbor_add()`` toggles the flag and moves the adj-fib with it, so
+the entry no longer holds the configuration the plugin wrote. Such an
+entry is not the plugin's, and the plugin neither corrects nor removes
+it.
+
+The rule also covers the static entries the plugin never wrote, on the
+paths the neighbour module leaves open to the kernel. The module refuses
+a dynamic add on a static entry, but a static add rewrites the link
+layer address of an existing entry and moves its adj-fib in or out with
+the no-fib-entry flag, and a delete removes the entry it names whatever
+its kind. A record the kernel marks permanent or ``NUD_NOARP`` would
+therefore replace an operator's entry even when it names the address
+the entry already holds, and a kernel delete would remove it. Both are
+refused by the plugin without reaching the module, so a static entry an
+operator programmed survives every record the kernel reports for its
+address, and keeps the adj-fib its no-fib-entry flag describes. A
+refusal is counted the same way a rejection by the module is, except a
+static record that carries the address the entry already holds, which
+is not counted: a dump repeats it on every resynchronization, and
+counting it would add one refusal per pass for a record the plugin
+refuses without changing the entry. Deciding it takes one lookup: on a
+delete, and on a static add, which a dynamic add does not take.
+
+The kernel confirming an address never makes the plugin the owner of a
+static entry. A dynamic record on a static entry is answered by
+``ip_neighbor_add()``, which leaves the link layer address and the
+static flag as they are and clears only the stale and refused marks, so
+it says the kernel sees the address, not that the entry is the plugin's.
+The plugin keeps its ownership record when the entry still carries the
+address the record names and has not gained the no-fib-entry flag, and
+drops it otherwise: an operator has reprogrammed the entry since, and
+the record would otherwise let a later record or delete destroy the
+entry the operator wrote.
+
+An ownership record lives exactly as long as the entry it was made for.
+The neighbour module notifies its listeners as it destroys an entry, and
+the plugin drops the record for that entry then, so no record outlives
+the entry it describes. That covers every path that destroys one,
+including the paths no netlink message reports: an operator who deletes
+the entry in VPP, and an interface flush. An entry later installed at
+the same address and interface, whether by an operator or by the
+kernel, is a different entry, and the plugin treats it as one it never
+wrote until a record of its own installs it. Keying ownership on the
+address and interface alone would let the record of a removed entry
+apply to the entry that replaced it.
+
+A delete the kernel reports also ends the plugin's ownership whatever
+the module answers. ``ip_neighbor_del()`` removes the entry on success
+and reports ``VNET_API_ERROR_NO_SUCH_ENTRY`` when it is already gone,
+removed by an operator in VPP or by an interface flush, and either
+result proves the entry the record names no longer exists. Dropping the
+record for both answers keeps a static entry an operator later installs
+at the same address from being mistaken for one the plugin wrote.
+
 Refusals are counted, whether or not the plugin can correct them. Three
 cumulative counters are kept for the lifetime of the process, and
 ``show lcp neighbors`` prints them::
@@ -207,11 +263,19 @@ cumulative counters are kept for the lifetime of the process, and
   Replaced: 0
   Stale skipped: 0
 
-``Refused`` counts neighbour adds the neighbour module rejected.
-``Replaced`` counts static entries the plugin corrected with a delete
-and add. ``Stale skipped`` counts records the kernel reported as
-revalidating, outside a synchronization; a dump repeats the state of
-every revalidating neighbour it holds, so those are not counted.
+``Refused`` counts neighbour adds the neighbour module rejected, and the
+adds and deletes the plugin turned away to preserve a static entry that
+is not its own. A static record that carries the address the entry
+already holds is turned away without being counted. A refusal is
+reported in the log at error level when it is a change the operator can
+act on and at debug level when a dump repeats it: the differing-address
+static add and a delete outside a synchronization are errors, while the
+same-address static add and a delete the dump synthesizes from a record
+with no usable address are not. ``Replaced`` counts static entries the
+plugin corrected with a delete and add.
+``Stale skipped`` counts records the kernel reported as revalidating,
+outside a synchronization; a dump repeats the state of every
+revalidating neighbour it holds, so those are not counted.
 
 The same three numbers are published in the statistics segment as
 ``/lcp/neighbor/refused``, ``/lcp/neighbor/replaced`` and
