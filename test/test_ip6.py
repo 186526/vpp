@@ -2486,6 +2486,89 @@ class TestIP6Null(VppTestCase):
         # 1 = "Communication with destination administratively prohibited"
         self.assertEqual(icmp.code, 1)
 
+    def test_ip_null_icmp_error_bitmap(self):
+        """IP6 NULL route ICMP errors index every bit of the rate limit map"""
+
+        #
+        # A null route for a whole prefix, so that every destination below it
+        # reaches the same null DPO and the hash of the packet picks a slot of
+        # the rate limit map. The null DPO folds the first two words of the
+        # destination into the hash, and every address below this prefix holds
+        # the same first word, so the second word is what varies here.
+        #
+        ip_unreach = VppIpRoute(
+            self,
+            "3001::",
+            32,
+            [
+                VppRoutePath(
+                    "::", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_ICMP_UNREACH
+                )
+            ],
+        )
+        ip_unreach.add_vpp_config()
+
+        #
+        # 127 destinations, each sent twice back to back. Distinct
+        # destinations collide on a slot as well, so the number of slots these
+        # packets reach is not fixed, but it never exceeds the number of
+        # destinations.
+        #
+        pkts = [
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IPv6(src=self.pg0.remote_ip6, dst="3001:0:%x::" % i)
+            / inet6.UDP(sport=1234, dport=1234)
+            / Raw(b"\xa5" * 100)
+            for i in range(1, 128)
+            for _ in range(2)
+        ]
+
+        #
+        # Every packet the rate limiter admits enters ip6-icmp-error, which
+        # either answers it or drops it once its own throttle is full, so the
+        # two counters of that node count the admitted packets.
+        #
+        sent_counter = ("ip6-icmp-error", "dest_unreach_sent")
+        drop_counter = ("ip6-icmp-error", "drop")
+        sent_before = self.get_node_counter(*sent_counter)
+        drop_before = self.get_node_counter(*drop_counter)
+
+        #
+        # The rate limiter clears its slots once per seed interval. Let the
+        # interval expire so that the burst is measured against a cleared map.
+        #
+        self.sleep(0.2)
+
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        rx = self.pg0._get_capture() or []
+
+        admitted = self.get_node_counter(*sent_counter) - sent_before
+        admitted += self.get_node_counter(*drop_counter) - drop_before
+
+        #
+        # A map that divides the hash before selecting the bit only ever sets
+        # four slots on a 64-bit word, eight on a 32-bit one, so it answers at
+        # most that many of these packets.
+        #
+        self.assertGreater(admitted, 32)
+
+        #
+        # A map that marks every bit answers at most one of the two copies of
+        # a destination, so it answers at most one packet per destination. A
+        # mask that holds only 32 bits cannot set a bit of the upper half of a
+        # word: those packets are answered and never mark their slot, so both
+        # copies of the destinations that hash there are answered.
+        #
+        self.assertLessEqual(admitted, 127)
+
+        for pkt in rx:
+            icmp = pkt[ICMPv6DestUnreach]
+            # 0 = "No route to destination"
+            self.assertEqual(icmp.code, 0)
+
 
 class TestIP6Disabled(VppTestCase):
     """IPv6 disabled"""
