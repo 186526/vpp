@@ -445,11 +445,12 @@ vnet_gro_flow_table_flush (vlib_main_t * vm, gro_flow_table_t * flow_table,
   return 0;
 }
 
-static_always_inline void
-vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm,
-						 vnet_hw_if_tx_queue_t *txq,
+static_always_inline u8
+vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
 						 gro_flow_table_t *flow_table)
 {
+  u8 is_dispatched = 0;
+
   if (gro_flow_table_is_timeout (vm, flow_table))
     {
       u32 to[GRO_FLOW_TABLE_MAX_SIZE] = { 0 };
@@ -473,9 +474,12 @@ vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm,
 	      f->n_vectors++;
 	    }
 	  vlib_put_frame_to_node (vm, node_index, f);
+	  is_dispatched = 1;
 	}
       gro_flow_table_set_timeout (vm, flow_table, GRO_FLOW_TABLE_FLUSH);
     }
+
+  return is_dispatched;
 }
 
 static_always_inline u32

@@ -192,10 +192,9 @@ virtio_vring_buffering_read_from_back (virtio_vring_buffering_t * buffering)
   return bi;
 }
 
-static_always_inline void
-virtio_vring_buffering_schedule_node_on_dispatcher (
-  vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
-  virtio_vring_buffering_t *buffering)
+static_always_inline u8
+virtio_vring_buffering_schedule_node_on_dispatcher (vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
+						    virtio_vring_buffering_t *buffering)
 {
   if (buffering && virtio_vring_buffering_is_timeout (vm, buffering)
       && virtio_vring_n_buffers (buffering))
@@ -210,7 +209,9 @@ virtio_vring_buffering_schedule_node_on_dispatcher (
       vlib_put_frame_to_node (vm, buffering->node_index, f);
       virtio_vring_buffering_set_timeout (vm, buffering,
 					  VIRTIO_BUFFERING_TIMEOUT);
+      return 1;
     }
+  return 0;
 }
 
 static_always_inline u8 *

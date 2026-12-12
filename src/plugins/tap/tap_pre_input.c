@@ -38,9 +38,8 @@ tap_pre_input_inline (vlib_main_t *vm, tap_txq_t *txq_vring,
     {
       if (tap_txq_is_scheduled (txq_vring))
 	goto unlock;
-      vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq,
-						       txq_vring->flow_table);
-      tap_txq_set_scheduled (txq_vring);
+      if (vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, txq_vring->flow_table))
+	tap_txq_set_scheduled (txq_vring);
     unlock:
       CLIB_SPINLOCK_UNLOCK (txq_vring->lock);
     }

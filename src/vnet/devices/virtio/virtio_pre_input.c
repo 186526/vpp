@@ -19,10 +19,9 @@ virtio_pre_input_inline (vlib_main_t *vm, vnet_virtio_vring_t *txq_vring,
 	{
 	  if (virtio_txq_is_scheduled (txq_vring))
 	    goto unlock;
-	  if (packet_buffering)
-	    virtio_vring_buffering_schedule_node_on_dispatcher (
-	      vm, txq, txq_vring->buffering);
-	  virtio_txq_set_scheduled (txq_vring);
+	  if (packet_buffering &&
+	      virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering))
+	    virtio_txq_set_scheduled (txq_vring);
 	unlock:
 	  clib_spinlock_unlock (&txq_vring->lockp);
 	}
