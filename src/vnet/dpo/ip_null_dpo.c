@@ -208,34 +208,34 @@ ip_null_dpo_switch (vlib_main_t * vm,
 
 	while (n_left_from > 0 && n_left_to_next > 0)
 	{
-	    u32 a0, b0, c0, m0, drop0;
-	    vlib_buffer_t *p0;
-	    u32 bi0, indi0, next0;
-	    const ip_null_dpo_t *ind0;
-	    uword bm0;
+	  u32 a0, b0, c0, drop0;
+	  vlib_buffer_t *p0;
+	  u32 bi0, indi0, next0;
+	  const ip_null_dpo_t *ind0;
+	  uword bm0, m0, w0;
 
-	    bi0 = from[0];
-	    to_next[0] = bi0;
-	    from += 1;
-	    to_next += 1;
-	    n_left_from -= 1;
-	    n_left_to_next -= 1;
+	  bi0 = from[0];
+	  to_next[0] = bi0;
+	  from += 1;
+	  to_next += 1;
+	  n_left_from -= 1;
+	  n_left_to_next -= 1;
 
-	    p0 = vlib_get_buffer (vm, bi0);
+	  p0 = vlib_get_buffer (vm, bi0);
 
-	    /* lookup dst + src mac */
-	    indi0 =  vnet_buffer (p0)->ip.adj_index[VLIB_TX];
-	    ind0 = ip_null_dpo_get(indi0);
-	    next0 = IP_NULL_NEXT_DROP;
+	  /* lookup dst + src mac */
+	  indi0 = vnet_buffer (p0)->ip.adj_index[VLIB_TX];
+	  ind0 = ip_null_dpo_get (indi0);
+	  next0 = IP_NULL_NEXT_DROP;
 
-	    /*
-	     * rate limit - don't DoS the sender.
-	     */
-	    a0 = hash_seeds[0];
-	    b0 = hash_seeds[1];
-	    c0 = hash_seeds[2];
+	  /*
+	   * rate limit - don't DoS the sender.
+	   */
+	  a0 = hash_seeds[0];
+	  b0 = hash_seeds[1];
+	  c0 = hash_seeds[2];
 
-	    if (is_ip4)
+	  if (is_ip4)
 	    {
 		ip4_header_t *ip0 = vlib_buffer_get_current (p0);
 
@@ -262,14 +262,14 @@ ip_null_dpo_switch (vlib_main_t * vm,
 	    }
 
 	    c0 &= BITS (hash_bitmap) - 1;
-	    c0 = c0 / BITS (uword);
+	    w0 = c0 / BITS (uword);
 	    m0 = (uword) 1 << (c0 % BITS (uword));
 
-	    bm0 = hash_bitmap[c0];
+	    bm0 = hash_bitmap[w0];
 	    drop0 = (bm0 & m0) != 0;
 
 	    /* Mark it as seen. */
-	    hash_bitmap[c0] = bm0 | m0;
+	    hash_bitmap[w0] = bm0 | m0;
 
 	    if (PREDICT_FALSE(!drop0))
 	    {
