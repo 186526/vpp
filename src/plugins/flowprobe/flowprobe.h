@@ -134,10 +134,11 @@ typedef struct
   /** Expired passive timer indices, owned by the worker that drains them. */
   u32 **expired_passive_per_worker;
   /**
-   * Published view of whether the owning worker still has expired passive
-   * indices to drain.  The vector header above is private to its worker and
-   * must never be read from the main thread, so the worker publishes its
-   * backlog state here and the timer process polls this array instead.
+   * Published view of whether the owning worker still has work for the
+   * timer process: expired indices to drain, or a wheel that is due for a
+   * tick.  The vector header above is private to its worker and must never
+   * be read from the main thread, so the worker publishes this hint
+   * atomically and the timer process polls only this array.
    */
   u8 *expired_passive_backlog_per_worker;
   u64 *flush_completed_generation_per_worker[FLOW_N_VARIANTS];

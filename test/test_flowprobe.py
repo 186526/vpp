@@ -585,8 +585,28 @@ class Flowprobe(MethodHolder):
 
         self.collector.get_capture(3)
 
+        # With every passive entry expired and drained, the timer process must
+        # fall back to its idle 100ms cadence.  A vector left allocated (or a
+        # wheel left due) used to keep it polling at 100us, which shows up as
+        # a suspend count two orders of magnitude higher over this window.
+        suspends = self._timer_process_suspends()
+        self.sleep(1, "quiet interval for the timer process")
+        self.assertLessEqual(
+            self._timer_process_suspends() - suspends,
+            40,
+            "timer process kept the fast poll cadence without backlog",
+        )
+
         # cleanup
         ipfix.remove_vpp_config()
+
+    def _timer_process_suspends(self):
+        node = "flowprobe-timer-process"
+        reply = self.vapi.cli("show runtime " + node)
+        rows = [line.split() for line in reply.splitlines()]
+        counts = [int(fields[-3]) for fields in rows if fields and fields[0] == node]
+        self.assertEqual(len(counts), 1, rows)
+        return counts[0]
 
     def test_interface_dump(self):
         """Dump interfaces with IPFIX flow record generation enabled"""
