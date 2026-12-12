@@ -1543,7 +1543,7 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 
       if (ll && (state & LCP_ROUTER_NUD_CONFIRMED))
 	{
-	  mac_address_t current, mac;
+	  mac_address_t mac;
 	  ip_neighbor_flags_t flags;
 	  int rv;
 
@@ -1594,26 +1594,30 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 	   * with it, since the entry no longer holds the address that record
 	   * names.
 	   */
-	  if ((flags & IP_NEIGHBOR_FLAG_STATIC) &&
-	      lcp_router_neigh_static_unowned (&nh, sw_if_index, &current))
+	  if (flags & IP_NEIGHBOR_FLAG_STATIC)
 	    {
-	      if (0 != mac_address_cmp (&current, &mac))
-		{
-		  lcp_router_neigh_refuse ();
+	      mac_address_t current;
 
-		  LCP_ROUTER_ERROR ("refuse neighbor: %U %U, the static entry is not "
+	      if (lcp_router_neigh_static_unowned (&nh, sw_if_index, &current))
+		{
+		  if (0 != mac_address_cmp (&current, &mac))
+		    {
+		      lcp_router_neigh_refuse ();
+
+		      LCP_ROUTER_ERROR ("refuse neighbor: %U %U, the static entry is not "
+					"the plugin's",
+					format_ip_address, &nh, format_vnet_sw_if_index_name,
+					vnet_get_main (), sw_if_index);
+		    }
+		  else
+		    LCP_ROUTER_DBG ("ignore neighbor: %U %U, the static entry is not "
 				    "the plugin's",
 				    format_ip_address, &nh, format_vnet_sw_if_index_name,
 				    vnet_get_main (), sw_if_index);
-		}
-	      else
-		LCP_ROUTER_DBG ("ignore neighbor: %U %U, the static entry is not "
-				"the plugin's",
-				format_ip_address, &nh, format_vnet_sw_if_index_name,
-				vnet_get_main (), sw_if_index);
 
-	      lcp_router_neigh_static_forget (&nh, sw_if_index);
-	      return;
+		  lcp_router_neigh_static_forget (&nh, sw_if_index);
+		  return;
+		}
 	    }
 
 	  rv = ip_neighbor_add (&nh, &mac, sw_if_index, flags, NULL);
@@ -1634,6 +1638,15 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 
 	  if (rv)
 	    {
+	      /*
+	       * A failed add leaves the key with either no entry or one carrying
+	       * an address the record does not name: the module answers a
+	       * matching dynamic add with success, and the correction above is
+	       * the only other add that can reach an owned entry. The record has
+	       * nothing left to protect and is dropped.
+	       */
+	      lcp_router_neigh_static_forget (&nh, sw_if_index);
+
 	      lcp_router_neigh_refuse ();
 
 	      LCP_ROUTER_ERROR ("Failed to create neighbor: %U %U", format_ip_address, &nh,

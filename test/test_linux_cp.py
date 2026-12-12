@@ -4344,6 +4344,60 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
             "the permanent record overwrote the operator's static entry",
         )
 
+        # A delete names the entry whatever its kind, so the record the kernel
+        # holds for this address must not remove the operator's entry either.
+        # It is checked on its own: a delete carries no link layer address, so
+        # there is no same-address exception to keep it quiet.
+        refused_before = self._neigh_totals()["refused"]
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+        self.poll_for(
+            "the refused delete was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            self._neigh_static_entry(sw_if_index, address, operator_mac),
+            "a kernel delete removed a static entry the plugin does not own",
+        )
+        self.assertEqual(
+            self._neigh_entry(sw_if_index, address).flags,
+            flags,
+            "the refused delete changed the operator's flags",
+        )
+
+    def test_neigh_permanent_foreign_static_is_preserved(self):
+        """A permanent record does not overwrite a static entry it does not own"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.119"
+        operator_mac = "02:01:02:03:04:30"
+        kernel_mac = "02:01:02:03:04:31"
+        self.addCleanup(self._del_kernel_neighbor, address)
+
+        # A static entry no record put there. The neighbour module accepts a
+        # static add on it and writes the link layer address, which is the
+        # overwrite a permanent kernel record used to perform.
+        self._operator_static_neighbor(sw_if_index, address, operator_mac)
+        refused_before = self._neigh_totals()["refused"]
+
+        self.assertTrue(
+            self._add_kernel_neighbor(address, kernel_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+
+        self.poll_for(
+            "the refused permanent sync was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            self._neigh_static_entry(sw_if_index, address, operator_mac),
+            "a permanent record overwrote a static entry the plugin does not own",
+        )
+        self.assertFalse(
+            self._neigh_static_entry(sw_if_index, address, kernel_mac),
+            "the kernel's MAC replaced the operator's static entry",
+        )
+
     def test_neigh_noarp_foreign_static_is_preserved(self):
         """A noarp record does not overwrite a static entry it does not own"""
         sw_if_index = self.lo_interfaces[0].sw_if_index
