@@ -487,16 +487,14 @@ dpdk_clear_hw_interface_counters (u32 instance)
    * reset, so reset both before sampling the new baseline. */
   rte_eth_xstats_reset (xd->port_id);
 
-  if (rte_eth_stats_reset (xd->port_id) == 0)
-    {
-      rte_eth_stats_get (xd->port_id, &xd->stats);
-
-      /* dpdk_update_counters() copies stats to last_stats before each sample,
-       * so both have to hold the post-reset values. With the pre-reset values
-       * still cached, the next sample reports a decrease and the counters
-       * collected between the reset and that sample are dropped. */
-      clib_memcpy_fast (&xd->last_stats, &xd->stats, sizeof (xd->last_stats));
-    }
+  /* dpdk_update_counters() measures the next delta against the sample cached
+   * in xd->stats, so seed both caches with the post-reset sample; leaving the
+   * pre-reset values there reports the next delta as a decrease and drops the
+   * counters collected after the reset. rte_eth_stats_get() zeroes xd->stats
+   * before it can fail, so last_stats only follows a sample that succeeded.
+   * Counters collected between the reset and this sample are not credited. */
+  if (rte_eth_stats_reset (xd->port_id) == 0 && rte_eth_stats_get (xd->port_id, &xd->stats) == 0)
+    clib_memcpy_fast (&xd->last_stats, &xd->stats, sizeof (xd->last_stats));
 }
 
 static clib_error_t *
