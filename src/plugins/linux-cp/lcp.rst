@@ -238,8 +238,13 @@ cumulative counters are kept for the lifetime of the process, and
 ``Refused`` counts neighbour adds the neighbour module rejected, and the
 adds and deletes the plugin turned away to preserve a static entry that
 is not its own. A static record that carries the address the entry
-already holds is turned away without being counted. ``Replaced`` counts
-static entries the plugin corrected with a delete and add.
+already holds is turned away without being counted. A refusal is
+reported in the log at error level when it is a change the operator can
+act on and at debug level when a dump repeats it: the differing-address
+static add and a delete outside a synchronization are errors, while the
+same-address static add and a delete the dump synthesizes from a record
+with no usable address are not. ``Replaced`` counts static entries the
+plugin corrected with a delete and add.
 ``Stale skipped`` counts records the kernel reported as revalidating,
 outside a synchronization; a dump repeats the state of every
 revalidating neighbour it holds, so those are not counted.

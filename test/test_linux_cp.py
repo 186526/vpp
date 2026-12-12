@@ -4464,6 +4464,15 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
             lambda: self._neigh_totals()["refused"] > refused_before,
             True,
         )
+        # The notice level is the default, so the error line has to be in the
+        # log without a debug level being enabled: an operator reading the
+        # counter has to be able to find out why it moved.
+        logging = self.vapi.cli("show logging")
+        self.assertIn(
+            f"refuse neighbor del: {address} loop0, the static entry is not "
+            "the plugin's",
+            logging,
+        )
         self.assertTrue(
             self._neigh_static_entry(sw_if_index, address, operator_mac),
             "a kernel delete removed a static entry the plugin does not own",

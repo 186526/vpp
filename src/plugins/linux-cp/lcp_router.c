@@ -1417,8 +1417,23 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
 	{
 	  lcp_router_neigh_refuse ();
 
-	  LCP_ROUTER_DBG ("ignore neighbour del of a static entry: %U %U", format_ip_address, &nh,
-			  format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	  /*
+	   * Outside a synchronization a delete arrives from the notification
+	   * stream, as an operator's `ip neigh del` or as a neighbour the kernel
+	   * gave up on: both happen once, so it is reported at a level an
+	   * operator can read without enabling debug logging. Inside one, the
+	   * delete is synthesized from a dump record that carries no usable
+	   * address, and the next synchronization delivers that record again, so
+	   * it is reported at debug level instead.
+	   */
+	  if (lcp_router_neigh_sync_active)
+	    LCP_ROUTER_DBG ("ignore neighbour del of a static entry: %U %U", format_ip_address, &nh,
+			    format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	  else
+	    LCP_ROUTER_ERROR ("refuse neighbor del: %U %U, the static entry is not "
+			      "the plugin's",
+			      format_ip_address, &nh, format_vnet_sw_if_index_name,
+			      vnet_get_main (), sw_if_index);
 
 	  lcp_router_neigh_static_forget (&nh, sw_if_index);
 	  return;
@@ -1583,9 +1598,9 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 	   * or noarp record would strip an operator's pin or replace the address
 	   * the entry holds even when the record names that same address. Such a
 	   * record is only a change when it carries a different address, so only
-	   * that one is counted; refusing the others would count the same record
-	   * again on every resynchronization. Only a static add is checked here,
-	   * so a dynamic add takes no lookup.
+	   * that one is counted and reported at error level; the others repeat on
+	   * every resynchronization and are reported at debug level instead. Only
+	   * a static add is checked here, so a dynamic add takes no lookup.
 	   *
 	   * An entry that is not the plugin's is not recorded as its own either:
 	   * recording it would make the plugin the entry's owner, and a later
