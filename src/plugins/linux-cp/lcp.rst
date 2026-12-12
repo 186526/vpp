@@ -199,6 +199,18 @@ counted as replaced. The correction is not made when the entry no
 longer carries the address the plugin wrote: an operator has
 reprogrammed it since, and it is that owner's to change.
 
+The rule also covers the static entries the plugin never wrote, on the
+paths the neighbour module leaves open to the kernel. The module refuses
+a dynamic add on a static entry, but a static add writes the link layer
+address of an existing entry, and a delete removes the entry it names
+whatever its kind. A record the kernel marks permanent or ``NUD_NOARP``
+would therefore replace an operator's entry, and a kernel delete would
+remove it. Both are refused by the plugin without reaching the module,
+so a static entry an operator programmed survives every record the
+kernel reports for its address. A refusal is counted the same way a
+rejection by the module is. Deciding it takes one lookup: on a delete,
+and on a static add, which a dynamic add does not take.
+
 Refusals are counted, whether or not the plugin can correct them. Three
 cumulative counters are kept for the lifetime of the process, and
 ``show lcp neighbors`` prints them::
@@ -207,11 +219,12 @@ cumulative counters are kept for the lifetime of the process, and
   Replaced: 0
   Stale skipped: 0
 
-``Refused`` counts neighbour adds the neighbour module rejected.
-``Replaced`` counts static entries the plugin corrected with a delete
-and add. ``Stale skipped`` counts records the kernel reported as
-revalidating, outside a synchronization; a dump repeats the state of
-every revalidating neighbour it holds, so those are not counted.
+``Refused`` counts neighbour adds the neighbour module rejected, and the
+adds and deletes the plugin turned away to preserve a static entry that
+is not its own. ``Replaced`` counts static entries the plugin corrected
+with a delete and add. ``Stale skipped`` counts records the kernel
+reported as revalidating, outside a synchronization; a dump repeats the
+state of every revalidating neighbour it holds, so those are not counted.
 
 The same three numbers are published in the statistics segment as
 ``/lcp/neighbor/refused``, ``/lcp/neighbor/replaced`` and

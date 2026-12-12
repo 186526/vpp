@@ -181,6 +181,13 @@ lcp_router_neigh_stat_publish (u32 entry, u64 value)
     vlib_stats_set_gauge (entry, value);
 }
 
+static void
+lcp_router_neigh_refuse (void)
+{
+  lcp_router_neigh_refused++;
+  lcp_router_neigh_stat_publish (lcp_router_neigh_refused_stat, lcp_router_neigh_refused);
+}
+
 /*
  * The static neighbours the plugin installed, by address and interface. The
  * kernel owns a static neighbour under linux-cp: the plugin installs one for
@@ -322,18 +329,56 @@ lcp_router_neigh_find (const ip_address_t *ip, u32 sw_if_index)
  * an entry the plugin never installed is not its own either.
  */
 static u8
-lcp_router_neigh_static_owned (const ip_address_t *ip, u32 sw_if_index)
+lcp_router_neigh_static_owned_mac (const ip_address_t *ip, u32 sw_if_index,
+				   const mac_address_t *current)
 {
-  mac_address_t recorded, current;
-  ip_neighbor_flags_t current_flags;
+  mac_address_t recorded;
 
   if (!lcp_router_neigh_static_recorded (ip, sw_if_index, &recorded))
     return 0;
 
+  return (0 == mac_address_cmp (current, &recorded));
+}
+
+static u8
+lcp_router_neigh_static_owned (const ip_address_t *ip, u32 sw_if_index)
+{
+  mac_address_t current;
+  ip_neighbor_flags_t current_flags;
+
   if (!ip_neighbor_lookup (ip, sw_if_index, &current, &current_flags))
     return 0;
 
-  return (0 == mac_address_cmp (&current, &recorded));
+  return lcp_router_neigh_static_owned_mac (ip, sw_if_index, &current);
+}
+
+/*
+ * Whether the static entry at a key belongs to someone else. A static entry in
+ * VPP is changed only by the owner that installed it, and the neighbour module
+ * enforces that for a dynamic add only: it refuses such an add on a static
+ * entry, but writes the link layer address of an existing entry for a static
+ * add, and removes whatever entry a delete names. A record the kernel marks
+ * permanent or NUD_NOARP would therefore reach an entry the plugin never
+ * wrote, or one an operator reprogrammed since, and a delete of either would
+ * remove it.
+ *
+ * The link layer address the module holds for the entry is returned to the
+ * caller, which decides whether the record it is holding would change it. An
+ * entry the module does not hold is not foreign: a static add creates it, and
+ * a delete has nothing to remove.
+ */
+static u8
+lcp_router_neigh_static_unowned (const ip_address_t *ip, u32 sw_if_index, mac_address_t *current)
+{
+  ip_neighbor_flags_t current_flags;
+
+  if (!ip_neighbor_lookup (ip, sw_if_index, current, &current_flags))
+    return 0;
+
+  if (!(current_flags & IP_NEIGHBOR_FLAG_STATIC))
+    return 0;
+
+  return !lcp_router_neigh_static_owned_mac (ip, sw_if_index, current);
 }
 
 /*
@@ -344,13 +389,23 @@ lcp_router_neigh_static_owned (const ip_address_t *ip, u32 sw_if_index)
  * holds for it; an entry that is dynamic has nothing the plugin would later
  * correct, and any record left over for the key belongs to an entry that is
  * gone.
+ *
+ * An entry the plugin did not write is never recorded. A static add carries
+ * the module past its own refusal, so a record the kernel marks permanent or
+ * NUD_NOARP can name an entry an operator programmed; recording that entry
+ * would make the plugin its owner, and the next record for the address would
+ * then be allowed to change it. Ownership is taken only where the plugin
+ * already held it, which is what the caller's check decided.
  */
 static void
 lcp_router_neigh_static_reconcile (const ip_address_t *ip, u32 sw_if_index,
-				   ip_neighbor_flags_t flags)
+				   ip_neighbor_flags_t flags, u8 unowned)
 {
   mac_address_t recorded, current;
   ip_neighbor_flags_t current_flags;
+
+  if (unowned)
+    return;
 
   if (!(flags & IP_NEIGHBOR_FLAG_STATIC) &&
       !lcp_router_neigh_static_recorded (ip, sw_if_index, &recorded))
@@ -1321,6 +1376,7 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
 
   if (~0 != sw_if_index)
     {
+      mac_address_t current;
       ip_address_t nh;
       int rv;
       struct nl_addr *rna;
@@ -1333,8 +1389,23 @@ lcp_router_neigh_del (struct rtnl_neigh *rn)
       if (ip46_address_is_multicast (&ip_addr_46 (&nh)))
 	{
 	  LCP_ROUTER_DBG ("ignore neighbor del: %U %U", format_ip_address, &nh,
-			  format_vnet_sw_if_index_name, vnet_get_main (),
-			  sw_if_index);
+			  format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
+	  return;
+	}
+
+      /*
+       * The kernel may only change the static entries it owns through this
+       * plugin, which are the ones the plugin wrote from its records. A
+       * delete names the entry whatever its kind, so a static entry an
+       * operator programmed would be removed as surely as one the plugin
+       * wrote, and the owner of an entry is the only one that may remove it.
+       */
+      if (lcp_router_neigh_static_unowned (&nh, sw_if_index, &current))
+	{
+	  lcp_router_neigh_refuse ();
+
+	  LCP_ROUTER_DBG ("ignore neighbour del of a static entry: %U %U", format_ip_address, &nh,
+			  format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
 	  return;
 	}
 
@@ -1457,8 +1528,9 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 
       if (ll && (state & LCP_ROUTER_NUD_CONFIRMED))
 	{
-	  mac_address_t mac;
+	  mac_address_t current, mac;
 	  ip_neighbor_flags_t flags;
+	  u8 unowned;
 	  int rv;
 
 	  if (nl_addr_get_len (ll) != sizeof (mac_address_t))
@@ -1475,8 +1547,6 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 	  else
 	    flags = IP_NEIGHBOR_FLAG_DYNAMIC;
 
-	  rv = ip_neighbor_add (&nh, &mac, sw_if_index, flags, NULL);
-
 	  /*
 	   * A static entry is only changed by its owner. The kernel owns the
 	   * static neighbours the plugin installed from its records, and it can
@@ -1490,7 +1560,42 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 	   * or an operator has reprogrammed it since and it is that owner's to
 	   * change. An entry with no ownership record was never installed by the
 	   * plugin, and is left untouched as well.
+	   *
+	   * A static entry the plugin did not write is left untouched before the
+	   * add, not after it. ip_neighbor_add() refuses a dynamic add on a static
+	   * entry, but it writes the link layer address of an existing entry for
+	   * a static add, so a permanent or noarp record would otherwise replace
+	   * the one an operator programmed. Such a record is only a change when
+	   * it carries a different address: with the address the entry already
+	   * holds it writes nothing new, and refusing it would count the same
+	   * record again on every resynchronization. Only a static add is checked
+	   * here, so a dynamic add takes no lookup.
+	   *
+	   * An entry that is not the plugin's is not recorded as its own either,
+	   * even when the add carried the address the entry already holds:
+	   * recording it would make the plugin the entry's owner, and a later
+	   * record for the address would then be allowed to change an entry an
+	   * operator programmed.
 	   */
+	  unowned = 0;
+	  if (flags & IP_NEIGHBOR_FLAG_STATIC)
+	    {
+	      unowned = lcp_router_neigh_static_unowned (&nh, sw_if_index, &current);
+
+	      if (unowned && (0 != mac_address_cmp (&current, &mac)))
+		{
+		  lcp_router_neigh_refuse ();
+
+		  LCP_ROUTER_ERROR ("refuse neighbor: %U %U, the static entry is not "
+				    "the plugin's",
+				    format_ip_address, &nh, format_vnet_sw_if_index_name,
+				    vnet_get_main (), sw_if_index);
+		  return;
+		}
+	    }
+
+	  rv = ip_neighbor_add (&nh, &mac, sw_if_index, flags, NULL);
+
 	  if (VNET_API_ERROR_ENTRY_ALREADY_EXISTS == rv &&
 	      lcp_router_neigh_static_owned (&nh, sw_if_index))
 	    {
@@ -1507,16 +1612,14 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 
 	  if (rv)
 	    {
-	      lcp_router_neigh_refused++;
-	      lcp_router_neigh_stat_publish (lcp_router_neigh_refused_stat,
-					     lcp_router_neigh_refused);
+	      lcp_router_neigh_refuse ();
 
 	      LCP_ROUTER_ERROR ("Failed to create neighbor: %U %U", format_ip_address, &nh,
 				format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);
 	    }
 	  else
 	    {
-	      lcp_router_neigh_static_reconcile (&nh, sw_if_index, flags);
+	      lcp_router_neigh_static_reconcile (&nh, sw_if_index, flags, unowned);
 
 	      LCP_ROUTER_DBG ("neighbor add: %U %U", format_ip_address, &nh,
 			      format_vnet_sw_if_index_name, vnet_get_main (), sw_if_index);

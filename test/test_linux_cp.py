@@ -4188,6 +4188,157 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
             False,
         )
 
+    def test_neigh_permanent_foreign_static_is_preserved(self):
+        """A permanent record does not overwrite a static entry it does not own"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.119"
+        operator_mac = "02:01:02:03:04:30"
+        kernel_mac = "02:01:02:03:04:31"
+        self.addCleanup(self._del_kernel_neighbor, address)
+
+        # A static entry no record put there. The neighbour module accepts a
+        # static add on it and writes the link layer address, which is the
+        # overwrite a permanent kernel record used to perform.
+        self.vapi.ip_neighbor_add_del(
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=1,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        self.addCleanup(
+            self.vapi.ip_neighbor_add_del,
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=0,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        refused_before = self._neigh_totals()["refused"]
+
+        self.assertTrue(
+            self._add_kernel_neighbor(address, kernel_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+
+        self.poll_for(
+            "the refused permanent sync was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            find_nbr(self, sw_if_index, address, is_static=1, mac=operator_mac),
+            "a permanent record overwrote a static entry the plugin does not own",
+        )
+        self.assertFalse(
+            find_nbr(self, sw_if_index, address, mac=kernel_mac),
+            "the kernel's MAC replaced the operator's static entry",
+        )
+
+    def test_neigh_noarp_foreign_static_is_preserved(self):
+        """A noarp record does not overwrite a static entry it does not own"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.120"
+        operator_mac = "02:01:02:03:04:32"
+        kernel_mac = "02:01:02:03:04:33"
+        self.addCleanup(self._del_kernel_neighbor, address)
+
+        self.vapi.ip_neighbor_add_del(
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=1,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        self.addCleanup(
+            self.vapi.ip_neighbor_add_del,
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=0,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        refused_before = self._neigh_totals()["refused"]
+
+        self.assertTrue(
+            self._add_kernel_neighbor(address, kernel_mac, "noarp"),
+            "the kernel did not keep the record in NOARP",
+        )
+
+        self.poll_for(
+            "the refused noarp sync was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            find_nbr(self, sw_if_index, address, is_static=1, mac=operator_mac),
+            "a noarp record overwrote a static entry the plugin does not own",
+        )
+
+    def test_neigh_delete_preserves_foreign_static(self):
+        """A kernel delete does not remove a static entry it does not own"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.121"
+        operator_mac = "02:01:02:03:04:34"
+        self.addCleanup(self._del_kernel_neighbor, address)
+
+        # The kernel holds a record for the address, so the delete below is a
+        # delete the plugin is told about, and not the record of a neighbour
+        # the kernel never had.
+        self.vapi.ip_neighbor_add_del(
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=1,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        self.addCleanup(
+            self.vapi.ip_neighbor_add_del,
+            sw_if_index,
+            operator_mac,
+            address,
+            is_add=0,
+            flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+        refused_before = self._neigh_totals()["refused"]
+
+        self.assertTrue(
+            self._add_kernel_neighbor(address, operator_mac, "permanent"),
+            "the kernel did not keep the record in PERMANENT",
+        )
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+
+        self.poll_for(
+            "the refused delete was counted",
+            lambda: self._neigh_totals()["refused"] > refused_before,
+            True,
+        )
+        self.assertTrue(
+            find_nbr(self, sw_if_index, address, is_static=1, mac=operator_mac),
+            "a kernel delete removed a static entry the plugin does not own",
+        )
+
+    def test_neigh_owned_static_delete_still_reaches_vpp(self):
+        """A delete of a static entry the plugin wrote removes it"""
+        sw_if_index = self.lo_interfaces[0].sw_if_index
+        address = "10.10.1.122"
+        mac = "02:01:02:03:04:35"
+        self.addCleanup(self._del_kernel_neighbor, address)
+
+        self.assertTrue(self._add_kernel_neighbor(address, mac, "permanent"))
+        self.poll_for(
+            f"{address} in VPP with {mac}",
+            lambda: find_nbr(self, sw_if_index, address, is_static=1, mac=mac),
+            True,
+        )
+
+        del_namespace_neighbor(self.ns_name, "hloop0", address)
+        self.poll_for(
+            f"{address} removed from VPP",
+            lambda: find_nbr(self, sw_if_index, address),
+            False,
+        )
+
     def test_neigh_resync_keeps_unsynced_dynamic_neighbor(self):
         """A dynamic neighbour the kernel never dumped survives with the flag off"""
         sw_if_index = self._add_unsynced_neighbor("10.10.1.101", "02:01:02:03:04:07")
