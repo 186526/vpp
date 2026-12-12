@@ -589,10 +589,25 @@ flowprobe_expired_timer_callback (u32 * expired_timers)
   u32 my_cpu_number = vm->thread_index;
   int i;
   u32 poolindex;
+  flowprobe_entry_t *e;
 
+  /*
+   * The wheel frees an expired timer slot before calling this callback, so
+   * the entry no longer has a timer in the wheel and its recorded handle
+   * already names a free slot.  Clear the handle for entries that are still
+   * live: the walker drains this vector later in the same interrupt, and
+   * until then nobody may stop the stale handle, which may already belong
+   * to a different timer.  A freed entry keeps its index in the vector as a
+   * tombstone the walker consumes, but is otherwise left alone.
+   */
   for (i = 0; i < vec_len (expired_timers); i++)
     {
       poolindex = expired_timers[i] & 0x7FFFFFFF;
+      if (!pool_is_free_index (fm->pool_per_worker[my_cpu_number], poolindex))
+	{
+	  e = pool_elt_at_index (fm->pool_per_worker[my_cpu_number], poolindex);
+	  e->passive_timer_handle = ~0;
+	}
       vec_add1 (fm->expired_passive_per_worker[my_cpu_number], poolindex);
     }
 }
@@ -618,6 +633,7 @@ flowprobe_create_state_tables (u32 active_timer)
     {
       vec_validate (fm->timers_per_worker, num_threads - 1);
       vec_validate (fm->expired_passive_per_worker, num_threads - 1);
+      vec_validate (fm->expired_passive_backlog_per_worker, num_threads - 1);
       vec_validate (fm->hash_per_worker, num_threads - 1);
       vec_validate (fm->pool_per_worker, num_threads - 1);
 
@@ -670,7 +686,9 @@ flowprobe_clear_state_if_index (u32 sw_if_index)
 		  e->packetcount = 0;
 		  e->octetcount = 0;
 		  e->prot.tcp.flags = 0;
-		  if (fm->passive_timer > 0)
+		  /* ~0 marks a timer that already expired: its handle refers
+		   * to a freed wheel slot, so it must not be stopped. */
+		  if (fm->passive_timer > 0 && e->passive_timer_handle != ~0)
 		    {
 		      tw_timer_stop_2t_1w_2048sl (
 			fm->timers_per_worker[worker_i],
@@ -1602,22 +1620,21 @@ timer_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
   vec_reset_length (event_data);
 
   int i;
-  if (vlib_get_n_threads () == 0)
-    vec_add1 (worker_vms, vm);
-  else
+  for (i = 0; i < vlib_get_n_threads (); i++)
     {
-      for (i = 0; i < vlib_get_n_threads (); i++)
-	{
-	  worker_vm = vlib_get_main_by_index (i);
-	  if (worker_vm)
-	    vec_add1 (worker_vms, worker_vm);
-	}
+      worker_vm = vlib_get_main_by_index (i);
+      if (worker_vm)
+	vec_add1 (worker_vms, worker_vm);
     }
   f64 sleep_duration = 0.1;
 
   while (1)
     {
-      /* Send an interrupt to each timer input node */
+      /*
+       * Wake each timer input node and shorten the poll interval while any
+       * worker reports backlog.  See expired_passive_backlog_per_worker for
+       * why the worker vectors themselves are never read here.
+       */
       sleep_duration = 0.1;
       for (i = 0; i < vec_len (worker_vms); i++)
 	{
@@ -1626,8 +1643,13 @@ timer_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
 	    {
 	      vlib_node_set_interrupt_pending (worker_vm,
 					       flowprobe_walker_node.index);
-	      sleep_duration =
-		(fm->expired_passive_per_worker[i] > 0) ? 1e-4 : 0.1;
+	      /* Address the published array by thread_index, the key the
+	       * packet path indexes it with.  vec_len() is 0 when the array
+	       * was never allocated. */
+	      if (worker_vm->thread_index < vec_len (fm->expired_passive_backlog_per_worker) &&
+		  clib_atomic_load_acq_n (
+		    &fm->expired_passive_backlog_per_worker[worker_vm->thread_index]))
+		sleep_duration = 1e-4;
 	    }
 	}
       vlib_process_suspend (vm, sleep_duration);

@@ -96,6 +96,13 @@ typedef struct
   timestamp_nsec_t flow_end;
   f64 last_updated;
   f64 last_exported;
+  /** Handle of the passive timer armed for this entry, or ~0 when none is
+   * armed.  Only the worker that owns this pool element arms, stops or
+   * clears it.  The wheel frees an expired slot before delivering the
+   * expiry, so a handle whose timer already fired names a free slot;
+   * flowprobe_expired_timer_callback clears the handle of every live entry
+   * it reports, before that entry is looked at again, which is what keeps a
+   * stop from reaching such a slot. */
   u32 passive_timer_handle;
   union
   {
@@ -131,7 +138,16 @@ typedef struct
   u32 **hash_per_worker;
   flowprobe_entry_t **pool_per_worker;
   TWT (tw_timer_wheel) ** timers_per_worker;
+  /** Expired passive timer indices, owned by the worker that drains them. */
   u32 **expired_passive_per_worker;
+  /**
+   * Published view of whether the owning worker still has work for the
+   * timer process: expired indices to drain, or a wheel that is due for a
+   * tick.  The vector header above is private to its worker and must never
+   * be read from the main thread, so the worker publishes this hint
+   * atomically and the timer process polls only this array.
+   */
+  u8 *expired_passive_backlog_per_worker;
   u64 *flush_completed_generation_per_worker[FLOW_N_VARIANTS];
   u64 flush_generation[FLOW_N_VARIANTS];
 

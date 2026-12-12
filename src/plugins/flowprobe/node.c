@@ -14,7 +14,7 @@
 #include <vnet/udp/udp_local.h>
 #include <vlibmemory/api.h>
 
-static void flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e);
+static bool flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e);
 
 /**
  * @file node.c
@@ -395,6 +395,13 @@ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
   fm->hash_per_worker[my_cpu_number][h] = *poolindex;
 
   e->key = *k;
+  /* pool_get() hands back a recycled element without clearing it. */
+  e->packetcount = 0;
+  e->octetcount = 0;
+  e->prot.tcp.flags = 0;
+  /* No timer in the wheel until one is started below; never leave a stale
+   * handle that a later stop would apply to someone else's timer. */
+  e->passive_timer_handle = ~0;
 
   if (fm->passive_timer > 0)
     {
@@ -527,13 +534,45 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
       e = flowprobe_lookup (my_cpu_number, &k, &poolindex, &collision);
       if (collision)
 	{
-	  /* Flush data and clean up entry for reuse. */
-	  if (e->packetcount)
-	    flowprobe_export_entry (vm, e);
-	  e->key = k;
-	  e->flow_start = timestamp;
 	  vlib_node_increment_counter (vm, node->node_index,
 				       FLOWPROBE_ERROR_COLLISION, 1);
+	  /*
+	   * The hash slot is taken by a different flow.  Reuse the entry only
+	   * once its counters have been flushed: export appends the record to
+	   * the pending IPFIX buffer and only sends it when the buffer fills,
+	   * so an export that fails to obtain a buffer leaves the old counters
+	   * pending here.  Rewriting the key then would report the old traffic
+	   * under the new flow, so a failed export keeps the old key and
+	   * counters and this packet is not accounted; forwarding is
+	   * unaffected either way.
+	   */
+	  if (e->packetcount == 0 || flowprobe_export_entry (vm, e))
+	    {
+	      e->key = k;
+	      e->flow_start = timestamp;
+	      e->last_exported = now;
+	      /*
+	       * The entry now carries a different flow, so the passive
+	       * lifetime starts over.  A timer still armed for the previous
+	       * flow is replaced by a full interval, and an expiry already
+	       * queued for the entry finds the handle armed again and is
+	       * dropped by the walk, so it cannot end the new flow early.
+	       * The interval is at least one tick because tw_timer_start
+	       * asserts a nonzero one.
+	       */
+	      if (fm->passive_timer > 0)
+		{
+		  if (e->passive_timer_handle != ~0)
+		    tw_timer_stop_2t_1w_2048sl (fm->timers_per_worker[my_cpu_number],
+						e->passive_timer_handle);
+		  e->passive_timer_handle = tw_timer_start_2t_1w_2048sl (
+		    fm->timers_per_worker[my_cpu_number], poolindex, 0, fm->passive_timer);
+		}
+	      else
+		e->passive_timer_handle = ~0;
+	    }
+	  else
+	    return;
 	}
       if (!e)			/* Create new entry */
 	{
@@ -716,8 +755,8 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
   return b0;
 }
 
-static void
-flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+static bool
+flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e)
 {
   u32 my_cpu_number = vm->thread_index;
   flowprobe_main_t *fm = &flowprobe_main;
@@ -736,7 +775,7 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
   b0 = flowprobe_get_buffer (vm, which);
   /* No available buffer, what to do... */
   if (b0 == 0)
-    return;
+    return false;
 
   if (flags & FLOW_RECORD_L3)
     {
@@ -771,6 +810,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
   /* Time to flush the buffer? */
   if (offset + fm->template_size[which] > exp->path_mtu)
     flowprobe_export_send (vm, b0, which);
+
+  return true;
 }
 
 uword
@@ -1073,7 +1114,13 @@ flowprobe_walker_process (vlib_main_t * vm,
   flowprobe_main_t *fm = &flowprobe_main;
   flowprobe_entry_t *e;
   ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+  u32 cpu_index = os_get_thread_index ();
 
+  /*
+   * A flush owns the pools until it completes.  Nothing here drains the
+   * queue or advances the wheel, so this path has no new work to publish:
+   * keep the last hint and let the next walk update it.
+   */
   if (clib_atomic_load_acq_n (&fm->flush_in_progress))
     return 0;
 
@@ -1085,52 +1132,110 @@ flowprobe_walker_process (vlib_main_t * vm,
       ip_address_is_zero (&exp->src_address))
     {
       fm->disabled = true;
+      /*
+       * Nothing is drained while disabled, so clear the backlog hint here
+       * instead of at the end of the walk; leaving it set would make the
+       * timer process poll this node at the spin rate indefinitely.
+       */
+      clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index], 0);
       return 0;
     }
   fm->disabled = false;
 
-  u32 cpu_index = os_get_thread_index ();
-  u32 *to_be_removed = 0, *i;
+  u32 *i;
 
   /*
    * Tick the timer when required and process the vector of expired
    * timers
    */
   f64 start_time = vlib_time_now (vm);
-  u32 count = 0;
+  u32 consumed = 0;
+  u32 exported = 0;
 
   tw_timer_expire_timers_2t_1w_2048sl (fm->timers_per_worker[cpu_index],
 				       start_time);
 
   vec_foreach (i, fm->expired_passive_per_worker[cpu_index])
   {
-    u32 exported = 0;
     f64 now = vlib_time_now (vm);
-    if (now > start_time + 100e-6
-	|| exported > FLOW_MAXIMUM_EXPORT_ENTRIES - 1)
+    if (now > start_time + 100e-6 || exported >= FLOW_MAXIMUM_EXPORT_ENTRIES)
       break;
+
+    /* Consume the slot whether or not it still names a live entry: a
+     * timer that fired for an entry deleted meanwhile must not pin the
+     * prefix of the backlog forever. */
+    consumed++;
+
+    /*
+     * Passive expiry is off, so nothing in the table has a timer of its
+     * own: this index is left over from a passive lifetime that ended
+     * before the parameters changed.  The pool element may already belong
+     * to a different flow, and its age cannot be compared against a zero
+     * interval without expiring it at once, so drop the reference.
+     */
+    if (fm->passive_timer == 0)
+      continue;
 
     if (pool_is_free_index (fm->pool_per_worker[cpu_index], *i))
       {
-	clib_warning ("Element is %d is freed already\n", *i);
+	/* The entry was already removed, by a teardown or by an earlier
+	 * reference to it in this same queue: nothing left to do. */
 	continue;
       }
-    else
-      e = pool_elt_at_index (fm->pool_per_worker[cpu_index], *i);
+    e = pool_elt_at_index (fm->pool_per_worker[cpu_index], *i);
 
     /* Check last update timestamp. If it is longer than passive time nuke
      * entry. Otherwise restart timer with what's left
      * Premature passive timer by more than 10%
      */
-    if ((now - e->last_updated) < (u64) (fm->passive_timer * 0.9))
+    if (e->passive_timer_handle != ~0)
       {
-	u64 delta = fm->passive_timer - (now - e->last_updated);
-	e->passive_timer_handle = tw_timer_start_2t_1w_2048sl
-	  (fm->timers_per_worker[cpu_index], *i, 0, delta);
+	/*
+	 * A timer is still armed for this entry: the queued index is a stale
+	 * reference left by an expiry that was superseded (the flow was
+	 * reused, or its timer was restarted), so acting on it would cut the
+	 * live passive lifetime short.  Drop the reference and leave the
+	 * armed timer alone.
+	 */
+	continue;
+      }
+    if ((now - e->last_updated) < (f64) fm->passive_timer * 0.9)
+      {
+	u64 delta = (u64) (fm->passive_timer - (now - e->last_updated));
+	e->passive_timer_handle = tw_timer_start_2t_1w_2048sl (fm->timers_per_worker[cpu_index], *i,
+							       0, clib_max (delta, 1));
       }
     else			/* Nuke entry */
       {
-	vec_add1 (to_be_removed, *i);
+	/*
+	 * Delete the entry only once its pending counters are on their way:
+	 * export appends the record to the pending IPFIX buffer and reports
+	 * failure when no buffer is available, so a failed export keeps the
+	 * counters in the entry.  Retry on the next tick instead of dropping
+	 * the traffic.  A successful export resets the counters.  Every
+	 * attempt counts against the per-walk budget, successful or not.
+	 */
+	if (e->packetcount)
+	  {
+	    exported++;
+	    if (!flowprobe_export_entry (vm, e))
+	      {
+		e->passive_timer_handle =
+		  tw_timer_start_2t_1w_2048sl (fm->timers_per_worker[cpu_index], *i, 0, 1);
+		continue;
+	      }
+	  }
+	/*
+	 * Delete right away instead of deferring to the end of the walk: the
+	 * same index can be queued twice (an expiry left pending, then the
+	 * entry reused and its new timer expired), and releasing one pool
+	 * element twice corrupts the free list.  The pool and hash table are
+	 * separate from the index vector this loop walks, so deleting here
+	 * does not disturb the iteration; a later duplicate reference then
+	 * finds the element free and is skipped above.
+	 */
+	flowprobe_delete_by_index (cpu_index, *i);
+	continue;
       }
     /* If anything to report send it to the exporter */
     if (e->packetcount && now > e->last_exported + fm->active_timer)
@@ -1138,13 +1243,18 @@ flowprobe_walker_process (vlib_main_t * vm,
 	exported++;
 	flowprobe_export_entry (vm, e);
       }
-    count++;
   }
-  if (count)
-    vec_delete (fm->expired_passive_per_worker[cpu_index], count, 0);
-
-  vec_foreach (i, to_be_removed) flowprobe_delete_by_index (cpu_index, *i);
-  vec_free (to_be_removed);
+  if (consumed)
+    vec_delete (fm->expired_passive_per_worker[cpu_index], consumed, 0);
+  /*
+   * The timer process polls this worker whenever the published hint is set.
+   * Work remains when indices are still queued, or when the wheel itself is
+   * due: a partially drained wheel keeps the remainder in the current slot
+   * and does not advance its clock, so nothing may wait for the next tick.
+   */
+  bool backlog = vec_len (fm->expired_passive_per_worker[cpu_index]) > 0 ||
+		 fm->timers_per_worker[cpu_index]->next_run_time <= vlib_time_now (vm);
+  clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index], backlog);
 
   return 0;
 }
