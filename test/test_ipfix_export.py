@@ -9,6 +9,7 @@ from config import config
 from framework import VppTestCase
 from ipfix import IPFIX, Template
 from test_flowprobe import VppCFLOW
+from vpp_papi import VppEnum
 from vpp_pg_interface import CaptureTimeoutError
 
 
@@ -100,6 +101,39 @@ class TestIpfixExporter(VppTestCase):
 
     def remove_classify_table(self, table, table_args):
         self.vapi.classify_add_del_table(is_add=False, table_index=table, **table_args)
+
+    def test_classify_tables_dump_reports_configured_values(self):
+        """Classify stream and table dumps report the configured values"""
+
+        # without a collector the reporting process disables itself when it
+        # visits the new report, which would break every later test
+        self.configure_exporter(self.pg0.remote_ip4, 20)
+        table, table_args = self.add_classify_table()
+        try:
+            stream = self.add_classify_report(table)
+            try:
+                details = self.vapi.ipfix_classify_stream_dump()
+                self.assertEqual(len(details), 1)
+                self.assertEqual((details[0].domain_id, details[0].src_port), stream)
+
+                tables = {t.table_id: t for t in self.vapi.ipfix_classify_table_dump()}
+                self.assertIn(table, tables)
+                self.assertEqual(
+                    tables[table].ip_version,
+                    VppEnum.vl_api_address_family_t.ADDRESS_IP4,
+                )
+                self.assertEqual(
+                    tables[table].transport_protocol,
+                    VppEnum.vl_api_ip_proto_t.IP_API_PROTO_UDP,
+                )
+            finally:
+                self.remove_classify_report(table)
+
+            # deleting the report unregisters its table from the dump
+            tables = {t.table_id: t for t in self.vapi.ipfix_classify_table_dump()}
+            self.assertNotIn(table, tables)
+        finally:
+            self.remove_classify_table(table, table_args)
 
     def test_template_wakeup_keeps_earliest_deadline(self):
         """A report-less exporter keeps the earliest template deadline"""
