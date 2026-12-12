@@ -4482,10 +4482,13 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
         """A confirmed kernel record never licenses changing an operator's entry"""
         sw_if_index = self.lo_interfaces[0].sw_if_index
         address = "10.10.1.124"
+        barrier_address = "10.10.1.126"
         plugin_mac = "02:01:02:03:04:39"
         operator_mac = "02:01:02:03:04:40"
         kernel_mac = "02:01:02:03:04:41"
+        barrier_mac = "02:01:02:03:04:43"
         self.addCleanup(self._del_kernel_neighbor, address)
+        self.addCleanup(self._del_kernel_neighbor, barrier_address)
 
         # The plugin installs the entry from a kernel permanent record, so it
         # owns it ...
@@ -4508,6 +4511,27 @@ class TestLinuxCPNetlinkRecovery(TestLinuxCPNetNSBase):
         self.assertTrue(
             self._add_kernel_neighbor(address, operator_mac, "reachable"),
             "the kernel did not keep the record in REACHABLE",
+        )
+
+        # A record for another address completes the queue behind the one
+        # above, so its entry in VPP means the confirmation has been
+        # processed. Without that, a run that reached the permanent add below
+        # first would exercise the ownership record from before the
+        # confirmation and refuse for a different reason. The check after the
+        # barrier says the confirmation itself wrote nothing to the
+        # operator's entry.
+        self.assertTrue(
+            self._add_kernel_neighbor(barrier_address, barrier_mac, "reachable"),
+            "the kernel did not keep the barrier record in REACHABLE",
+        )
+        self.poll_for(
+            f"{barrier_address} in VPP",
+            lambda: self._neigh_entry(sw_if_index, barrier_address) is not None,
+            True,
+        )
+        self.assertTrue(
+            self._neigh_static_entry(sw_if_index, address, operator_mac),
+            "the confirmed record changed the operator's entry by itself",
         )
 
         # The kernel then repins the address with yet another device.
