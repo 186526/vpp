@@ -618,6 +618,7 @@ flowprobe_create_state_tables (u32 active_timer)
     {
       vec_validate (fm->timers_per_worker, num_threads - 1);
       vec_validate (fm->expired_passive_per_worker, num_threads - 1);
+      vec_validate (fm->expired_passive_backlog_per_worker, num_threads - 1);
       vec_validate (fm->hash_per_worker, num_threads - 1);
       vec_validate (fm->pool_per_worker, num_threads - 1);
 
@@ -1602,22 +1603,22 @@ timer_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
   vec_reset_length (event_data);
 
   int i;
-  if (vlib_get_n_threads () == 0)
-    vec_add1 (worker_vms, vm);
-  else
+  for (i = 0; i < vlib_get_n_threads (); i++)
     {
-      for (i = 0; i < vlib_get_n_threads (); i++)
-	{
-	  worker_vm = vlib_get_main_by_index (i);
-	  if (worker_vm)
-	    vec_add1 (worker_vms, worker_vm);
-	}
+      worker_vm = vlib_get_main_by_index (i);
+      if (worker_vm)
+	vec_add1 (worker_vms, worker_vm);
     }
   f64 sleep_duration = 0.1;
 
   while (1)
     {
-      /* Send an interrupt to each timer input node */
+      /*
+       * Send an interrupt to each timer input node.  The expired passive
+       * backlog vector belongs to the worker that drains it, so its length
+       * is never inspected here; each worker publishes whether it still has
+       * work in expired_passive_backlog_per_worker instead.
+       */
       sleep_duration = 0.1;
       for (i = 0; i < vec_len (worker_vms); i++)
 	{
@@ -1626,8 +1627,16 @@ timer_process (vlib_main_t * vm, vlib_node_runtime_t * rt, vlib_frame_t * f)
 	    {
 	      vlib_node_set_interrupt_pending (worker_vm,
 					       flowprobe_walker_node.index);
-	      sleep_duration =
-		(fm->expired_passive_per_worker[i] > 0) ? 1e-4 : 0.1;
+	      /*
+	       * Address the per-worker arrays by thread_index, the same key
+	       * every one of them is sized and indexed by in the packet path
+	       * (my_cpu_number), rather than by the position in worker_vms.
+	       * vec_len() is 0 for a vector that was never allocated.
+	       */
+	      if (worker_vm->thread_index < vec_len (fm->expired_passive_backlog_per_worker) &&
+		  clib_atomic_load_acq_n (
+		    &fm->expired_passive_backlog_per_worker[worker_vm->thread_index]))
+		sleep_duration = 1e-4;
 	    }
 	}
       vlib_process_suspend (vm, sleep_duration);

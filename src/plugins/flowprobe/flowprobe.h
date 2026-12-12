@@ -131,7 +131,15 @@ typedef struct
   u32 **hash_per_worker;
   flowprobe_entry_t **pool_per_worker;
   TWT (tw_timer_wheel) ** timers_per_worker;
+  /** Expired passive timer indices, owned by the worker that drains them. */
   u32 **expired_passive_per_worker;
+  /**
+   * Published view of whether the owning worker still has expired passive
+   * indices to drain.  The vector header above is private to its worker and
+   * must never be read from the main thread, so the worker publishes its
+   * backlog state here and the timer process polls this array instead.
+   */
+  u8 *expired_passive_backlog_per_worker;
   u64 *flush_completed_generation_per_worker[FLOW_N_VARIANTS];
   u64 flush_generation[FLOW_N_VARIANTS];
 

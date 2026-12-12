@@ -14,7 +14,7 @@
 #include <vnet/udp/udp_local.h>
 #include <vlibmemory/api.h>
 
-static void flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e);
+static bool flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e);
 
 /**
  * @file node.c
@@ -395,6 +395,10 @@ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
   fm->hash_per_worker[my_cpu_number][h] = *poolindex;
 
   e->key = *k;
+  /* pool_get() hands back a recycled element without clearing it. */
+  e->packetcount = 0;
+  e->octetcount = 0;
+  e->prot.tcp.flags = 0;
 
   if (fm->passive_timer > 0)
     {
@@ -527,13 +531,25 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
       e = flowprobe_lookup (my_cpu_number, &k, &poolindex, &collision);
       if (collision)
 	{
-	  /* Flush data and clean up entry for reuse. */
-	  if (e->packetcount)
-	    flowprobe_export_entry (vm, e);
-	  e->key = k;
-	  e->flow_start = timestamp;
 	  vlib_node_increment_counter (vm, node->node_index,
 				       FLOWPROBE_ERROR_COLLISION, 1);
+	  /*
+	   * The hash slot is taken by a different flow.  Reuse the entry only
+	   * once its counters have actually left the box: a failed export
+	   * (no buffer) leaves them pending, and rewriting the key would then
+	   * report the old traffic under the new flow once the timer walk
+	   * flushes it.  When the export fails, leave the previous flow's
+	   * counters pending and skip accounting this packet; forwarding is
+	   * unaffected.
+	   */
+	  if (e->packetcount == 0 || flowprobe_export_entry (vm, e))
+	    {
+	      e->key = k;
+	      e->flow_start = timestamp;
+	      e->last_exported = now;
+	    }
+	  else
+	    return;
 	}
       if (!e)			/* Create new entry */
 	{
@@ -716,8 +732,8 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
   return b0;
 }
 
-static void
-flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+static bool
+flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e)
 {
   u32 my_cpu_number = vm->thread_index;
   flowprobe_main_t *fm = &flowprobe_main;
@@ -736,7 +752,7 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
   b0 = flowprobe_get_buffer (vm, which);
   /* No available buffer, what to do... */
   if (b0 == 0)
-    return;
+    return false;
 
   if (flags & FLOW_RECORD_L3)
     {
@@ -771,6 +787,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
   /* Time to flush the buffer? */
   if (offset + fm->template_size[which] > exp->path_mtu)
     flowprobe_export_send (vm, b0, which);
+
+  return true;
 }
 
 uword
@@ -1073,6 +1091,7 @@ flowprobe_walker_process (vlib_main_t * vm,
   flowprobe_main_t *fm = &flowprobe_main;
   flowprobe_entry_t *e;
   ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+  u32 cpu_index = os_get_thread_index ();
 
   if (clib_atomic_load_acq_n (&fm->flush_in_progress))
     return 0;
@@ -1085,11 +1104,16 @@ flowprobe_walker_process (vlib_main_t * vm,
       ip_address_is_zero (&exp->src_address))
     {
       fm->disabled = true;
+      /*
+       * Nothing is drained while disabled, so clear the backlog hint here
+       * instead of at the end of the walk; leaving it set would make the
+       * timer process poll this node at the spin rate indefinitely.
+       */
+      clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index], 0);
       return 0;
     }
   fm->disabled = false;
 
-  u32 cpu_index = os_get_thread_index ();
   u32 *to_be_removed = 0, *i;
 
   /*
@@ -1097,18 +1121,22 @@ flowprobe_walker_process (vlib_main_t * vm,
    * timers
    */
   f64 start_time = vlib_time_now (vm);
-  u32 count = 0;
+  u32 consumed = 0;
+  u32 exported = 0;
 
   tw_timer_expire_timers_2t_1w_2048sl (fm->timers_per_worker[cpu_index],
 				       start_time);
 
   vec_foreach (i, fm->expired_passive_per_worker[cpu_index])
   {
-    u32 exported = 0;
     f64 now = vlib_time_now (vm);
-    if (now > start_time + 100e-6
-	|| exported > FLOW_MAXIMUM_EXPORT_ENTRIES - 1)
+    if (now > start_time + 100e-6 || exported >= FLOW_MAXIMUM_EXPORT_ENTRIES)
       break;
+
+    /* Consume the slot whether or not it still names a live entry: a
+     * timer that fired for an entry deleted meanwhile must not pin the
+     * prefix of the backlog forever. */
+    consumed++;
 
     if (pool_is_free_index (fm->pool_per_worker[cpu_index], *i))
       {
@@ -1138,10 +1166,11 @@ flowprobe_walker_process (vlib_main_t * vm,
 	exported++;
 	flowprobe_export_entry (vm, e);
       }
-    count++;
   }
-  if (count)
-    vec_delete (fm->expired_passive_per_worker[cpu_index], count, 0);
+  if (consumed)
+    vec_delete (fm->expired_passive_per_worker[cpu_index], consumed, 0);
+  clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index],
+			   vec_len (fm->expired_passive_per_worker[cpu_index]) > 0);
 
   vec_foreach (i, to_be_removed) flowprobe_delete_by_index (cpu_index, *i);
   vec_free (to_be_removed);
