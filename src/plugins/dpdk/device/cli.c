@@ -262,9 +262,13 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
   vnet_hw_interface_t *hw;
   dpdk_device_t *xd;
   u32 hw_if_index = (u32) ~ 0;
-  u32 nb_rx_desc = (u32) ~ 0;
-  u32 nb_tx_desc = (u32) ~ 0;
+  s32 nb_rx_desc = 0;
+  s32 nb_tx_desc = 0;
+  u8 rx_given = 0, tx_given = 0;
   clib_error_t *error = NULL;
+  int rx_changed, tx_changed;
+  struct rte_eth_dev_info di;
+  int rv;
 
   if (!unformat_user (input, unformat_line_input, line_input))
     return 0;
@@ -275,9 +279,9 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
 		    &hw_if_index))
 	;
       else if (unformat (line_input, "tx %d", &nb_tx_desc))
-	;
+	tx_given = 1;
       else if (unformat (line_input, "rx %d", &nb_rx_desc))
-	;
+	rx_given = 1;
       else
 	{
 	  error = clib_error_return (0, "parse error: '%U'",
@@ -293,20 +297,66 @@ set_dpdk_if_desc (vlib_main_t * vm, unformat_input_t * input,
     }
 
   hw = vnet_get_hw_interface (vnm, hw_if_index);
+  if (hw->dev_class_index != dpdk_device_class.index)
+    {
+      error = clib_error_return (0, "interface %v is not a DPDK interface", hw->name);
+      goto done;
+    }
+
   xd = vec_elt_at_index (dm->devices, hw->dev_instance);
 
-  if ((nb_rx_desc == (u32) ~0 || nb_rx_desc == xd->conf.n_rx_desc) &&
-      (nb_tx_desc == (u32) ~0 || nb_tx_desc == xd->conf.n_tx_desc))
+  /* A negative count cannot be a descriptor ring size. Reject it here rather
+     than letting it wrap on the way to the unsigned fields. */
+  if ((rx_given && nb_rx_desc < 0) || (tx_given && nb_tx_desc < 0))
+    {
+      error = clib_error_return (0, "descriptor count must not be negative");
+      goto done;
+    }
+
+  rx_changed = rx_given && nb_rx_desc != xd->conf.n_rx_desc;
+  tx_changed = tx_given && nb_tx_desc != xd->conf.n_tx_desc;
+
+  if (!rx_changed && !tx_changed)
     {
       error = clib_error_return (0, "nothing changed");
       goto done;
     }
 
-  if (nb_rx_desc != (u32) ~ 0)
-    xd->conf.n_rx_desc = nb_rx_desc;
+  /* Check every requested count against the driver limits before narrowing
+     any of them to u16 and before touching the device, so a command rejected
+     here leaves the port configured as it was. */
+  rv = rte_eth_dev_info_get (xd->port_id, &di);
+  if (rv)
+    {
+      error = clib_error_return (0, "rte_eth_dev_info_get failed: %U", format_dpdk_rte_err, rv);
+      goto done;
+    }
 
-  if (nb_tx_desc != (u32) ~ 0)
-    xd->conf.n_tx_desc = nb_tx_desc;
+  if (rx_given && !dpdk_desc_count_valid (nb_rx_desc, &di.rx_desc_lim))
+    {
+      error = clib_error_return (0,
+				 "unsupported rx descriptor count %u "
+				 "(min %u, max %u, align %u)",
+				 nb_rx_desc, di.rx_desc_lim.nb_min, di.rx_desc_lim.nb_max,
+				 di.rx_desc_lim.nb_align);
+      goto done;
+    }
+
+  if (tx_given && !dpdk_desc_count_valid (nb_tx_desc, &di.tx_desc_lim))
+    {
+      error = clib_error_return (0,
+				 "unsupported tx descriptor count %u "
+				 "(min %u, max %u, align %u)",
+				 nb_tx_desc, di.tx_desc_lim.nb_min, di.tx_desc_lim.nb_max,
+				 di.tx_desc_lim.nb_align);
+      goto done;
+    }
+
+  if (rx_changed)
+    xd->conf.n_rx_desc = (u16) nb_rx_desc;
+
+  if (tx_changed)
+    xd->conf.n_tx_desc = (u16) nb_tx_desc;
 
   /* Save promiscuous mode flag before reconfiguration */
   u32 saved_promisc_flag = xd->flags & DPDK_DEVICE_FLAG_PROMISC;

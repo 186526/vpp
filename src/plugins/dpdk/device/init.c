@@ -535,24 +535,44 @@ dpdk_lib_init (dpdk_main_t * dm)
 		      di.max_lro_pkt_size);
       dpdk_log_debug ("[%u] driver frame overhead is %u", port_id, xd->driver_frame_overhead);
 
-      /* number of RX and TX tescriptors */
-      if (devconf->num_rx_desc)
-	xd->conf.n_rx_desc = devconf->num_rx_desc;
-      else if (dr && dr->n_rx_desc)
-	xd->conf.n_rx_desc = dr->n_rx_desc;
+      /* number of RX and TX descriptors */
+      {
+	uword n_rx_desc = xd->conf.n_rx_desc;
+	uword n_tx_desc = xd->conf.n_tx_desc;
 
-      if (devconf->num_tx_desc)
-	xd->conf.n_tx_desc = devconf->num_tx_desc;
-      else if (dr && dr->n_tx_desc)
-	xd->conf.n_tx_desc = dr->n_tx_desc;
+	if (devconf->num_rx_desc)
+	  n_rx_desc = devconf->num_rx_desc;
+	else if (dr && dr->n_rx_desc)
+	  n_rx_desc = dr->n_rx_desc;
 
-      if (xd->conf.n_tx_desc > di.tx_desc_lim.nb_max)
-	{
-	  dpdk_log_warn ("[%u] Configured number of TX descriptors (%u) is "
-			 "bigger than maximum supported (%u)",
-			 port_id, xd->conf.n_tx_desc, di.tx_desc_lim.nb_max);
-	  xd->conf.n_tx_desc = di.tx_desc_lim.nb_max;
-	}
+	if (devconf->num_tx_desc)
+	  n_tx_desc = devconf->num_tx_desc;
+	else if (dr && dr->n_tx_desc)
+	  n_tx_desc = dr->n_tx_desc;
+
+	/* The startup values are uword while the fields below and the driver
+	   maximum are u16, so clamp before narrowing: a count above the
+	   maximum used to be truncated first, which landed on a different
+	   value the driver accepts instead of being reported. */
+	if (n_rx_desc > (uword) di.rx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of RX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_rx_desc, di.rx_desc_lim.nb_max);
+	    n_rx_desc = di.rx_desc_lim.nb_max;
+	  }
+
+	if (n_tx_desc > (uword) di.tx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of TX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_tx_desc, di.tx_desc_lim.nb_max);
+	    n_tx_desc = di.tx_desc_lim.nb_max;
+	  }
+
+	xd->conf.n_rx_desc = (u16) n_rx_desc;
+	xd->conf.n_tx_desc = (u16) n_tx_desc;
+      }
 
       dpdk_log_debug (
 	"[%u] n_rx_queues: %u n_tx_queues: %u n_rx_desc: %u n_tx_desc: %u",

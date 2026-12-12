@@ -158,6 +158,21 @@ typedef union
 
 STATIC_ASSERT_SIZEOF (dpdk_port_conf_t, 24);
 
+/*
+ * Whether a queue setup call accepts the requested descriptor count, matching
+ * the check in rte_eth_rx_queue_setup() and rte_eth_tx_queue_setup(). Used to
+ * test a value before it is narrowed to the u16 fields above, so a count the
+ * driver rejects is reported instead of truncated into one it accepts. A zero
+ * count is accepted because the queue setup calls read it as a request for the
+ * driver default.
+ */
+static_always_inline int
+dpdk_desc_count_valid (u32 n_desc, const struct rte_eth_desc_lim *lim)
+{
+  return n_desc == 0 ||
+	 (n_desc >= lim->nb_min && n_desc <= lim->nb_max && n_desc % lim->nb_align == 0);
+}
+
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
