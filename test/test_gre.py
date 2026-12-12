@@ -26,7 +26,7 @@ from vpp_ip_route import (
     VppMplsLabel,
 )
 from vpp_mpls_tunnel_interface import VppMPLSTunnelInterface
-from util import ppp, ppc
+from util import ppp, ppc, StatsDiff
 from vpp_papi import VppEnum
 from config import config
 
@@ -169,7 +169,9 @@ class TestGRE(VppTestCase):
             pkts.append(p)
         return pkts
 
-    def create_tunnel_stream_4o4(self, src_if, tunnel_src, tunnel_dst, src_ip, dst_ip):
+    def create_tunnel_stream_4o4(
+        self, src_if, tunnel_src, tunnel_dst, src_ip, dst_ip, gre_header=None
+    ):
         pkts = []
         for i in range(0, 257):
             info = self.create_packet_info(src_if, src_if)
@@ -177,7 +179,7 @@ class TestGRE(VppTestCase):
             p = (
                 Ether(dst=src_if.local_mac, src=src_if.remote_mac)
                 / IP(src=tunnel_src, dst=tunnel_dst)
-                / GRE()
+                / (GRE() if gre_header is None else gre_header)
                 / IP(src=src_ip, dst=dst_ip)
                 / UDP(sport=1234, dport=1234)
                 / Raw(payload)
@@ -889,6 +891,60 @@ class TestGRE(VppTestCase):
             ),
             short_counter + len(tx),
         )
+
+        gre_if.remove_vpp_config()
+
+    def test_gre_input_error_attribution(self):
+        """GRE input keeps the protocol and version errors of a packet no
+        tunnel matches"""
+
+        gre_if = VppGreInterface(self, self.pg0.local_ip4, "1.1.1.2")
+        gre_if.add_vpp_config()
+
+        missing_tunnel = (
+            "/err/gre4-input/GRE input packets dropped due to missing tunnel"
+        )
+
+        #
+        # The outer source 1.1.1.3 matches no tunnel, so the tunnel hash
+        # misses and gre_tunnel_get used to overwrite the error and next
+        # index the protocol or version check had just assigned.
+        #
+        streams = (
+            (
+                "unregistered protocol",
+                "/err/gre4-input/unknown protocol",
+                GRE(proto=0x88B5),
+            ),
+            (
+                "unsupported version",
+                "/err/gre4-input/unsupported version",
+                GRE(proto=0x0800, version=1),
+            ),
+        )
+
+        for label, counter, gre_header in streams:
+            tx = self.create_tunnel_stream_4o4(
+                self.pg0,
+                "1.1.1.3",
+                self.pg0.local_ip4,
+                self.pg0.local_ip4,
+                self.pg0.remote_ip4,
+                gre_header,
+            )
+            self.send_and_assert_no_replies(
+                self.pg0,
+                tx,
+                remark=f"GRE packets with a {label} forwarded",
+                stats_diff=StatsDiff(
+                    {
+                        "err": {
+                            counter: len(tx),
+                            missing_tunnel: 0,
+                        },
+                    }
+                ),
+            )
 
         gre_if.remove_vpp_config()
 

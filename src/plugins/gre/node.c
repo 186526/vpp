@@ -111,11 +111,14 @@ gre_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
     }
 }
 
+/* Resolve the tunnel that matches the key. A miss sets *next to DROP and
+   *tun_sw_if_index to ~0, and records GRE_ERROR_NO_SUCH_TUNNEL unless
+   keep_error is set, in which case the buffer keeps the error it already
+   carries. */
 always_inline void
-gre_tunnel_get (const gre_main_t *gm, vlib_node_runtime_t *node,
-		vlib_buffer_t *b, u16 *next, const gre_tunnel_key_t *key,
-		gre_tunnel_key_t *cached_key, u32 *tun_sw_if_index,
-		u32 *cached_tun_sw_if_index, int is_ipv6)
+gre_tunnel_get (const gre_main_t *gm, vlib_node_runtime_t *node, vlib_buffer_t *b, u16 *next,
+		const gre_tunnel_key_t *key, gre_tunnel_key_t *cached_key, u32 *tun_sw_if_index,
+		u32 *cached_tun_sw_if_index, int is_ipv6, u8 keep_error)
 {
   const uword *p;
   p = is_ipv6 ? hash_get_mem (gm->tunnel_by_key6, &key->gtk_v6) :
@@ -123,7 +126,7 @@ gre_tunnel_get (const gre_main_t *gm, vlib_node_runtime_t *node,
   if (PREDICT_FALSE (!p))
     {
       *next = GRE_INPUT_NEXT_DROP;
-      b->error = node->errors[GRE_ERROR_NO_SUCH_TUNNEL];
+      b->error = keep_error ? b->error : node->errors[GRE_ERROR_NO_SUCH_TUNNEL];
       *tun_sw_if_index = ~0;
     }
   else
@@ -166,6 +169,7 @@ gre_input_packet (vlib_main_t *vm, vlib_node_runtime_t *node, gre_main_t *gm, vl
   next_info_t ni;
   u16 version;
   u8 matched;
+  u8 rejected;
   u32 tun_sw_if_index;
 
   /* ip4/ip6_local hands us the ip header, not the gre header */
@@ -209,6 +213,11 @@ gre_input_packet (vlib_main_t *vm, vlib_node_runtime_t *node, gre_main_t *gm, vl
   b->error = version ? node->errors[GRE_ERROR_UNSUPPORTED_VERSION] : b->error;
   *next = version ? GRE_INPUT_NEXT_DROP : *next;
 
+  /* A packet the protocol or version check rejected keeps the error those
+     checks assigned; the lookup still runs so that the drop and no-tunnel
+     disposition of a hash miss is unchanged. */
+  rejected = version != 0 || nidx == SPARSE_VEC_INVALID_INDEX;
+
   len = vlib_buffer_length_in_chain (vm, b);
 
   /* always search for P2P types in the DP */
@@ -228,7 +237,7 @@ gre_input_packet (vlib_main_t *vm, vlib_node_runtime_t *node, gre_main_t *gm, vl
   tun_sw_if_index = cache->tun_sw_if_index;
   if (PREDICT_FALSE (!matched))
     gre_tunnel_get (gm, node, b, next, &key, &cache->key, &tun_sw_if_index, &cache->tun_sw_if_index,
-		    is_ipv6);
+		    is_ipv6, rejected);
 
   if (PREDICT_TRUE (*next > GRE_INPUT_NEXT_DROP))
     {
@@ -280,6 +289,7 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       u32 len[2];
       gre_tunnel_key_t key[2];
       u8 matched[2];
+      u8 rejected[2];
       u32 tun_sw_if_index[2];
 
       if (PREDICT_TRUE (n_left_from >= 6))
@@ -407,6 +417,11 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	version[1] ? node->errors[GRE_ERROR_UNSUPPORTED_VERSION] : b[1]->error;
       next[1] = version[1] ? GRE_INPUT_NEXT_DROP : next[1];
 
+      /* As in gre_input_packet, a packet rejected for protocol or version
+	 keeps the error those checks assigned. */
+      rejected[0] = version[0] != 0 || nidx[0] == SPARSE_VEC_INVALID_INDEX;
+      rejected[1] = version[1] != 0 || nidx[1] == SPARSE_VEC_INVALID_INDEX;
+
       len[0] = vlib_buffer_length_in_chain (vm, b[0]);
       len[1] = vlib_buffer_length_in_chain (vm, b[1]);
 
@@ -438,10 +453,10 @@ gre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       tun_sw_if_index[1] = cache.tun_sw_if_index;
       if (PREDICT_FALSE (!matched[0]))
 	gre_tunnel_get (gm, node, b[0], &next[0], &key[0], &cache.key, &tun_sw_if_index[0],
-			&cache.tun_sw_if_index, is_ipv6);
+			&cache.tun_sw_if_index, is_ipv6, rejected[0]);
       if (PREDICT_FALSE (!matched[1]))
 	gre_tunnel_get (gm, node, b[1], &next[1], &key[1], &cache.key, &tun_sw_if_index[1],
-			&cache.tun_sw_if_index, is_ipv6);
+			&cache.tun_sw_if_index, is_ipv6, rejected[1]);
 
       if (PREDICT_TRUE (next[0] > GRE_INPUT_NEXT_DROP))
 	{
