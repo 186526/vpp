@@ -243,12 +243,48 @@ tap_rxq_free (vlib_main_t *vm, tap_if_t *tif, u32 queue_id)
   vec_free (rxq->buffers);
 }
 
+/* Release the buffers the backend has not handed back. tap_free closes the
+   vhost fds before the queues are freed, so the backend cannot publish another
+   completion for this queue. The freelist then chains every slot the backend
+   did hand back, so the slots it does not chain still own the buffer each was
+   filled with, and nothing else can release them. vlib_buffer_free follows
+   next_buffer, so releasing the head of an indirect descriptor releases its
+   chain too. */
 static void
-tap_txq_free (tap_if_t *tif, u32 queue_id)
+tap_txq_free_outstanding (vlib_main_t *vm, tap_txq_t *txq)
+{
+  u32 *buffers = txq->buffers;
+  u16 free_slots, slot;
+
+  if (buffers == 0 || txq->desc_in_use == 0)
+    return;
+
+  free_slots = txq->queue_size - txq->desc_in_use;
+  slot = txq->desc_freelist_head;
+  for (u16 i = 0; i < free_slots; i++)
+    {
+      buffers[slot] = VLIB_BUFFER_INVALID_INDEX;
+      slot = txq->desc[slot].next;
+    }
+
+  for (slot = 0; slot < txq->queue_size; slot++)
+    if (buffers[slot] != VLIB_BUFFER_INVALID_INDEX)
+      {
+	u32 bi = buffers[slot];
+
+	buffers[slot] = VLIB_BUFFER_INVALID_INDEX;
+	vlib_buffer_free (vm, &bi, 1);
+      }
+}
+
+static void
+tap_txq_free (vlib_main_t *vm, tap_if_t *tif, u32 queue_id)
 {
   tap_txq_t *txq = tap_get_tx_queue (tif, queue_id);
 
   close (txq->kick_fd);
+
+  tap_txq_free_outstanding (vm, txq);
 
   if (txq->used)
     clib_mem_free (txq->used);
@@ -275,7 +311,7 @@ tap_free (vlib_main_t *vm, tap_if_t *tif)
   vec_foreach_index (i, tif->rx_queues)
     tap_rxq_free (vm, tif, i);
   vec_foreach_index (i, tif->tx_queues)
-    tap_txq_free (tif, i);
+    tap_txq_free (vm, tif, i);
 
   if (tif->tap_fds)
     {
