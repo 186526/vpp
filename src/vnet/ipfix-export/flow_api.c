@@ -422,7 +422,7 @@ static void
     ipfix_classify_delete_table (table - fcm->tables);
 
 out:
-  REPLY_MACRO (VL_API_SET_IPFIX_CLASSIFY_STREAM_REPLY);
+  REPLY_MACRO (VL_API_IPFIX_CLASSIFY_TABLE_ADD_DEL_REPLY);
 }
 
 static void

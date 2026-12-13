@@ -135,6 +135,39 @@ class TestIpfixExporter(VppTestCase):
         finally:
             self.remove_classify_table(table, table_args)
 
+    def test_classify_table_add_del_replies_with_table_reply(self):
+        """Direct classify table add and delete answer their own reply"""
+
+        self.configure_exporter(self.pg0.remote_ip4, 20)
+        self.ensure_classify_stream()
+        table, table_args = self.add_classify_table()
+
+        def table_add_del(is_add):
+            return self.vapi.ipfix_classify_table_add_del(
+                table_id=table,
+                ip_version=VppEnum.vl_api_address_family_t.ADDRESS_IP4,
+                transport_protocol=VppEnum.vl_api_ip_proto_t.IP_API_PROTO_UDP,
+                is_add=is_add,
+            )
+
+        def dumped_tables():
+            return {t.table_id for t in self.vapi.ipfix_classify_table_dump()}
+
+        try:
+            # both reply messages carry only context and retval, so checking
+            # the decoded type is what distinguishes them
+            reply = table_add_del(is_add=True)
+            self.assertEqual(type(reply).__name__, "ipfix_classify_table_add_del_reply")
+            self.assertIn(table, dumped_tables())
+
+            reply = table_add_del(is_add=False)
+            self.assertEqual(type(reply).__name__, "ipfix_classify_table_add_del_reply")
+            self.assertNotIn(table, dumped_tables())
+        finally:
+            if table in dumped_tables():
+                table_add_del(is_add=False)
+            self.remove_classify_table(table, table_args)
+
     def test_template_wakeup_keeps_earliest_deadline(self):
         """A report-less exporter keeps the earliest template deadline"""
 
