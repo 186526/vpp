@@ -934,6 +934,26 @@ flowprobe_interface_add_del_feature (flowprobe_main_t *fm, u32 sw_if_index,
 	  if (fm->active_timer)
 	    vlib_process_signal_event (vm, flowprobe_timer_node.index, 1, 0);
 	}
+      /*
+       * The packet path drops every record while fm->disabled is set, and only
+       * the walk ever reassesses that latch.  The timer process that pokes the
+       * walk is started when the stateful mode creates its state tables and
+       * then loops for the life of the process, so a refresher exists in that
+       * mode and keeps existing after a later switch to the stateless mode; a
+       * process that was never stateful has none.
+       *
+       * Recompute the latch here only when active_timer selects the stateful
+       * mode, where the walk is already running: a feature enabled right after
+       * the exporter came back must not keep the first records out.  Writing it
+       * where no refresher exists would pin a feature enabled before the
+       * exporter is configured for the life of the process, so the stateless
+       * enable leaves the latch alone; a process that was stateful keeps its
+       * walk, which refreshes the latch on its next tick.
+       *
+       * The barrier is held here, so no worker is in the packet path while the
+       * latch is replaced.
+       */
+      fm->disabled = fm->active_timer != 0 && flowprobe_exporter_disabled ();
       flowprobe_feature_enable_disable (sw_if_index, which, direction, 1);
     }
   else
