@@ -901,14 +901,31 @@ class TestGRE(VppTestCase):
         gre_if = VppGreInterface(self, self.pg0.local_ip4, "1.1.1.2")
         gre_if.add_vpp_config()
 
+        #
+        # ip4-local drops a packet whose source address has no route back
+        # before the protocol registration hands it to gre4-input, so the
+        # probe source needs a route for gre4-input to receive the packet
+        # and attribute its rejection at all.
+        #
+        route_probe_src = VppIpRoute(
+            self,
+            "1.1.1.3",
+            32,
+            [VppRoutePath(self.pg0.remote_ip4, self.pg0.sw_if_index)],
+        )
+        route_probe_src.add_vpp_config()
+
         missing_tunnel = (
             "/err/gre4-input/GRE input packets dropped due to missing tunnel"
         )
+        src_lookup_miss = "/err/ip4-local/src_lookup_miss"
 
         #
         # The outer source 1.1.1.3 matches no tunnel, so the tunnel hash
-        # misses and gre_tunnel_get used to overwrite the error and next
-        # index the protocol or version check had just assigned.
+        # misses for a packet the protocol or version check already rejected.
+        # The test guards that the rejection survives that miss: the per-cause
+        # counter rises by the stream length while the missing tunnel counter
+        # stays at zero.
         #
         streams = (
             (
@@ -941,11 +958,16 @@ class TestGRE(VppTestCase):
                         "err": {
                             counter: len(tx),
                             missing_tunnel: 0,
+                            # The probe must reach gre4-input; a rise here
+                            # would mean ip4-local dropped it first and the
+                            # error under test never got assigned.
+                            src_lookup_miss: 0,
                         },
                     }
                 ),
             )
 
+        route_probe_src.remove_vpp_config()
         gre_if.remove_vpp_config()
 
     def verify_gre_header_copy(self, capture, expected_inner, tunnel, tunnel_dst):
