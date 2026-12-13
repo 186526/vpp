@@ -379,8 +379,13 @@ class MethodHolder(VppTestCase):
         """Wait for the data record of the stream with the given source port.
 
         Templates are registered as they arrive.  A record of another flow
-        does not satisfy the wait.
+        does not satisfy the wait.  The probe nodes export a record from the
+        packet path, while the report process sends the template that
+        describes it in the same burst but behind the data set, so a set whose
+        template is not known yet is kept and decoded once that template
+        arrives.
         """
+        pending = {}
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -390,11 +395,21 @@ class MethodHolder(VppTestCase):
             if not p.haslayer(Set):
                 continue
             if p[Set].setID == 2:
-                decoder.add_template(p.getlayer(Template))
-                continue
-            for record in decoder.decode_data_set(p.getlayer(Set)):
-                if int(binascii.hexlify(record[7]), 16) == sport:
-                    return record
+                template = p.getlayer(Template)
+                decoder.add_template(template)
+                data_sets = pending.pop(template.templateID, [])
+            else:
+                data_sets = [p.getlayer(Set)]
+            for data_set in data_sets:
+                records = decoder.decode_data_set(data_set)
+                for record in records:
+                    if int(binascii.hexlify(record[7]), 16) == sport:
+                        return record
+                # No template describes this set yet: the record cannot be
+                # decoded, so the set waits for the template instead of being
+                # taken for a flow that did not match.
+                if not records:
+                    pending.setdefault(data_set.setID, []).append(data_set)
         return None
 
 
@@ -1061,7 +1076,9 @@ class StatelessEnabledBeforeExporter(MethodHolder):
 
             # Capture on the collector from here on: configuring the exporter
             # makes the report send its template right away, and the record
-            # read below needs that template to decode its set.
+            # read below needs that template to decode its set.  The record
+            # may reach the collector before the template, which the wait
+            # handles.
             self.pg_enable_capture([self.collector])
             ipfix.enable_exporter()
 
