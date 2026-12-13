@@ -488,6 +488,20 @@ class TestBondInterface(VppTestCase):
         self.logger.info("Deleting BondEthernet0")
         bond0.remove_vpp_config()
 
+    @unittest.skipIf(
+        "unittest" in config.excluded_plugins, "Exclude tests requiring unittest plugin"
+    )
+    def test_bond_l34_hash_tagged_ipv6(self):
+        """Tagged IPv6 must hash on the IP header the tags hide, as untagged."""
+        # The bond load-balances with hash-eth-l34, whose L34 result folds the
+        # IP addresses and ports of every frame it is handed. `test hash check`
+        # of unittest_plugin.so, enabled by the harness, drives both
+        # hash-eth-l23 and hash-eth-l34 with an untagged IPv6 UDP flow and its
+        # single-VLAN, QinQ, hop-by-hop and payload-length variants, and fails
+        # on the first flow that hashes differently from its untagged form.
+        reply = self.vapi.cli("test hash check")
+        self.assertIn("all hash-eth header checks passed", reply)
+
 
 class TestBondRecreate(VppTestCase):
     """Bond lifecycle with a worker thread"""
