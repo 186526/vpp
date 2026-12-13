@@ -16,12 +16,26 @@ network.
 RX traffic node
 ~~~~~~~~~~~~~~~
 
-There is one static node to mirror incoming packets. \* span-input:
-Creates a copy of incoming buffer due to incoming buffers can be reused
-internally.
+Device RX mirroring copies incoming buffers before they are handed to the
+protocol nodes, because those nodes are free to modify or recycle them.
 
-Chaining: dpdk-input -> span-input -> \* original buffer is sent to
-ethernet-input for processing \* buffer copy is sent to interface-output
+The main path is the static node span-input, which runs between the device
+input node and ethernet-input, and mirrors every packet received on the
+mirrored interface. Chaining: dpdk-input -> span-input -> original buffer
+is sent to ethernet-input for processing, buffer copy is sent to
+interface-output.
+
+span-input runs before ethernet-input classifies the packet, so it can only
+see the interface the packet physically arrived on, not a VLAN subinterface
+derived from the packet's tag. Mirroring configured on a VLAN subinterface
+is therefore handled by a second path: once ethernet-input has matched the
+packet to a subinterface, ethernet_input_tag_lookup or the ethernet-input
+slow paths call the span code for the newly selected interface. The copy is
+taken after the frame has been classified and it is pushed back to the
+start of the Ethernet header, so the monitoring interface sees the original
+frame including its VLAN tag. Copies are collected per destination
+interface and sent to that interface's output node when the ethernet-input
+node finishes the frame.
 
 Configuration
 ~~~~~~~~~~~~~
