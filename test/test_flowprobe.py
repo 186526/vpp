@@ -22,6 +22,7 @@ from asfframework import (
 from vpp_object import VppObject
 from util import ppp
 from ipfix import IPFIX, Set, Template, Data, IPFIXDecoder
+from vpp_pg_interface import CaptureTimeoutError
 from vpp_ip_route import VppIpRoute, VppRoutePath
 from vpp_papi.macaddress import mac_ntop
 from socket import inet_ntop
@@ -374,6 +375,28 @@ class MethodHolder(VppTestCase):
         self.logger.debug(ppp("IPFIX: Got packet:", p))
         return p
 
+    def wait_for_record(self, decoder, sport, timeout):
+        """Wait for the data record of the stream with the given source port.
+
+        Templates are registered as they arrive.  A record of another flow
+        does not satisfy the wait.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                p = self.collector.wait_for_packet(max(deadline - time.time(), 0.01))
+            except CaptureTimeoutError:
+                return None
+            if not p.haslayer(Set):
+                continue
+            if p[Set].setID == 2:
+                decoder.add_template(p.getlayer(Template))
+                continue
+            for record in decoder.decode_data_set(p.getlayer(Set)):
+                if int(binascii.hexlify(record[7]), 16) == sport:
+                    return record
+        return None
+
 
 @tag_run_solo
 @tag_fixme_vpp_workers
@@ -526,6 +549,139 @@ class Flowprobe(MethodHolder):
 
         ipfix.remove_vpp_config()
         self.logger.info("FFP_TEST_FINISH_0000")
+
+    def test_cflow_right_after_enable(self):
+        """a record is kept when the exporter returns before the walk does"""
+        self.logger.info("FFP_TEST_START_EARLY")
+        self.pg_enable_capture(self.pg_interfaces)
+
+        ipfix = VppCFLOW(
+            test=self,
+            intf="pg3",
+            datapath="ip4",
+            layer="l3 l4",
+            direction="rx",
+            active=1,
+            passive=2,
+        )
+        enabled = False
+        try:
+            ipfix.enable_exporter()
+            self.vapi.flowprobe_set_params(
+                record_flags=(
+                    VppEnum.vl_api_flowprobe_record_flags_t.FLOWPROBE_RECORD_FLAG_L3
+                    | VppEnum.vl_api_flowprobe_record_flags_t.FLOWPROBE_RECORD_FLAG_L4
+                ),
+                active_timer=1,
+                passive_timer=2,
+            )
+
+            # The timer process that pokes the walker is started by the first
+            # enable that creates the state tables, and nothing else starts
+            # it.  Enable and disable once so the walk is running before the
+            # rounds below depend on it.
+            ipfix.enable_flowprobe_feature()
+            ipfix.disable_flowprobe_feature()
+
+            self.pkts = [
+                (
+                    Ether(src=self.pg3.remote_mac, dst=self.pg3.local_mac)
+                    / IP(src=self.pg3.remote_ip4, dst=self.pg4.remote_ip4)
+                    / TCP(sport=1234, dport=4321)
+                    / Raw(b"\xa5" * 50)
+                )
+            ]
+            ipfix_decoder = IPFIXDecoder()
+
+            # Take the exporter away and wait for two walks after that, which
+            # is the state a test that tore its configuration down leaves
+            # behind.  Then put the exporter and the feature back to back, as
+            # the following test does.  The packet path decides from
+            # fm->disabled, which only the walk refreshes, so the round is only
+            # conclusive if no walk ran from just before the enable until the
+            # packet was injected; the walk is detected, not assumed, and an
+            # inconclusive round is retried.  Each round uses its own source
+            # port so a record left over from an earlier round cannot be taken
+            # for the one just sent.
+            for attempt in range(8):
+                ipfix.disable_exporter()
+                self.wait_for_walker_tick("after the exporter was disabled")
+                self.wait_for_walker_tick("after the exporter was disabled")
+
+                sport = 1234 + attempt
+                self.pkts = [
+                    (
+                        Ether(src=self.pg3.remote_mac, dst=self.pg3.local_mac)
+                        / IP(src=self.pg3.remote_ip4, dst=self.pg4.remote_ip4)
+                        / TCP(sport=sport, dport=4321)
+                        / Raw(b"\xa5" * 50)
+                    )
+                ]
+
+                calls = self.walker_calls()
+                ipfix.enable_exporter()
+                ipfix.enable_flowprobe_feature()
+                enabled = True
+                capture = self.send_packets(src_if=self.pg3, dst_if=self.pg4)
+                if self.walker_calls() != calls:
+                    ipfix.disable_flowprobe_feature()
+                    enabled = False
+                    continue
+
+                record = self.wait_for_record(ipfix_decoder, sport, timeout=6)
+                self.assertIsNotNone(
+                    record,
+                    "a record was dropped after the exporter returned: the "
+                    "packet path used a stale fm->disabled",
+                )
+                # src ip
+                self.assertEqual(
+                    inet_ntop(socket.AF_INET, record[8]), self.pg3.remote_ip4
+                )
+                # dst ip
+                self.assertEqual(
+                    inet_ntop(socket.AF_INET, record[12]), self.pg4.remote_ip4
+                )
+                # src port
+                self.assertEqual(int(binascii.hexlify(record[7]), 16), sport)
+                # dst port
+                self.assertEqual(int(binascii.hexlify(record[11]), 16), 4321)
+                # packets
+                self.assertEqual(int(binascii.hexlify(record[2]), 16), len(capture))
+                break
+            else:
+                self.fail("every round was preceded by a walker tick")
+        finally:
+            if enabled:
+                ipfix.disable_flowprobe_feature()
+            ipfix.disable_exporter()
+            self.vapi.cli("ipfix flush")
+
+        self.logger.info("FFP_TEST_FINISH_EARLY")
+
+    def walker_calls(self):
+        """Call count of the flowprobe walker, from show runtime."""
+        node = "flowprobe-walker"
+        reply = self.vapi.cli("show runtime " + node)
+        for line in reply.splitlines():
+            fields = line.split()
+            if fields and fields[0] == node:
+                # name, state (one or two words), calls, vectors, suspends,
+                # clocks, vectors/call: count from the right as the state may
+                # be one or two words
+                self.assertGreaterEqual(len(fields), 7, line)
+                return int(fields[-5])
+        self.fail("no row for %s in %r" % (node, reply))
+
+    def wait_for_walker_tick(self, remark, timeout=5):
+        """Wait for the walk to be called at least once."""
+        calls = self.walker_calls()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.walker_calls() != calls:
+                return
+            self.sleep(0.05, remark)
+        self.fail("flowprobe-walker was not called %s" % remark)
 
     def test_flow_entry_reuse(self):
         """Verify flow entry reuse doesn't accumulate meta info"""
@@ -845,6 +1001,109 @@ class StatelessAfterStateful(MethodHolder):
         p = self.wait_for_cflow_packet(self.collector, template_id, timeout=15)
         self.assertTrue(p.haslayer(Data))
         self.verify_cflow_data(decoder, sent, p)
+
+
+@tag_run_solo
+@unittest.skipIf(
+    "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
+)
+class StatelessEnabledBeforeExporter(MethodHolder):
+    """Stateless mode with the feature enabled before the exporter is set"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(StatelessEnabledBeforeExporter, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(StatelessEnabledBeforeExporter, cls).tearDownClass()
+
+    def test_stateless_enabled_before_exporter(self):
+        """a stateless record is exported after the exporter is set later"""
+        self.logger.info("FFP_TEST_START_STATELESS_BEFORE_EXPORTER")
+        self.pkts = []
+
+        # Each test class starts its own VPP process and nothing here enables
+        # the feature in the stateful mode, so the timer process that pokes the
+        # walk was never signalled: this process has no refresher, which is the
+        # state a stateless-only process stays in.  Were the walk running, it
+        # would clear the latch within a tick and hide the bug this test is
+        # about.
+        ipfix = VppCFLOW(
+            test=self,
+            intf="pg3",
+            datapath="ip4",
+            layer="l3 l4",
+            direction="rx",
+        )
+
+        # active_timer 0 is the stateless mode.  The parameters may only
+        # change while no interface has the feature enabled, so this is set
+        # before the feature is enabled below.
+        self.vapi.flowprobe_set_params(
+            record_flags=(
+                VppEnum.vl_api_flowprobe_record_flags_t.FLOWPROBE_RECORD_FLAG_L3
+                | VppEnum.vl_api_flowprobe_record_flags_t.FLOWPROBE_RECORD_FLAG_L4
+            ),
+            active_timer=0,
+            passive_timer=0,
+        )
+        self.assertEqual(self.vapi.flowprobe_get_params().active_timer, 0)
+
+        enabled = False
+        try:
+            # Enable the feature with no exporter configured, then configure
+            # the exporter.  The enable is what lets a packet reach the
+            # probe nodes, and the stateless mode has no walk to revisit the
+            # latch, so the enable must not leave fm->disabled set.
+            ipfix.enable_flowprobe_feature()
+            enabled = True
+
+            # Capture on the collector from here on: configuring the exporter
+            # makes the report send its template right away, and the record
+            # read below needs that template to decode its set.
+            self.pg_enable_capture([self.collector])
+            ipfix.enable_exporter()
+
+            sport = 1234
+            self.pkts = [
+                (
+                    Ether(src=self.pg3.remote_mac, dst=self.pg3.local_mac)
+                    / IP(src=self.pg3.remote_ip4, dst=self.pg4.remote_ip4)
+                    / TCP(sport=sport, dport=4321)
+                    / Raw(b"\xa5" * 50)
+                )
+            ]
+
+            ipfix_decoder = IPFIXDecoder()
+            capture = self.send_packets(src_if=self.pg3, dst_if=self.pg4)
+            # The record is appended to the pending IPFIX buffer as the packet
+            # is probed, so the flush that hands it to the report process has
+            # to come after the packets.
+            self.vapi.ipfix_flush()
+            record = self.wait_for_record(ipfix_decoder, sport, timeout=6)
+            self.assertIsNotNone(
+                record,
+                "the stateless mode dropped a record because the feature was "
+                "enabled before the exporter was configured",
+            )
+            # src ip
+            self.assertEqual(inet_ntop(socket.AF_INET, record[8]), self.pg3.remote_ip4)
+            # dst ip
+            self.assertEqual(inet_ntop(socket.AF_INET, record[12]), self.pg4.remote_ip4)
+            # src port
+            self.assertEqual(int(binascii.hexlify(record[7]), 16), sport)
+            # dst port
+            self.assertEqual(int(binascii.hexlify(record[11]), 16), 4321)
+            # packets
+            self.assertEqual(int(binascii.hexlify(record[2]), 16), len(capture))
+        finally:
+            if enabled:
+                ipfix.disable_flowprobe_feature()
+            ipfix.disable_exporter()
+            self.vapi.cli("ipfix flush")
+
+        self.logger.info("FFP_TEST_FINISH_STATELESS_BEFORE_EXPORTER")
 
 
 class DatapathTestsHolder(object):

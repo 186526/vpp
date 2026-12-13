@@ -173,6 +173,26 @@ typedef struct
 extern flowprobe_main_t flowprobe_main;
 extern vlib_node_registration_t flowprobe_walker_node;
 
+/**
+ * Whether the exporter has nowhere to send.
+ *
+ * The walk latches the answer into fm->disabled so that the packet path only
+ * loads a bool.  Write the latch only where a refresher can exist: the walk
+ * refreshes it once per tick, and the timer process that pokes the walk is
+ * started when the stateful mode creates its state tables and then loops for
+ * the life of the process, so a process that was stateful keeps its walk
+ * running even after a switch to the stateless mode.  A process that never
+ * was stateful has no refresher, and the stateless half must not depend on
+ * one.
+ */
+static inline bool
+flowprobe_exporter_disabled (void)
+{
+  ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+
+  return (ip_address_is_zero (&exp->ipfix_collector) || ip_address_is_zero (&exp->src_address));
+}
+
 void flowprobe_delete_by_index (u32 my_cpu_number, u32 poolindex);
 
 u64 flowprobe_flush_callback_ip4 (void);

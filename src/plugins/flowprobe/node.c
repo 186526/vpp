@@ -1113,7 +1113,6 @@ flowprobe_walker_process (vlib_main_t * vm,
 {
   flowprobe_main_t *fm = &flowprobe_main;
   flowprobe_entry_t *e;
-  ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
   u32 cpu_index = os_get_thread_index ();
 
   /*
@@ -1128,8 +1127,7 @@ flowprobe_walker_process (vlib_main_t * vm,
    * $$$$ Remove this check from here and track FRM status and disable
    * this process if required.
    */
-  if (ip_address_is_zero (&exp->ipfix_collector) ||
-      ip_address_is_zero (&exp->src_address))
+  if (flowprobe_exporter_disabled ())
     {
       fm->disabled = true;
       /*
