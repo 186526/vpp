@@ -122,7 +122,7 @@ hash_eth_l23_inline (void **p)
   if (ip_version == 0x6)
     {
       u64 a;
-      ip6_header_t *ip6 = (ip6_header_t *) (eth + 1);
+      ip6_header_t *ip6 = (ip6_header_t *) (ethertype_p + 1);
 
       mac1 = (u32 *) &eth->dst_address[0];
       mac2 = (u32 *) &eth->dst_address[4];
@@ -216,7 +216,7 @@ hash_eth_l34_inline (void **p)
     {
       u64 a;
       u32 t1, t2;
-      ip6_header_t *ip6 = (ip6_header_t *) (eth + 1);
+      ip6_header_t *ip6 = (ip6_header_t *) (ethertype_p + 1);
       tcp_header_t *tcp = (void *) (ip6 + 1);
 
       is_tcp_udp = 0;

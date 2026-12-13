@@ -9,8 +9,17 @@
 #include <vppinfra/error.h>
 #include <vnet/hash/hash.h>
 #include <vnet/ethernet/ethernet.h>
+#include <vnet/ip/ip4_packet.h>
+#include <vnet/ip/ip6_packet.h>
+#include <vnet/ip/ip6_hop_by_hop_packet.h>
+#include <vnet/udp/udp_packet.h>
 
 #define HASH_TEST_DATA_SIZE 2048
+
+/* The frames the deterministic checks build. The largest one is a QinQ frame
+ * with two VLAN tags, an IPv6 header, a hop-by-hop header, a UDP header and
+ * 132 payload bytes: 210 bytes. */
+#define HASH_TEST_FRAME_SIZE 256
 
 typedef struct _hash_test_data
 {
@@ -278,12 +287,300 @@ done:
   return err;
 }
 
+/* Deterministic checks for hash-eth-l23 and hash-eth-l34.
+ *
+ * Both functions call locate_ethertype() to find the ethertype past the VLAN
+ * tags and must then read the IP header that follows that ethertype. A tagged
+ * IPv6 frame used to be read from (eth + 1) instead, which handed the VLAN tag
+ * to the hash as if it were the IPv6 header, so one flow hashed differently on
+ * a tagged port than on an untagged one. These checks compare a tagged frame
+ * against the untagged frame of the same flow, and pin the IPv4 and untagged
+ * behaviour the fix must leave alone.
+ */
+
+typedef enum
+{
+  HASH_ETH_UNTAGGED,
+  HASH_ETH_VLAN,
+  HASH_ETH_QINQ,
+} hash_eth_tagging_t;
+
+typedef enum
+{
+  HASH_ETH_IP4,
+  HASH_ETH_IP6,
+} hash_eth_family_t;
+
+typedef struct
+{
+  hash_eth_family_t family;
+  hash_eth_tagging_t tagging;
+  /* Set to put a hop-by-hop header in front of the UDP header (IPv6 only). */
+  u8 hop_by_hop;
+  /* IPv6 addresses, network order in memory, as the hash reads them. */
+  u8 src6[16];
+  u8 dst6[16];
+  /* IPv4 addresses, network order in memory, as the hash reads them. */
+  u32 src4;
+  u32 dst4;
+  u16 sport, dport;
+  /* Payload bytes after the UDP header. */
+  u32 payload;
+} hash_eth_flow_t;
+
+/* Both forms of a frame carry the same MAC addresses: the L23 and L34 hashes
+ * fold the MACs into the result, so a tag that moved them would mask the
+ * header offset under test. */
+static const u8 hash_eth_dst_mac[6] = { 0x02, 0xfe, 0x39, 0xe5, 0x09, 0x8f };
+static const u8 hash_eth_src_mac[6] = { 0x02, 0xfe, 0x2d, 0x18, 0x63, 0x18 };
+
+/* Lay out one frame from the first byte of the ethernet header and return its
+ * length. Each tag writes its own type first and then hands the address of the
+ * next type field to the header that follows, so the inner ethertype ends up at
+ * the address locate_ethertype () returns for this tag stack and the IP header
+ * starts right after it, where both hash functions read it. */
+static u32
+hash_eth_frame_build (u8 *frame, hash_eth_flow_t *flow)
+{
+  ethernet_header_t *eth;
+  ethernet_vlan_header_t *vlan;
+  ip6_hop_by_hop_header_t *hbh;
+  udp_header_t *udp;
+  ip6_header_t *ip6;
+  ip4_header_t *ip4;
+  u16 *type_p;
+  u32 l4_size, length;
+
+  clib_memset (frame, 0, HASH_TEST_FRAME_SIZE);
+  eth = (ethernet_header_t *) frame;
+  clib_memcpy_fast (eth->dst_address, hash_eth_dst_mac, 6);
+  clib_memcpy_fast (eth->src_address, hash_eth_src_mac, 6);
+  type_p = &eth->type;
+
+  if (flow->tagging == HASH_ETH_QINQ)
+    {
+      *type_p = clib_host_to_net_u16 (ETHERNET_TYPE_DOT1AD);
+      vlan = (ethernet_vlan_header_t *) (type_p + 1);
+      vlan->priority_cfi_and_id = clib_host_to_net_u16 (200);
+      type_p = &vlan->type;
+    }
+  if (flow->tagging != HASH_ETH_UNTAGGED)
+    {
+      *type_p = clib_host_to_net_u16 (ETHERNET_TYPE_VLAN);
+      vlan = (ethernet_vlan_header_t *) (type_p + 1);
+      vlan->priority_cfi_and_id = clib_host_to_net_u16 (100);
+      type_p = &vlan->type;
+    }
+
+  l4_size = sizeof (udp_header_t) + flow->payload;
+  if (flow->hop_by_hop)
+    l4_size += sizeof (ip6_hop_by_hop_header_t) + 6;
+
+  if (flow->family == HASH_ETH_IP6)
+    {
+      *type_p = clib_host_to_net_u16 (ETHERNET_TYPE_IP6);
+      ip6 = (ip6_header_t *) (type_p + 1);
+      ip6->ip_version_traffic_class_and_flow_label = clib_host_to_net_u32 (6 << 28);
+      ip6->payload_length = clib_host_to_net_u16 (l4_size);
+      ip6->hop_limit = 64;
+      clib_memcpy_fast (&ip6->src_address, flow->src6, sizeof (ip6->src_address));
+      clib_memcpy_fast (&ip6->dst_address, flow->dst6, sizeof (ip6->dst_address));
+      length = (u8 *) (ip6 + 1) - frame;
+      if (flow->hop_by_hop)
+	{
+	  /* hash_eth_l34_inline() steps past a hop-by-hop header by
+	   * (length + 1) << 3, so with length 0 the UDP header sits 8 bytes
+	   * after the start of the hop-by-hop header. The six bytes of the
+	   * options field in that first unit stay zero. */
+	  ip6->protocol = IP_PROTOCOL_IP6_HOP_BY_HOP_OPTIONS;
+	  hbh = (ip6_hop_by_hop_header_t *) (ip6 + 1);
+	  hbh->protocol = IP_PROTOCOL_UDP;
+	  hbh->length = 0;
+	  udp = (udp_header_t *) ((u8 *) hbh + 8);
+	}
+      else
+	{
+	  ip6->protocol = IP_PROTOCOL_UDP;
+	  udp = (udp_header_t *) (ip6 + 1);
+	}
+    }
+  else
+    {
+      *type_p = clib_host_to_net_u16 (ETHERNET_TYPE_IP4);
+      ip4 = (ip4_header_t *) (type_p + 1);
+      ip4->ip_version_and_header_length = IP4_VERSION_AND_HEADER_LENGTH_NO_OPTIONS;
+      ip4->length = clib_host_to_net_u16 (sizeof (*ip4) + l4_size);
+      ip4->ttl = 64;
+      ip4->protocol = IP_PROTOCOL_UDP;
+      ip4->src_address.data_u32 = flow->src4;
+      ip4->dst_address.data_u32 = flow->dst4;
+      udp = (udp_header_t *) (ip4 + 1);
+      length = (u8 *) (ip4 + 1) - frame;
+    }
+
+  udp->src_port = clib_host_to_net_u16 (flow->sport);
+  udp->dst_port = clib_host_to_net_u16 (flow->dport);
+  udp->length = clib_host_to_net_u16 (sizeof (*udp) + flow->payload);
+
+  return length + l4_size;
+}
+
+static u32
+hash_eth_flow_hash (vnet_hash_fn_t fn, hash_eth_flow_t *flow)
+{
+  u8 frame[HASH_TEST_FRAME_SIZE];
+  u32 length, hash;
+  void *p = frame;
+
+  length = hash_eth_frame_build (frame, flow);
+  /* The hop-by-hop case pads the options field out to the 8-octet unit, so the
+   * length the builder returns is the frame size, not the offset of its end. */
+  ASSERT (length <= HASH_TEST_FRAME_SIZE);
+  fn (&p, &hash, 1);
+  return hash;
+}
+
+/* Append one failure to the report and count it. Each failure is printed as
+ * it is found, because the CLI keeps only the first error of a returned chain
+ * and would drop the rest. */
+static void
+hash_eth_expect_same (vlib_main_t *vm, u32 *failures, vnet_hash_fn_t fn, hash_eth_flow_t *base,
+		      hash_eth_flow_t *variant, const char *hash_name, const char *what)
+{
+  u32 expected, actual;
+
+  expected = hash_eth_flow_hash (fn, base);
+  actual = hash_eth_flow_hash (fn, variant);
+  if (actual == expected)
+    return;
+  (*failures)++;
+  vlib_cli_output (vm, "%s: %s: expected hash 0x%08x, got 0x%08x", hash_name, what, expected,
+		   actual);
+}
+
+/* Run every check for one hash function and return the number of failures.
+ * Both functions take the same checks, because the defect was the same header
+ * offset in both of them. */
+static u32
+hash_eth_run_checks (vlib_main_t *vm, vnet_hash_fn_t fn, const char *hash_name)
+{
+  static const u8 src6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+  static const u8 dst6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+  u32 lengths[] = { 8, 24, 64, 132 };
+  hash_eth_flow_t base, variant, other;
+  u32 failures = 0;
+  u32 i;
+
+  /* One IPv6 UDP flow, untagged, is the reference. */
+  clib_memset (&base, 0, sizeof (base));
+  base.family = HASH_ETH_IP6;
+  base.tagging = HASH_ETH_UNTAGGED;
+  clib_memcpy_fast (base.src6, src6, sizeof (base.src6));
+  clib_memcpy_fast (base.dst6, dst6, sizeof (base.dst6));
+  base.sport = 1234;
+  base.dport = 5678;
+  base.payload = 24;
+
+  /* A VLAN tag and a QinQ stack must not change the hash of this flow. */
+  variant = base;
+  variant.tagging = HASH_ETH_VLAN;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "single VLAN IPv6");
+  variant.tagging = HASH_ETH_QINQ;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "QinQ IPv6");
+
+  /* A hop-by-hop header in front of the UDP header must not move the hash off
+   * the IP header, tagged or not. */
+  variant = base;
+  variant.hop_by_hop = 1;
+  variant.payload = 8;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "hop-by-hop IPv6");
+  variant.tagging = HASH_ETH_QINQ;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "QinQ hop-by-hop IPv6");
+
+  /* The same flow with different payload lengths must hash the same, tagged or
+   * not: both functions cover the addresses, MACs and ports only, so the
+   * payload length cannot reach the result of either. */
+  for (i = 0; i < ARRAY_LEN (lengths); i++)
+    {
+      base.payload = lengths[i];
+      variant = base;
+      variant.tagging = HASH_ETH_VLAN;
+      hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name,
+			    "payload length, single VLAN");
+      variant.tagging = HASH_ETH_QINQ;
+      hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "payload length, QinQ");
+    }
+
+  /* Tagged IPv4 followed the located ethertype before the fix, because the
+   * IPv4 header was read from (ethertype_p + 1) already, and must still. */
+  clib_memset (&base, 0, sizeof (base));
+  base.family = HASH_ETH_IP4;
+  base.tagging = HASH_ETH_UNTAGGED;
+  base.src4 = 0xc0a80a02;
+  base.dst4 = 0xc0a80a01;
+  base.sport = 1235;
+  base.dport = 1235;
+  base.payload = 24;
+
+  variant = base;
+  variant.tagging = HASH_ETH_VLAN;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "single VLAN IPv4");
+  variant.tagging = HASH_ETH_QINQ;
+  hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "QinQ IPv4");
+
+  /* Two tagged IPv6 flows that differ only in the destination address must not
+   * collide, otherwise the checks above would pass on a constant hash. */
+  other = base;
+  other.family = HASH_ETH_IP6;
+  other.tagging = HASH_ETH_VLAN;
+  clib_memcpy_fast (other.src6, src6, sizeof (other.src6));
+  clib_memcpy_fast (other.dst6, dst6, sizeof (other.dst6));
+
+  variant = other;
+  clib_memset (variant.dst6, 0, sizeof (variant.dst6));
+  if (hash_eth_flow_hash (fn, &other) == hash_eth_flow_hash (fn, &variant))
+    {
+      failures++;
+      vlib_cli_output (vm, "%s: two IPv6 flows hash alike", hash_name);
+    }
+
+  return failures;
+}
+
+static clib_error_t *
+test_hash_eth_headers (vlib_main_t *vm)
+{
+  const char *names[] = { "hash-eth-l23", "hash-eth-l34" };
+  u32 failures = 0;
+  u32 i;
+
+  for (i = 0; i < ARRAY_LEN (names); i++)
+    {
+      vnet_hash_fn_t fn;
+
+      fn = vnet_hash_function_from_name (names[i], VNET_HASH_FN_TYPE_ETHERNET);
+      if (!fn)
+	{
+	  failures++;
+	  vlib_cli_output (vm, "%s is not registered", names[i]);
+	  continue;
+	}
+      failures += hash_eth_run_checks (vm, fn, names[i]);
+    }
+
+  if (failures)
+    return clib_error_return (0, "%u hash-eth header checks failed", failures);
+  vlib_cli_output (vm, "test hash check: all hash-eth header checks passed");
+  return 0;
+}
+
 static clib_error_t *
 test_hash_command_fn (vlib_main_t *vm, unformat_input_t *input,
 		      vlib_cli_command_t *cmd)
 {
   hash_test_main_t *tm = &hash_test_main;
   clib_error_t *err = 0;
+  int check = 0;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
@@ -291,6 +588,8 @@ test_hash_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	tm->verbose = 1;
       else if (unformat (input, "detail"))
 	tm->verbose = 2;
+      else if (unformat (input, "check"))
+	check = 1;
       else if (unformat (input, "perf %s", &tm->hash_name))
 	;
       else if (unformat (input, "buffers %u", &tm->n_buffers))
@@ -307,7 +606,12 @@ test_hash_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	}
     }
 
-  err = test_hash_perf (vm, tm);
+  if (check)
+    err = test_hash_eth_headers (vm);
+  else if (tm->hash_name)
+    err = test_hash_perf (vm, tm);
+  else
+    err = clib_error_return (0, "expected 'check' or 'perf <hash-name>'");
 
 error:
   vec_free (tm->hash_name);
@@ -317,8 +621,8 @@ error:
 
 VLIB_CLI_COMMAND (test_hash_command, static) = {
   .path = "test hash",
-  .short_help = "test hash [perf <hash-name>] [buffers <n>] [rounds <n>] "
-		"[warmup-rounds <n>]",
+  .short_help = "test hash [check] [perf <hash-name>] [buffers <n>] "
+		"[rounds <n>] [warmup-rounds <n>]",
   .function = test_hash_command_fn,
 };
 
