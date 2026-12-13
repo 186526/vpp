@@ -77,7 +77,6 @@ typedef struct
     };
   };
 #define VRING_TX_OUT_OF_ORDER 1
-#define VRING_TX_SCHEDULED    2
   u16 flags;
   u8 buffer_pool_index;
   vnet_hw_if_rx_mode mode;

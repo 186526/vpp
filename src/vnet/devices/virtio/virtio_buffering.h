@@ -21,6 +21,32 @@ typedef struct
   u8 is_enable;
 } virtio_vring_buffering_t;
 
+#define VRING_TX_SCHEDULED 2
+
+static_always_inline u8
+virtio_txq_flags_is_scheduled (u16 *flags)
+{
+  return (*flags & VRING_TX_SCHEDULED) != 0;
+}
+
+static_always_inline void
+virtio_txq_flags_set_scheduled (u16 *flags)
+{
+  *flags |= VRING_TX_SCHEDULED;
+}
+
+/*
+ * The parts of a virtio tx vring that one pre-input poll touches. The caller
+ * fills it from vnet_virtio_vring_t, so the poll can live here and be driven
+ * without a virtio device.
+ */
+typedef struct
+{
+  clib_spinlock_t *lockp;
+  u16 *flags;
+  virtio_vring_buffering_t *buffering;
+} virtio_txq_poll_t;
+
 static_always_inline clib_error_t *
 virtio_vring_buffering_init (virtio_vring_buffering_t ** buffering,
 			     u32 node_index, u16 size)
@@ -212,6 +238,39 @@ virtio_vring_buffering_schedule_node_on_dispatcher (vlib_main_t *vm, vnet_hw_if_
       return 1;
     }
   return 0;
+}
+
+/*
+ * One pre-input poll of a virtio tx queue. A queue shared by several VPP
+ * threads is polled under its lock: only one of them may hand the stored
+ * packets to the buffering dispatcher, and the queue stays marked scheduled
+ * until its next TX clears the flag. Returns 1 only when this poll left a
+ * shared queue marked scheduled, so a poll that flushed nothing is
+ * distinguishable from one that queued a frame.
+ */
+static_always_inline u8
+virtio_txq_dispatch_inline (vlib_main_t *vm, virtio_txq_poll_t *txq_vring,
+			    vnet_hw_if_tx_queue_t *txq, u8 packet_buffering)
+{
+  u8 is_scheduled = 0;
+
+  if (!txq->shared_queue)
+    {
+      if (packet_buffering)
+	virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering);
+      return 0;
+    }
+
+  if (clib_spinlock_trylock (txq_vring->lockp))
+    {
+      if (!virtio_txq_flags_is_scheduled (txq_vring->flags) && packet_buffering &&
+	  virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering))
+	virtio_txq_flags_set_scheduled (txq_vring->flags);
+      is_scheduled = virtio_txq_flags_is_scheduled (txq_vring->flags);
+      clib_spinlock_unlock (txq_vring->lockp);
+    }
+
+  return is_scheduled;
 }
 
 static_always_inline u8 *

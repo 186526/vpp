@@ -9,6 +9,7 @@
 #include <tap/virtio_net.h>
 #include <tap/vhost.h>
 #include <vnet/gso/gro.h>
+#include <vnet/gso/gro_func.h>
 #include <vnet/gso/hdr_offset_parser.h>
 #include <vnet/vnet.h>
 #include <vnet/interface.h>
@@ -188,6 +189,52 @@ static_always_inline tap_txq_t *
 tap_get_tx_queue (tap_if_t *tif, u16 qid)
 {
   return vec_elt_at_index (tif->tx_queues, qid);
+}
+
+static_always_inline u8
+tap_txq_is_scheduled (tap_txq_t *txq)
+{
+  if (txq)
+    return (txq->tx_is_scheduled);
+  return 1;
+}
+
+static_always_inline void
+tap_txq_set_scheduled (tap_txq_t *txq)
+{
+  if (txq)
+    txq->tx_is_scheduled = 1;
+}
+
+/*
+ * One pre-input poll of a tap tx queue. A queue shared by several VPP threads
+ * is polled under its lock: only one of them may hand the stored packets to
+ * the GRO dispatcher, and the queue stays marked scheduled until its next TX
+ * clears the flag. Returns 1 only when this poll left a shared queue marked
+ * scheduled, so a poll that flushed nothing is distinguishable from one that
+ * queued a frame.
+ */
+static_always_inline u8
+tap_txq_dispatch_inline (vlib_main_t *vm, tap_txq_t *txq_vring, vnet_hw_if_tx_queue_t *txq)
+{
+  u8 is_scheduled = 0;
+
+  if (!txq->shared_queue)
+    {
+      vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, txq_vring->flow_table);
+      return 0;
+    }
+
+  if (CLIB_SPINLOCK_TRYLOCK (txq_vring->lock))
+    {
+      if (!tap_txq_is_scheduled (txq_vring) &&
+	  vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, txq_vring->flow_table))
+	tap_txq_set_scheduled (txq_vring);
+      is_scheduled = txq_vring->tx_is_scheduled;
+      CLIB_SPINLOCK_UNLOCK (txq_vring->lock);
+    }
+
+  return is_scheduled;
 }
 
 #define log_err(tif, f, ...)                                                  \

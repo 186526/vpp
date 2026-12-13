@@ -13,25 +13,13 @@ static_always_inline uword
 virtio_pre_input_inline (vlib_main_t *vm, vnet_virtio_vring_t *txq_vring,
 			 vnet_hw_if_tx_queue_t *txq, u8 packet_buffering)
 {
-  if (txq->shared_queue)
-    {
-      if (clib_spinlock_trylock (&txq_vring->lockp))
-	{
-	  if (virtio_txq_is_scheduled (txq_vring))
-	    goto unlock;
-	  if (packet_buffering &&
-	      virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering))
-	    virtio_txq_set_scheduled (txq_vring);
-	unlock:
-	  clib_spinlock_unlock (&txq_vring->lockp);
-	}
-    }
-  else
-    {
-      if (packet_buffering)
-	virtio_vring_buffering_schedule_node_on_dispatcher (
-	  vm, txq, txq_vring->buffering);
-    }
+  virtio_txq_poll_t poll = {
+    .lockp = &txq_vring->lockp,
+    .flags = &txq_vring->flags,
+    .buffering = txq_vring->buffering,
+  };
+
+  virtio_txq_dispatch_inline (vm, &poll, txq, packet_buffering);
   return 0;
 }
 
