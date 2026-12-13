@@ -10,7 +10,10 @@
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/ip/ip.h>
 #include <vnet/gso/gso.h>
+#include <vnet/gso/gro_func.h>
 #include <vnet/gso/hdr_offset_parser.h>
+#include <vnet/interface.h>
+#include <vnet/devices/virtio/virtio_buffering.h>
 #include <vnet/tcp/tcp_packet.h>
 
 #define MAX_GSO_PACKET_SIZE	 (TCP_MAX_GSO_SZ - 1)
@@ -450,6 +453,236 @@ VLIB_CLI_COMMAND (test_gso_command, static) = {
 		"<size>] [gso-size <size>] [rounds <n>] "
 		"[warmup-rounds <n>]",
   .function = test_gso_command_fn,
+};
+
+static uword
+gso_flow_table_test_sink_fn (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  CLIB_UNUSED (vlib_node_runtime_t * n) = node;
+  vlib_buffer_free (vm, vlib_frame_vector_args (frame), frame->n_vectors);
+  return frame->n_vectors;
+}
+
+/*
+ * Receives the frames that the GRO flow table dispatcher builds, so that a
+ * test can inspect them before the packets are freed. The tx queue
+ * descriptor travels in the frame scalar area.
+ */
+VLIB_REGISTER_NODE (gso_flow_table_test_sink_node) = {
+  .function = gso_flow_table_test_sink_fn,
+  .name = "gso-flow-table-test-sink",
+  .vector_size = sizeof (u32),
+  .scalar_size = sizeof (vnet_hw_if_tx_frame_t),
+};
+
+#define DISPATCH_TEST_CHECK(_cond, _comment)                                                       \
+  do                                                                                               \
+    {                                                                                              \
+      if (!(_cond))                                                                                \
+	{                                                                                          \
+	  err = clib_error_return (0, "dispatch test: " _comment);                                 \
+	  goto done;                                                                               \
+	}                                                                                          \
+    }                                                                                              \
+  while (0)
+
+static clib_error_t *
+gso_flow_table_dispatch_test (vlib_main_t *vm)
+{
+  vlib_node_main_t *nm = &vm->node_main;
+  gro_flow_table_t *flow_table = 0;
+  vnet_hw_if_tx_frame_t *ft;
+  vlib_pending_frame_t *pending;
+  gro_flow_t *gro_flow;
+  vlib_buffer_t *b;
+  u32 bi = 0, n_alloc, pending_before, *vectors;
+  vnet_hw_if_tx_queue_t txq = {
+    .shared_queue = 1,
+    .queue_id = 7,
+  };
+  clib_error_t *err = 0;
+  f64 now;
+  u8 is_dispatched, buffer_owned = 0;
+
+  if (!gro_flow_table_init (&flow_table, 0 /* is_l2 */, gso_flow_table_test_sink_node.index))
+    return clib_error_return (0, "flow table test: init failed");
+
+  n_alloc = vlib_buffer_alloc (vm, &bi, 1);
+  if (n_alloc != 1)
+    {
+      err = clib_error_return (0, "flow table test: buffer allocation failed");
+      goto done;
+    }
+  buffer_owned = 1;
+
+  b = vlib_get_buffer (vm, bi);
+  clib_memset (b->data, 0, 64);
+  b->flags = 0;
+  b->current_data = 0;
+  b->current_length = 64;
+
+  gro_flow = &flow_table->gro_flow[0];
+  gro_flow_store_packet (gro_flow, bi);
+  gro_flow->last_ack_number = 0x11223344;
+  flow_table->flow_table_size = 1;
+
+  now = vlib_time_now (vm);
+
+  /* Table timeout not yet due: nothing is dispatched, the flow is kept. */
+  flow_table->timeout_ts = now + 1;
+  gro_flow->next_timeout_ts = now - 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = vnet_gro_flow_table_schedule_node_on_dispatcher (vm, &txq, flow_table);
+  DISPATCH_TEST_CHECK (is_dispatched == 0, "dispatched before the table timeout");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before,
+		       "frame queued before the table timeout");
+  DISPATCH_TEST_CHECK (flow_table->timeout_ts == now + 1,
+		       "table timeout changed before it was due");
+  DISPATCH_TEST_CHECK (gro_flow->n_buffers == 1 && flow_table->flow_table_size == 1,
+		       "flow dropped before the table timeout");
+
+  /* Table timeout due, no flow expired: timeout reset, no frame queued. */
+  flow_table->timeout_ts = now - 1;
+  gro_flow->next_timeout_ts = now + 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = vnet_gro_flow_table_schedule_node_on_dispatcher (vm, &txq, flow_table);
+  DISPATCH_TEST_CHECK (is_dispatched == 0, "dispatched an empty flush");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before,
+		       "frame queued by an empty flush");
+  DISPATCH_TEST_CHECK (flow_table->timeout_ts > now, "table timeout not reset by an empty flush");
+  DISPATCH_TEST_CHECK (flow_table->n_vectors == 0, "empty flush counted a vector");
+  DISPATCH_TEST_CHECK (gro_flow->n_buffers == 1 && flow_table->flow_table_size == 1,
+		       "flow dropped by an empty flush");
+
+  /* Table timeout due and the flow expired: exactly one frame is queued. */
+  flow_table->timeout_ts = now - 1;
+  gro_flow->next_timeout_ts = now - 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = vnet_gro_flow_table_schedule_node_on_dispatcher (vm, &txq, flow_table);
+  if (is_dispatched)
+    buffer_owned = 0;
+  DISPATCH_TEST_CHECK (is_dispatched == 1, "expired flow not dispatched");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before + 1,
+		       "no frame queued for the expired flow");
+  DISPATCH_TEST_CHECK (flow_table->flow_table_size == 0, "expired flow left in the table");
+  DISPATCH_TEST_CHECK (flow_table->n_vectors == 1, "dispatched flow not counted");
+
+  pending = vec_elt_at_index (nm->pending_frames, pending_before);
+  ft = vlib_frame_scalar_args (pending->frame);
+  vectors = vlib_frame_vector_args (pending->frame);
+  DISPATCH_TEST_CHECK (pending->frame->n_vectors == 1 && vectors[0] == bi,
+		       "frame does not carry the expired packet");
+  DISPATCH_TEST_CHECK (ft->shared_queue == 1 && ft->queue_id == txq.queue_id,
+		       "frame does not carry the tx queue descriptor");
+
+done:
+  /* A flushed packet belongs to the pending frame and is freed by the sink. */
+  if (buffer_owned)
+    vlib_buffer_free (vm, &bi, 1);
+  gro_flow_table_free (flow_table);
+  return err;
+}
+
+static clib_error_t *
+virtio_buffering_dispatch_test (vlib_main_t *vm)
+{
+  vlib_node_main_t *nm = &vm->node_main;
+  virtio_vring_buffering_t *buffering = 0;
+  vnet_hw_if_tx_frame_t *ft;
+  vlib_pending_frame_t *pending;
+  u32 bi = 0, n_alloc, pending_before, *vectors;
+  vnet_hw_if_tx_queue_t txq = {
+    .shared_queue = 1,
+    .queue_id = 9,
+  };
+  clib_error_t *err = 0;
+  f64 now;
+  u8 is_dispatched, buffer_allocated = 0;
+
+  err = virtio_vring_buffering_init (&buffering, gso_flow_table_test_sink_node.index, 8);
+  if (err)
+    return err;
+
+  n_alloc = vlib_buffer_alloc (vm, &bi, 1);
+  if (n_alloc != 1)
+    {
+      err = clib_error_return (0, "buffering test: buffer allocation failed");
+      goto done;
+    }
+  buffer_allocated = 1;
+
+  if (virtio_vring_buffering_store_packets (buffering, &bi, 1) != 1)
+    {
+      err = clib_error_return (0, "buffering test: store failed");
+      goto done;
+    }
+  buffer_allocated = 0;
+
+  now = vlib_time_now (vm);
+
+  /* Timeout not yet due: stored packet stays, nothing is dispatched. */
+  buffering->timeout_ts = now + 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = virtio_vring_buffering_schedule_node_on_dispatcher (vm, &txq, buffering);
+  DISPATCH_TEST_CHECK (is_dispatched == 0, "buffering dispatched before its timeout");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before,
+		       "buffering queued a frame before its timeout");
+  DISPATCH_TEST_CHECK (virtio_vring_n_buffers (buffering) == 1,
+		       "buffering dropped a packet before its timeout");
+
+  /* Timeout due with a stored packet: one frame carrying the tx queue. */
+  buffering->timeout_ts = now - 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = virtio_vring_buffering_schedule_node_on_dispatcher (vm, &txq, buffering);
+  DISPATCH_TEST_CHECK (is_dispatched == 1, "buffering did not dispatch a stored packet");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before + 1,
+		       "buffering queued no frame for a stored packet");
+  DISPATCH_TEST_CHECK (buffering->timeout_ts > now, "buffering timeout not reset");
+  DISPATCH_TEST_CHECK (virtio_vring_n_buffers (buffering) == 0, "dispatched packet kept");
+
+  pending = vec_elt_at_index (nm->pending_frames, pending_before);
+  ft = vlib_frame_scalar_args (pending->frame);
+  vectors = vlib_frame_vector_args (pending->frame);
+  DISPATCH_TEST_CHECK (pending->frame->n_vectors == 1 && vectors[0] == bi,
+		       "buffering frame does not carry the stored packet");
+  DISPATCH_TEST_CHECK (ft->shared_queue == 1 && ft->queue_id == txq.queue_id,
+		       "buffering frame does not carry the tx queue descriptor");
+
+  /* Timeout due with nothing stored: no frame is queued. */
+  buffering->timeout_ts = now - 1;
+  pending_before = vec_len (nm->pending_frames);
+  is_dispatched = virtio_vring_buffering_schedule_node_on_dispatcher (vm, &txq, buffering);
+  DISPATCH_TEST_CHECK (is_dispatched == 0, "buffering dispatched an empty ring");
+  DISPATCH_TEST_CHECK (vec_len (nm->pending_frames) == pending_before,
+		       "buffering queued a frame for an empty ring");
+
+done:
+  /* A stored packet is freed with the ring, a dispatched one by the sink. */
+  if (buffer_allocated)
+    vlib_buffer_free (vm, &bi, 1);
+  virtio_vring_buffering_free (vm, buffering);
+  return err;
+}
+
+static clib_error_t *
+test_gso_dispatch_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  clib_error_t *err;
+
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "unknown input '%U'", format_unformat_error, input);
+
+  err = gso_flow_table_dispatch_test (vm);
+  if (err)
+    return err;
+
+  return virtio_buffering_dispatch_test (vm);
+}
+
+VLIB_CLI_COMMAND (test_gso_dispatch_command, static) = {
+  .path = "test gso-dispatch",
+  .short_help = "test gso-dispatch",
+  .function = test_gso_dispatch_command_fn,
 };
 
 static clib_error_t *

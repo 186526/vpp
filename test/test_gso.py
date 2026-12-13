@@ -1581,7 +1581,22 @@ class TestTapSharedQueueCoalesce(VppTestCase):
     def setUpClass(cls):
         super(TestTapSharedQueueCoalesce, cls).setUpClass()
         cls.create_pg_interfaces(range(1))
-        cls.tap_sw_if_index = None
+
+    def setUp(self):
+        super(TestTapSharedQueueCoalesce, self).setUp()
+        self.pg0.admin_up()
+        self.addCleanup(self.pg0.admin_down)
+        self.tap_sw_if_index, self.tap_if_name = self._create_tap()
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=self.pg0.sw_if_index, bd_id=self.bd_id
+        )
+        self.addCleanup(self._remove_bridge_member, self.pg0.sw_if_index)
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=self.tap_sw_if_index, bd_id=self.bd_id
+        )
+        self.addCleanup(self._remove_bridge_member, self.tap_sw_if_index)
+
+    def _create_tap(self):
         tap_flags = (
             VppEnum.vl_api_tap_flags_t.TAP_API_FLAG_GSO
             | VppEnum.vl_api_tap_flags_t.TAP_API_FLAG_GRO_COALESCE
@@ -1594,47 +1609,32 @@ class TestTapSharedQueueCoalesce(VppTestCase):
             "host_mac_addr_set": False,
             "tap_flags": tap_flags,
         }
-        reply = cls.vapi.tap_create_v2(**api_args)
-        cls.tap_sw_if_index = reply.sw_if_index
-        dump = cls.vapi.sw_interface_dump(sw_if_index=cls.tap_sw_if_index)
+        reply = self.vapi.tap_create_v2(**api_args)
+        sw_if_index = reply.sw_if_index
+        self.addCleanup(self._delete_tap, sw_if_index)
+        dump = self.vapi.sw_interface_dump(sw_if_index=sw_if_index)
         if not dump:
             raise Exception(
                 "tap_create_v2 failed: retval %s, sw_if_index %s"
                 % (reply.retval, reply.sw_if_index)
             )
-        cls.tap_if_name = dump[0].interface_name.rstrip(" \t\r\n\0")
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls.tap_sw_if_index is not None and not cls.vpp_dead:
-            cls.vapi.tap_delete_v2(sw_if_index=cls.tap_sw_if_index)
-        super(TestTapSharedQueueCoalesce, cls).tearDownClass()
-
-    def setUp(self):
-        super(TestTapSharedQueueCoalesce, self).setUp()
-        self.pg0.admin_up()
         self.vapi.sw_interface_set_flags(
-            self.tap_sw_if_index,
+            sw_if_index,
             flags=VppEnum.vl_api_if_status_flags_t.IF_STATUS_API_FLAG_ADMIN_UP,
         )
-        self.vapi.sw_interface_set_l2_bridge(
-            rx_sw_if_index=self.pg0.sw_if_index, bd_id=self.bd_id
-        )
-        self.vapi.sw_interface_set_l2_bridge(
-            rx_sw_if_index=self.tap_sw_if_index, bd_id=self.bd_id
-        )
+        return sw_if_index, dump[0].interface_name.rstrip(" \t\r\n\0")
 
-    def tearDown(self):
-        if not self.vpp_dead:
-            self.vapi.sw_interface_set_l2_bridge(
-                rx_sw_if_index=self.pg0.sw_if_index, bd_id=self.bd_id, enable=0
-            )
-            self.vapi.sw_interface_set_l2_bridge(
-                rx_sw_if_index=self.tap_sw_if_index, bd_id=self.bd_id, enable=0
-            )
-            self.vapi.sw_interface_set_flags(self.tap_sw_if_index, flags=0)
-            self.pg0.admin_down()
-        super(TestTapSharedQueueCoalesce, self).tearDown()
+    def _delete_tap(self, sw_if_index):
+        if self.vpp_dead:
+            return
+        self.vapi.tap_delete_v2(sw_if_index=sw_if_index)
+
+    def _remove_bridge_member(self, sw_if_index):
+        if self.vpp_dead:
+            return
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=sw_if_index, bd_id=self.bd_id, enable=0
+        )
 
     def _tap_flow_table(self):
         out = self.vapi.cli(f"show tap {self.tap_if_name}")
@@ -1712,6 +1712,14 @@ class TestTapSharedQueueCoalesce(VppTestCase):
             tx_before,
             "coalesced tail never reached the TAP tx queue",
         )
+
+
+class TestGsoDispatch(VppTestCase):
+    """Coalesce and buffering dispatch contract"""
+
+    def test_dispatch_only_when_due(self):
+        """Only a due timeout with a stored packet dispatches a frame"""
+        self.vapi.cli("test gso-dispatch")
 
 
 if __name__ == "__main__":
