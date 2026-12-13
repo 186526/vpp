@@ -734,6 +734,119 @@ class Flowprobe(MethodHolder):
         self.logger.info("FFP_TEST_FINISH_TX_WHICH")
 
 
+@tag_run_solo
+@unittest.skipIf(
+    "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
+)
+class StatelessAfterStateful(MethodHolder):
+    """Stateless mode after the stateful mode was used first"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(StatelessAfterStateful, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(StatelessAfterStateful, cls).tearDownClass()
+
+    def set_params(self, active_timer, passive_timer):
+        """Set the L3 record flags and the given timers."""
+        self.vapi.flowprobe_set_params(
+            record_flags=VppEnum.vl_api_flowprobe_record_flags_t.FLOWPROBE_RECORD_FLAG_L3,
+            active_timer=active_timer,
+            passive_timer=passive_timer,
+        )
+
+    def test_stateless_after_stateful(self):
+        """stateless mode exports after the stateful mode was used first"""
+        self.logger.info("FFP_TEST_START_STATELESS_AFTER_STATEFUL")
+        self.pkts = []
+
+        # Capture the collector from the start.  The stateful report sends a
+        # template once it is added, and that template is read below and
+        # discarded, so the template verified after the switch belongs to the
+        # stateless report.
+        self.pg_enable_capture([self.collector])
+
+        # Start in the stateful mode.  This allocates the hash table, the
+        # flow pool and the per worker timer wheels, and leaves the single
+        # stateless entry of each thread unallocated.
+        ipfix = VppCFLOW(
+            test=self,
+            active=3,
+            passive=4,
+            intf="pg3",
+            layer="l3",
+            datapath="ip4",
+            direction="rx",
+        )
+        ipfix.add_vpp_config()
+
+        ipfix_decoder = IPFIXDecoder()
+        self.vapi.ipfix_flush()
+        stateful_template_id = ipfix.verify_templates(ipfix_decoder, count=1)[0]
+
+        # The parameters may only change while no interface has the feature
+        # enabled, so disabling the only one is the supported way into the
+        # stateless mode.
+        ipfix.disable_flowprobe_feature()
+
+        # Re-arming the capture empties the pcap, so only what the stateless
+        # report sends from here on is read.
+        self.pg_enable_capture([self.collector])
+
+        # active_timer 0 is the stateless mode: no flow is kept between
+        # packets, and every packet is exported on its own.
+        self.set_params(active_timer=0, passive_timer=0)
+        self.assertEqual(self.vapi.flowprobe_get_params().active_timer, 0)
+
+        ipfix.enable_flowprobe_feature()
+
+        self.vapi.ipfix_flush()
+        templates = ipfix.verify_templates(ipfix_decoder, count=1)
+        self.assertNotEqual(
+            templates[0],
+            stateful_template_id,
+            "the stateless report must send a template of its own",
+        )
+
+        # The datapath dereferences the stateless entry of its thread for
+        # every packet.  That vector is only allocated when the feature is
+        # enabled in the stateless mode; without it the first packet faults.
+        self.send_packet_and_get_flow(ipfix_decoder, templates[0])
+
+        # Switch back to the stateful mode.  It must reuse the tables that
+        # are already there and still track and export a flow.
+        ipfix.disable_flowprobe_feature()
+        self.set_params(active_timer=3, passive_timer=4)
+        ipfix.enable_flowprobe_feature()
+
+        self.vapi.ipfix_flush()
+        templates = ipfix.verify_templates(ipfix_decoder, count=1)
+        self.send_packet_and_get_flow(ipfix_decoder, templates[0])
+
+        # Removing the configuration disables the feature and the exporter;
+        # this class owns its own VPP process, so the parameters do not leak
+        # into another test.
+        ipfix.remove_vpp_config()
+
+        self.logger.info("FFP_TEST_FINISH_STATELESS_AFTER_STATEFUL")
+
+    def send_packet_and_get_flow(self, decoder, template_id):
+        """Send one IP4 packet through the probed interface and check the
+        flow record the collector reports for it."""
+        self.pg_enable_capture([self.collector])
+        self.create_stream(src_if=self.pg3, dst_if=self.pg4, packets=1)
+        sent = self.send_packets(src_if=self.pg3, dst_if=self.pg4)
+
+        self.vapi.ipfix_flush()
+        # In the stateful mode the record is exported when the passive timer
+        # expires, not on the packet, so it needs the full passive interval.
+        p = self.wait_for_cflow_packet(self.collector, template_id, timeout=15)
+        self.assertTrue(p.haslayer(Data))
+        self.verify_cflow_data(decoder, sent, p)
+
+
 class DatapathTestsHolder(object):
     """collect information on Ethernet, IP4 and IP6 datapath (no timers)"""
 
