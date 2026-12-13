@@ -922,8 +922,10 @@ class TestGRE(VppTestCase):
 
         #
         # The outer source 1.1.1.3 matches no tunnel, so the tunnel hash
-        # misses and gre_tunnel_get used to overwrite the error and next
-        # index the protocol or version check had just assigned.
+        # misses for a packet the protocol or version check already rejected.
+        # The test guards that the rejection survives that miss: the per-cause
+        # counter rises by the stream length while the missing tunnel counter
+        # stays at zero.
         #
         streams = (
             (
