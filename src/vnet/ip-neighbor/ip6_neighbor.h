@@ -19,14 +19,12 @@
 /* Template used to generate IP6 neighbor solicitation packets. */
 extern vlib_packet_template_t ip6_neighbor_packet_template;
 
-extern void ip6_neighbor_advertise (vlib_main_t *vm, vnet_main_t *vnm,
-				    u32 sw_if_index,
-				    clib_thread_index_t thread_index,
-				    const ip6_address_t *addr);
+__clib_export extern void ip6_neighbor_advertise (vlib_main_t *vm, vnet_main_t *vnm,
+						  u32 sw_if_index, clib_thread_index_t thread_index,
+						  const ip6_address_t *addr);
 
-extern void ip6_neighbor_probe_dst (u32 sw_if_index,
-				    clib_thread_index_t thread_index,
-				    const ip6_address_t *dst);
+__clib_export extern void ip6_neighbor_probe_dst (u32 sw_if_index, clib_thread_index_t thread_index,
+						  const ip6_address_t *dst);
 
 always_inline vlib_buffer_t *
 ip6_neighbor_probe (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
@@ -40,20 +38,27 @@ ip6_neighbor_probe (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
   int bogus_length;
   u32 bi0 = 0;
 
-  h0 = vlib_packet_template_get_packet
-    (vm, &ip6_neighbor_packet_template, &bi0);
-  if (!h0)
-    return NULL;
-
   /* if the interface has been disabled for ip6, later steps to retrieve
    * an adjacency will result in a segv.
    */
   if (!ip6_link_is_enabled (sw_if_index))
     return NULL;
 
-  b0 = vlib_get_buffer (vm, bi0);
-
   hw_if0 = vnet_get_sup_hw_interface (vnm, sw_if_index);
+
+  /*
+   * The solicitation carries this interface's MAC address in the source
+   * link layer option.  An interface that has none, a GRE tunnel for
+   * instance, has nothing to put there and no way to probe.
+   */
+  if (PREDICT_FALSE (NULL == hw_if0->hw_address))
+    return NULL;
+
+  h0 = vlib_packet_template_get_packet (vm, &ip6_neighbor_packet_template, &bi0);
+  if (!h0)
+    return NULL;
+
+  b0 = vlib_get_buffer (vm, bi0);
 
   /*
    * Destination address is a solicited node multicast address.
@@ -67,8 +72,11 @@ ip6_neighbor_probe (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
 
   h0->neighbor.target_address = *dst;
 
-  clib_memcpy (h0->link_layer_option.ethernet_address,
-	       hw_if0->hw_address, vec_len (hw_if0->hw_address));
+  /* The option carries this interface's MAC in its 6 byte field. */
+  clib_memset (h0->link_layer_option.ethernet_address, 0,
+	       sizeof (h0->link_layer_option.ethernet_address));
+  clib_memcpy (h0->link_layer_option.ethernet_address, hw_if0->hw_address,
+	       sizeof (h0->link_layer_option.ethernet_address));
 
   /* $$$$ appears we need this; why is the checksum non-zero? */
   h0->neighbor.icmp.checksum = 0;

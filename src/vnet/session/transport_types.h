@@ -37,13 +37,22 @@ typedef enum transport_service_type_
  * CLESS: Connection is "connection less". Some important implications of that
  *        are that connections are not pinned to workers and listeners will
  *        have fifos associated to them
+ * SPLICED: Connection handed over to a tracker, e.g., hsi, that splices it to a
+ *          peer connection. Transport state is no longer used
+ *
+ * Flags are packed into a one-byte field. hsi claims a spliced udp connection
+ * with an atomic fetch-and-clear of SPLICED through a (u8 *) cast, which is
+ * safe only while the packed field stays one byte and SPLICED stays within bits
+ * 0-7. Appending flags past bit 7 widens the field where those flags live, so
+ * the (u8 *) access must be widened to match before that happens.
  */
 #define foreach_transport_connection_flag                                                          \
   _ (IS_TX_PACED, "tx_paced")                                                                      \
   _ (NO_LOOKUP, "no_lookup")                                                                       \
   _ (DESCHED, "descheduled")                                                                       \
   _ (CLESS, "connectionless")                                                                      \
-  _ (ERROR, "error")
+  _ (ERROR, "error")                                                                               \
+  _ (SPLICED, "spliced")
 
 typedef enum transport_connection_flags_bits_
 {
@@ -64,12 +73,16 @@ typedef enum transport_connection_flags_
 typedef struct _spacer
 {
   u64 bytes_per_sec;
-  i64 bucket;
+  f64 bucket;
+  f64 catchup_credit;
   clib_us_time_t last_update;
-  f32 tokens_per_period;
-  u32 min_burst;
-  u32 max_burst;
+  f64 tokens_per_period;
+  u16 min_burst;
+  u16 max_burst;
+  u16 burst_cap;
 } spacer_t;
+
+STATIC_ASSERT (sizeof (spacer_t) == 48, "pacer state size");
 
 #define TRANSPORT_CONN_ID_LEN	44
 /* This includes proto and ip4 flag which should not be overwritten */
@@ -209,14 +222,14 @@ transport_fmt_req_is_explicit (transport_fmt_req_t fmt)
     return !!(fmt.as_u32 & ~TRANSPORT_FMT_REQ_LEVEL_MASK);
 }
 
-u8 *format_transport_proto (u8 * s, va_list * args);
+__clib_export u8 *format_transport_proto (u8 *s, va_list *args);
 u8 *format_transport_proto_short (u8 * s, va_list * args);
 u8 *format_transport_flags (u8 *s, va_list *args);
 u8 *format_transport_connection (u8 * s, va_list * args);
 u8 *format_transport_listen_connection (u8 * s, va_list * args);
 u8 *format_transport_half_open_connection (u8 * s, va_list * args);
 
-uword unformat_transport_proto (unformat_input_t * input, va_list * args);
+__clib_export uword unformat_transport_proto (unformat_input_t *input, va_list *args);
 u8 *format_transport_protos (u8 * s, va_list * args);
 u8 *format_transport_state (u8 *s, va_list *args);
 
@@ -283,20 +296,23 @@ typedef enum transport_endpt_ext_cfg_type_
   TRANSPORT_ENDPT_EXT_CFG_NONE,
   TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
   TRANSPORT_ENDPT_EXT_CFG_HTTP,
+  TRANSPORT_ENDPT_EXT_CFG_QUIC,
 } transport_endpt_ext_cfg_type_t;
 
-#define foreach_tls_verify_cfg                                                \
-  _ (NONE, "none")                                                            \
-  _ (PEER, "peer")                                                            \
-  _ (PEER_CERT, "peer-cert")                                                  \
-  _ (HOSTNAME, "hostname")                                                    \
-  _ (HOSTNAME_STRICT, "hostname-strict")
+#define foreach_tls_verify_cfg                                                                     \
+  _ (NONE, "none")                                                                                 \
+  _ (PEER, "peer")                                                                                 \
+  _ (PEER_CERT, "peer-cert")                                                                       \
+  _ (HOSTNAME, "hostname")                                                                         \
+  _ (HOSTNAME_STRICT, "hostname-strict")                                                           \
+  _ (PEER_CERT_APP_VERIFY, "peer-cert-app-verify")
 
 enum tls_verify_cfg_bit_
 {
 #define _(sym, name) TLS_VERIFY_CFG_BIT_##sym,
   foreach_tls_verify_cfg
 #undef _
+    TLS_VERIFY_CFG_N_BITS
 };
 
 typedef enum tls_verify_cfg_
@@ -305,6 +321,8 @@ typedef enum tls_verify_cfg_
   foreach_tls_verify_cfg
 #undef _
 } tls_verify_cfg_t;
+
+__clib_export format_function_t format_tls_verify_cfg;
 
 #define foreach_tls_alpn_protos                                               \
   _ (NONE, "none")                                                            \
@@ -368,8 +386,8 @@ tls_alpn_proto_id_eq (tls_alpn_proto_id_t *actual,
   return memcmp (actual->base, expected->base, expected->len) == 0 ? 1 : 0;
 }
 
-tls_alpn_proto_t tls_alpn_proto_by_str (tls_alpn_proto_id_t *alpn_id);
-format_function_t format_tls_alpn_proto;
+__clib_export tls_alpn_proto_t tls_alpn_proto_by_str (tls_alpn_proto_id_t *alpn_id);
+__clib_export format_function_t format_tls_alpn_proto;
 
 typedef struct transport_endpt_crypto_cfg_
 {
@@ -383,9 +401,17 @@ typedef struct transport_endpt_crypto_cfg_
   u8 hostname[256];	       /**< full domain len is 255 as per rfc 3986 */
 } transport_endpt_crypto_cfg_t;
 
+typedef enum tls_cert_flags_
+{
+  TLS_CERT_F_LEAF = 1 << 0,
+  TLS_CERT_F_CHAIN = 1 << 1,
+} tls_cert_flags_t;
+
 typedef struct tls_cert_
 {
-  void *cert;
+  void *cert;  /**< leaf cert, engine native; OpenSSL: caller-owned X509* */
+  void *chain; /**< cert chain, engine native; OpenSSL: borrowed STACK_OF(X509)* */
+  u32 flags;   /**< requested on input and valid TLS_CERT_F_* values on output */
 } tls_cert_t;
 
 typedef struct tls_profile_info_
@@ -424,6 +450,8 @@ typedef struct transport_endpt_ext_cfgs_
     .len = 0, .tail_offset = 0, .data = 0,                                    \
   }
 
+/* TLS_SERVER_NAME is get-only and returns a caller-owned vector without a
+ * trailing NUL. A missing SNI hostname is returned as a NULL vector. */
 #define foreach_transport_attr_fields                                                              \
   _ (u64, next_output_node, NEXT_OUTPUT_NODE)                                                      \
   _ (u16, mss, MSS)                                                                                \
@@ -434,7 +462,8 @@ typedef struct transport_endpt_ext_cfgs_
   _ (tls_alpn_proto_t, tls_alpn, TLS_ALPN)                                                         \
   _ (tls_profile_info_t, tls_profile_info, TLS_PROFILE_INFO)                                       \
   _ (u64, next_transport, NEXT_TRANSPORT)                                                          \
-  _ (u64, app_proto_err_code, APP_PROTO_ERR_CODE)
+  _ (u64, app_proto_err_code, APP_PROTO_ERR_CODE)                                                  \
+  _ (u8 *, tls_server_name, TLS_SERVER_NAME)
 
 typedef enum transport_endpt_attr_type_
 {
@@ -478,7 +507,7 @@ transport_endpoint_fib_proto (transport_endpoint_t * tep)
 }
 
 u8 transport_protocol_is_cl (transport_proto_t tp);
-transport_service_type_t transport_protocol_service_type (transport_proto_t);
+__clib_export transport_service_type_t transport_protocol_service_type (transport_proto_t);
 transport_tx_fn_type_t transport_protocol_tx_fn_type (transport_proto_t tp);
 
 #endif /* VNET_VNET_URI_TRANSPORT_TYPES_H_ */

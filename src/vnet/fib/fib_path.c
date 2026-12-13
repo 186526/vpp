@@ -515,7 +515,7 @@ format_fib_path (u8 * s, va_list * args)
     case FIB_PATH_TYPE_ATTACHED:
 	if (path->fp_oper_flags & FIB_PATH_OPER_FLAG_DROP)
 	{
-	    s = format (s, "if_index:%d", path->attached_next_hop.fp_interface);
+	    s = format (s, "if_index:%d", path->attached.fp_interface);
 	}
 	else
 	{
@@ -1447,8 +1447,15 @@ fib_path_create_special (fib_node_index_t pl_index,
     }
     else if (FIB_PATH_CFG_FLAG_LOCAL & flags)
     {
+	/*
+	 * A LOCAL special path says the table receives the prefix. It is
+	 * not built from a route path, so no interface configured it and it
+	 * belongs to none: that is the interface value the RECEIVE readers
+	 * (fib_path_contribute_forwarding, fib_path_get_resolving_interface
+	 * and fib_path_encode) expect.
+	 */
 	path->fp_type = FIB_PATH_TYPE_RECEIVE;
-	path->attached.fp_interface = FIB_NODE_INDEX_INVALID;
+	path->receive.fp_interface = FIB_NODE_INDEX_INVALID;
     }
     else
     {
@@ -1710,7 +1717,10 @@ fib_path_cmp_w_route_path (fib_node_index_t path_index,
 	    }
 	    break;
 	case FIB_PATH_TYPE_ATTACHED:
-	    res = (path->attached.fp_interface - rpath->frp_sw_if_index);
+	    if (ip46_address_is_zero (&rpath->frp_addr))
+	    {
+		res = (path->attached.fp_interface - rpath->frp_sw_if_index);
+	    }
 	    break;
 	case FIB_PATH_TYPE_RECURSIVE:
             if (DPO_PROTO_MPLS == path->fp_nh_proto)
@@ -2780,6 +2790,10 @@ fib_path_encode (fib_node_index_t path_list_index,
       case FIB_PATH_TYPE_RECURSIVE:
         rpath->frp_addr = path->recursive.fp_nh.fp_ip;
         rpath->frp_fib_index = path->recursive.fp_tbl_id;
+        if (path->fp_cfg_flags & FIB_PATH_CFG_FLAG_RESOLVE_HOST)
+            rpath->frp_flags |= FIB_ROUTE_PATH_RESOLVE_VIA_HOST;
+        if (path->fp_cfg_flags & FIB_PATH_CFG_FLAG_RESOLVE_ATTACHED)
+            rpath->frp_flags |= FIB_ROUTE_PATH_RESOLVE_VIA_ATTACHED;
         break;
       case FIB_PATH_TYPE_DVR:
           rpath->frp_sw_if_index = path->dvr.fp_interface;

@@ -332,6 +332,14 @@ i8x16_msb_mask (i8x16 v)
   return _mm_movemask_epi8 ((__m128i) v);
 }
 
+/* Creates a mask from the result of a four-lane 32-bit comparison. */
+static_always_inline u8
+u32x4_compare_mask (u32x4 v)
+{
+  return _mm_movemask_ps ((__m128) v);
+}
+
+#define CLIB_HAVE_VEC128_COMPARE_MASK
 #define CLIB_HAVE_VEC128_MSB_MASK
 
 #undef _signed_binop
@@ -417,6 +425,12 @@ static_always_inline u16x8
 u16x8_from_u8x16_high (u8x16 v)
 {
   return u16x8_from_u8x16 (u8x16_word_shift_right (v, 8));
+}
+
+static_always_inline u32x4
+u32x4_from_u16x8_high (u16x8 v)
+{
+  return u32x4_from_u16x8 ((u16x8) u8x16_word_shift_right ((u8x16) v, 8));
 }
 
 static_always_inline u64x2

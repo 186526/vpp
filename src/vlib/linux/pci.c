@@ -191,7 +191,7 @@ vlib_pci_get_num_msi_interrupts (vlib_main_t *vm, vlib_pci_dev_handle_t h)
 /* Call to allocate/initialize the pci subsystem.
    This is not an init function so that users can explicitly enable
    pci only when it's needed. */
-clib_error_t *pci_bus_init (vlib_main_t * vm);
+clib_error_t *pci_bus_init (vlib_main_t *vm);
 
 linux_pci_main_t linux_pci_main;
 
@@ -1101,7 +1101,7 @@ vlib_pci_disable_msix_irq (vlib_main_t * vm, vlib_pci_dev_handle_t h,
     return clib_error_return (0, "vfio driver is needed for MSI-X interrupt "
 			      "support");
 
-  for (i = start; i < start + count; i++)
+  for (i = 0; i < count; i++)
     fds[i] = -1;
 
   return vfio_set_irqs (vm, p, VFIO_PCI_MSIX_IRQ_INDEX, start, count,
@@ -1141,7 +1141,7 @@ vlib_pci_disable_msi_irq (vlib_main_t *vm, vlib_pci_dev_handle_t h, u16 start,
     return clib_error_return (0, "vfio driver is needed for MSI interrupt "
 				 "support");
 
-  for (i = start; i < start + count; i++)
+  for (i = 0; i < count; i++)
     fds[i] = -1;
 
   return vfio_set_irqs (vm, p, VFIO_PCI_MSI_IRQ_INDEX, start, count,
@@ -1388,6 +1388,20 @@ vlib_pci_map_region_fixed (vlib_main_t * vm, vlib_pci_dev_handle_t h,
 			   u32 resource, u8 * addr, void **result)
 {
   return (vlib_pci_map_region_int (vm, h, resource, addr, result));
+}
+
+clib_error_t *
+vlib_pci_get_region_size (vlib_main_t *vm, vlib_pci_dev_handle_t h, u32 bar, u64 *size)
+{
+  linux_pci_device_t *p = linux_pci_get_device (h);
+  int fd = -1;
+  u64 offset = 0;
+  clib_error_t *err;
+
+  err = vlib_pci_region (vm, h, bar, &fd, size, &offset);
+  if (p->type == LINUX_PCI_DEVICE_TYPE_UIO && fd >= 0)
+    close (fd);
+  return err;
 }
 
 clib_error_t *
@@ -1697,7 +1711,7 @@ vlib_pci_get_all_dev_addrs ()
 }
 
 clib_error_t *
-linux_pci_init (vlib_main_t * vm)
+pci_bus_init (vlib_main_t *vm)
 {
   vlib_pci_main_t *pm = &pci_main;
   vlib_pci_addr_t *addr = 0, *addrs;
@@ -1723,4 +1737,4 @@ linux_pci_init (vlib_main_t * vm)
   return 0;
 }
 
-VLIB_INIT_FUNCTION (linux_pci_init);
+VLIB_INIT_FUNCTION (pci_bus_init);

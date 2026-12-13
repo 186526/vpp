@@ -27,6 +27,10 @@ var (
 	workDir, _ = os.Getwd()
 )
 
+// runLabel is set on every container so cleanup can target one run without
+// matching on container names.
+const runLabel = "io.fd.hs-test.run"
+
 type Volume struct {
 	HostDir          string
 	ContainerDir     string
@@ -34,10 +38,13 @@ type Volume struct {
 }
 
 type Container struct {
-	Suite            *HstSuite
-	IsOptional       bool
-	RunDetached      bool
-	Name             string
+	Suite       *HstSuite
+	IsOptional  bool
+	RunDetached bool
+	// Name is the docker container name, scoped to this run and Ginkgo process.
+	Name string
+	// BaseName is the name as written in the topology yaml, without any scoping.
+	BaseName         string
 	ID               string
 	Image            string
 	ExtraRunningArgs string
@@ -60,13 +67,16 @@ func newContainer(suite *HstSuite, yamlInput ContainerConfig) (*Container, error
 	container.Volumes = make(map[string]Volume)
 	container.EnvVars = make(map[string]string)
 	container.Name = containerName
+	container.BaseName = containerName
 	container.Suite = suite
 	container.ctx = context.Background()
 
+	// the topologies name images without a tag; ImageReference adds this run's tag
+	// to the ones hs-test builds, so the yaml files stay free of run specifics
 	if Image, ok := yamlInput["image"]; ok {
-		container.Image = Image.(string)
+		container.Image = ImageReference(Image.(string))
 	} else {
-		container.Image = "hs-test/vpp"
+		container.Image = ImageReference("hs-test/vpp")
 	}
 
 	if args, ok := yamlInput["extra-args"]; ok {
@@ -132,7 +142,7 @@ func (c *Container) getContainerArguments() string {
 		"--cap-add=IPC_LOCK --cap-add=SYS_PTRACE --device /dev/net/tun:/dev/net/tun --device /dev/vhost-net:/dev/vhost-net"
 	args += c.getVolumesAsCliOption()
 	args += c.getEnvVarsAsCliOption()
-	if *VppSourceFileDir != "" {
+	if (*IsVppDebug || *IsCoverage) && *VppSourceFileDir != "" {
 		args += fmt.Sprintf(" -v %s:%s", *VppSourceFileDir, *VppSourceFileDir)
 	}
 	args += " --name " + c.Name + " " + c.Image
@@ -151,28 +161,44 @@ func (c *Container) PullDockerImage(name string, ctx context.Context) {
 func (c *Container) Create() error {
 	c.createVolumePaths()
 
-	var sliceOfImageNames []string
 	images, err := c.Suite.Docker.ImageList(c.ctx, image.ListOptions{})
 	AssertNil(err)
 
-	for _, image := range images {
-		if len(image.RepoTags) == 0 {
-			continue
-		}
-		sliceOfImageNames = append(sliceOfImageNames, strings.Split(image.RepoTags[0], ":")[0])
+	// compare full repository:tag references, and every tag rather than just the
+	// first: matching on the repository alone would take another run's build of
+	// hs-test/vpp for this one, and would send a locally built per-run tag to
+	// 'docker pull', which cannot find it
+	wanted := c.Image
+	if !imageHasTag(wanted) {
+		wanted += ":latest"
 	}
-	if !slices.Contains(sliceOfImageNames, c.Image) {
+	found := false
+	for _, image := range images {
+		if slices.Contains(image.RepoTags, wanted) {
+			found = true
+			break
+		}
+	}
+	if !found {
 		c.PullDockerImage(c.Image, c.ctx)
 	}
 
+	// nothing else in the output says which build was exercised, and a run pointed
+	// at the wrong images passes just like a correct one
+	Log("Creating container %s from image %s", c.Name, c.Image)
+
 	c.allocateCpus()
 	cpuSet := fmt.Sprintf("%d-%d", c.AllocatedCpus[0], c.AllocatedCpus[len(c.AllocatedCpus)-1])
+	if *NumaPerProcess {
+		cpuSet = formatCpuSet(c.AllocatedCpus)
+	}
 	resp, err := c.Suite.Docker.ContainerCreate(
 		c.ctx,
 		&containerTypes.Config{
-			Image: c.Image,
-			Env:   c.getEnvVars(),
-			Cmd:   strings.Split(c.ExtraRunningArgs, " "),
+			Image:  c.Image,
+			Env:    c.getEnvVars(),
+			Cmd:    strings.Split(c.ExtraRunningArgs, " "),
+			Labels: map[string]string{runLabel: RunIdentity},
 		},
 		&containerTypes.HostConfig{
 			Resources: containerTypes.Resources{
@@ -198,7 +224,7 @@ func (c *Container) Create() error {
 				},
 			},
 			CapAdd:      []string{"NET_ADMIN", "SYS_RESOURCE", "IPC_LOCK", "SYS_PTRACE"},
-			NetworkMode: "container:ginkgo",
+			NetworkMode: containerTypes.NetworkMode("container:" + GinkgoContainerName()),
 			Binds:       c.getVolumesAsSlice(),
 		},
 		nil,
@@ -209,9 +235,18 @@ func (c *Container) Create() error {
 	return err
 }
 
+func formatCpuSet(cpus []int) string {
+	cpuIds := make([]string, 0, len(cpus))
+	for _, cpu := range cpus {
+		cpuIds = append(cpuIds, strconv.Itoa(cpu))
+	}
+	return strings.Join(cpuIds, ",")
+}
+
 func (c *Container) allocateCpus() {
 	c.Suite.StartedContainers = append(c.Suite.StartedContainers, c)
-	c.AllocatedCpus = c.Suite.AllocateCpus(c.Name)
+	c.AllocatedCpus = c.Suite.AllocateCpus(c.BaseName)
+	c.Suite.ClaimCpus(c.Name, c.AllocatedCpus)
 	Log("Allocated CPUs " + fmt.Sprint(c.AllocatedCpus) + " to container " + c.Name)
 }
 
@@ -235,13 +270,18 @@ func (c *Container) Start() error {
 	// wait for container to start
 	time.Sleep(500 * time.Millisecond)
 
-	// check if container exited right after startup
+	// check if container exited right after startup.
+	// the name filter is a regex; anchor it so it cannot match a concurrent run's
+	// containers
 	containers, err := c.Suite.Docker.ContainerList(c.ctx, containerTypes.ListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("name", c.Name)),
+		Filters: filters.NewArgs(filters.Arg("name", "^/"+regexp.QuoteMeta(c.Name)+"$")),
 	})
 	if err != nil {
 		return err
+	}
+	if len(containers) == 0 {
+		return fmt.Errorf("container %s not found after start", c.Name)
 	}
 
 	Log("Container '%s': %s", c.Name, containers[0].Status)
@@ -338,17 +378,20 @@ func (c *Container) addVolume(hostDir string, containerDir string, isDefaultWork
 	volume.ContainerDir = containerDir
 	volume.IsDefaultWorkDir = isDefaultWorkDir
 	c.Volumes[hostDir] = volume
-	if volume.IsDefaultWorkDir && len(volume.HostDir)+len(defaultApiSocketFilePath) > 108 {
-		Log("**************************************************************\n" +
-			"Default api socket file path exceeds 108 bytes. Test may fail.\n" +
-			"**************************************************************")
+	// sun_path is 108 bytes including the terminating NUL, so 107 is the longest
+	// path connect() accepts; at 108 it fails with EINVAL rather than warning.
+	if pathLen := len(volume.HostDir) + len(defaultApiSocketFilePath); volume.IsDefaultWorkDir && pathLen > 107 {
+		Log("**************************************************************\n"+
+			"Api socket path is %d bytes, over the %d the kernel accepts.\n"+
+			"Connecting to VPP will fail. Shorten the test name or LogDir.\n"+
+			"**************************************************************", pathLen, 107)
 	}
 }
 
 func (c *Container) getVolumesAsSlice() []string {
 	var volumeSlice []string
 
-	if *VppSourceFileDir != "" {
+	if (*IsVppDebug || *IsCoverage) && *VppSourceFileDir != "" {
 		volumeSlice = append(volumeSlice, fmt.Sprintf("%s:%s", *VppSourceFileDir, *VppSourceFileDir))
 	}
 
@@ -577,7 +620,9 @@ func (c *Container) ExecContext(ctx context.Context, useEnvVars bool, command an
 }
 
 func (c *Container) saveLogs() {
-	testLogFilePath := c.Suite.getLogDirPath() + "container-" + c.Name + ".log"
+	// BaseName, not Name: the log directory is already per run and per test, so
+	// repeating the run and process in the file name only makes it harder to read
+	testLogFilePath := c.Suite.getLogDirPath() + "container-" + c.BaseName + ".log"
 
 	logs, err := c.log(0)
 	if err != nil {

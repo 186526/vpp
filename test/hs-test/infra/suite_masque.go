@@ -2,10 +2,12 @@ package hst
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
 	"reflect"
 	"runtime"
 	"strings"
+
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -38,7 +40,34 @@ type MasqueSuite struct {
 
 var masqueTests = map[string][]func(s *MasqueSuite){}
 var masqueSoloTests = map[string][]func(s *MasqueSuite){}
-var masqueMWTests = map[string][]func(s *MasqueSuite){}
+
+type masqueMWGroup uint8
+
+const (
+	masqueMWAll masqueMWGroup = iota
+	masqueMWTcp
+	masqueMWUdp
+	masqueMWHttp3Tcp
+	masqueMWControl
+)
+
+var masqueMWSuiteGroups = []struct {
+	group     masqueMWGroup
+	suiteName string
+}{
+	{masqueMWTcp, "MasqueTcpMWSuite"},
+	{masqueMWUdp, "MasqueUdpMWSuite"},
+	{masqueMWHttp3Tcp, "MasqueHttp3TcpMWSuite"},
+	{masqueMWControl, "MasqueControlMWSuite"},
+}
+
+type masqueMWTestRegistration struct {
+	group    masqueMWGroup
+	filename string
+	test     func(s *MasqueSuite)
+}
+
+var masqueMWTests []masqueMWTestRegistration
 
 func RegisterMasqueTests(tests ...func(s *MasqueSuite)) {
 	masqueTests[GetTestFilename()] = tests
@@ -48,8 +77,27 @@ func RegisterMasqueSoloTests(tests ...func(s *MasqueSuite)) {
 	masqueSoloTests[GetTestFilename()] = tests
 }
 
-func RegisterMasqueMWTests(tests ...func(s *MasqueSuite)) {
-	masqueMWTests[GetTestFilename()] = tests
+func registerMasqueMWTests(group masqueMWGroup, tests ...func(s *MasqueSuite)) {
+	filename := GetTestFilename()
+	for _, test := range tests {
+		masqueMWTests = append(masqueMWTests, masqueMWTestRegistration{group, filename, test})
+	}
+}
+
+func RegisterMasqueMWTcpTests(tests ...func(s *MasqueSuite)) {
+	registerMasqueMWTests(masqueMWTcp, tests...)
+}
+
+func RegisterMasqueMWUdpTests(tests ...func(s *MasqueSuite)) {
+	registerMasqueMWTests(masqueMWUdp, tests...)
+}
+
+func RegisterMasqueMWHttp3TcpTests(tests ...func(s *MasqueSuite)) {
+	registerMasqueMWTests(masqueMWHttp3Tcp, tests...)
+}
+
+func RegisterMasqueMWControlTests(tests ...func(s *MasqueSuite)) {
+	registerMasqueMWTests(masqueMWControl, tests...)
 }
 
 func (s *MasqueSuite) SetupSuite() {
@@ -81,63 +129,75 @@ func (s *MasqueSuite) SetupTest(serverExtraArgs ...string) {
 	clientVpp, err := s.Containers.VppClient.newVppInstance(s.Containers.VppClient.AllocatedCpus, memoryConfig)
 	AssertNotNil(clientVpp, fmt.Sprint(err))
 	AssertNil(clientVpp.Start())
-	// numCpus := uint16(len(s.Containers.VppClient.AllocatedCpus))
-	// numWorkers := uint16(max(numCpus-1, 1))
-	// idx, err := clientVpp.createAfPacket(s.Interfaces.Client, false, WithNumRxQueues(numWorkers), WithNumTxQueues(numCpus))
-	idx, err := clientVpp.createAfPacket(s.Interfaces.Client, false)
+	err = clientVpp.CreateTap(s.Interfaces.Client, false, 1)
 	AssertNil(err, fmt.Sprint(err))
-	AssertNotEqual(0, idx)
-	// idx, err = clientVpp.createAfPacket(s.Interfaces.TunnelClient, false, WithNumRxQueues(numWorkers), WithNumTxQueues(numCpus))
-	idx, err = clientVpp.createAfPacket(s.Interfaces.TunnelClient, false)
+	err = clientVpp.CreateTap(s.Interfaces.TunnelClient, false, 2)
 	AssertNil(err, fmt.Sprint(err))
-	AssertNotEqual(0, idx)
 
 	// vpp masque proxy server
 	serverVpp, err := s.Containers.VppServer.newVppInstance(s.Containers.VppServer.AllocatedCpus, memoryConfig)
 	AssertNotNil(serverVpp, fmt.Sprint(err))
 	AssertNil(serverVpp.Start())
-	// numCpus = uint16(len(s.Containers.VppServer.AllocatedCpus))
-	// numWorkers = uint16(max(numCpus-1, 1))
-	// 	idx, err = serverVpp.createAfPacket(s.Interfaces.TunnelServer, false, WithNumRxQueues(numWorkers), WithNumTxQueues(numCpus))
-	idx, err = serverVpp.createAfPacket(s.Interfaces.TunnelServer, false)
+	err = serverVpp.CreateTap(s.Interfaces.TunnelServer, false, 3)
 	AssertNil(err, fmt.Sprint(err))
-	AssertNotEqual(0, idx)
-	// idx, err = serverVpp.createAfPacket(s.Interfaces.Server, false, WithNumRxQueues(numWorkers), WithNumTxQueues(numCpus))
-	idx, err = serverVpp.createAfPacket(s.Interfaces.Server, false)
+	err = serverVpp.CreateTap(s.Interfaces.Server, false, 4)
 	AssertNil(err, fmt.Sprint(err))
-	AssertNotEqual(0, idx)
+
 	extras := ""
 	if len(serverExtraArgs) > 0 {
 		extras = strings.Join(serverExtraArgs, " ")
 	}
 	proxyCmd := fmt.Sprintf("test proxy server fifo-size 512k server-uri https://%s:%s %s", s.ProxyAddr(), s.Ports.Proxy, extras)
-	Log(serverVpp.Vppctl(proxyCmd))
+	o := serverVpp.Vppctl(proxyCmd)
+	Log(o)
+	AssertNotContains(o, "failed")
 
 	// let the client know howto get to the server (must be created here after vpp interface)
+	_, ipNet, err := net.ParseCIDR(s.Interfaces.Server.Host.Ip4Address)
+	AssertNil(err)
 	cmd := exec.Command("ip", "netns", "exec", s.NetNamespaces.Client, "ip", "route", "add",
-		s.NginxAddr(), "via", s.Interfaces.Client.Ip4AddressString())
+		ipNet.String(), "via", s.Interfaces.Client.Ip4AddressString())
 	Log(cmd.String())
-	o, err := cmd.CombinedOutput()
-	Log(string(o))
+	co, err := cmd.CombinedOutput()
+	Log(string(co))
 	AssertNil(err, fmt.Sprint(err))
 
 	arp := fmt.Sprintf("set ip neighbor %s %s %s",
-		s.Interfaces.TunnelClient.VppName(),
-		s.ProxyAddr(),
-		s.Interfaces.TunnelServer.HwAddress)
-	Log(clientVpp.Vppctl(arp))
-	arp = fmt.Sprintf("set ip neighbor %s %s %s",
-		s.Interfaces.Client.VppName(),
+		s.Interfaces.Client.Name(),
 		s.Interfaces.Client.Host.Ip4AddressString(),
 		s.Interfaces.Client.Host.HwAddress)
 	Log(clientVpp.Vppctl(arp))
+
 	arp = fmt.Sprintf("set ip neighbor %s %s %s",
-		s.Interfaces.TunnelServer.VppName(),
+		s.Interfaces.TunnelClient.Name(),
+		s.ProxyAddr(),
+		s.Interfaces.TunnelServer.HwAddress)
+	Log(clientVpp.Vppctl(arp))
+
+	_, ipNet, err = net.ParseCIDR(s.Interfaces.TunnelServer.Ip4Address)
+	AssertNil(err)
+	route := fmt.Sprintf("ip route add %s via %s %s",
+		ipNet.String(),
+		s.Interfaces.TunnelClient.Host.Ip4AddressString(),
+		s.Interfaces.TunnelClient.name)
+	Log(clientVpp.Vppctl(route))
+
+	arp = fmt.Sprintf("set ip neighbor %s %s %s",
+		s.Interfaces.TunnelServer.Name(),
 		s.Interfaces.TunnelClient.Ip4AddressString(),
 		s.Interfaces.TunnelClient.HwAddress)
 	Log(serverVpp.Vppctl(arp))
+
+	_, ipNet, err = net.ParseCIDR(s.Interfaces.TunnelClient.Ip4Address)
+	AssertNil(err)
+	route = fmt.Sprintf("ip route add %s via %s %s",
+		ipNet.String(),
+		s.Interfaces.TunnelServer.Host.Ip4AddressString(),
+		s.Interfaces.TunnelServer.name)
+	Log(serverVpp.Vppctl(route))
+
 	arp = fmt.Sprintf("set ip neighbor %s %s %s",
-		s.Interfaces.Server.VppName(),
+		s.Interfaces.Server.Name(),
 		s.NginxAddr(),
 		s.Interfaces.Server.Host.HwAddress)
 	Log(serverVpp.Vppctl(arp))
@@ -150,13 +210,19 @@ func (s *MasqueSuite) SetupTest(serverExtraArgs ...string) {
 
 func (s *MasqueSuite) TeardownTest() {
 	defer s.HstSuite.TeardownTest()
+	if s.Containers.VppClient.VppInstance == nil || s.Containers.VppServer.VppInstance == nil {
+		return
+	}
 	// delete route
+	_, ipNet, err := net.ParseCIDR(s.Interfaces.Server.Host.Ip4Address)
+	AssertNil(err)
 	cmd := exec.Command("ip", "netns", "exec", s.NetNamespaces.Client, "ip", "route", "del",
-		s.NginxAddr(), "via", s.Interfaces.Client.Ip4AddressString())
+		ipNet.String(), "via", s.Interfaces.Client.Ip4AddressString())
 	Log(cmd.String())
 	o, err := cmd.CombinedOutput()
 	Log(string(o))
 	AssertNil(err, fmt.Sprint(err))
+
 	clientVpp := s.Containers.VppClient.VppInstance
 	serverVpp := s.Containers.VppServer.VppInstance
 	if CurrentSpecReport().Failed() {
@@ -185,7 +251,7 @@ func (s *MasqueSuite) ProxyClientConnect(proto, port string, extraArgs ...string
 	}
 	vpp := s.Containers.VppClient.VppInstance
 	cmd := fmt.Sprintf("http connect proxy client enable server-uri https://%s:%s listener %s://0.0.0.0:%s interface %s %s",
-		s.ProxyAddr(), s.Ports.Proxy, proto, port, s.Interfaces.Client.VppName(), extras)
+		s.ProxyAddr(), s.Ports.Proxy, proto, port, s.Interfaces.Client.Name(), extras)
 	Log(vpp.Vppctl(cmd))
 
 	connected := false
@@ -287,31 +353,54 @@ var _ = Describe("MasqueSoloSuite", Ordered, ContinueOnFailure, Serial, Label("M
 	}
 })
 
-var _ = Describe("MasqueMWSuite", Ordered, ContinueOnFailure, Serial, Label("Masque", "Proxy", "ConnectProxy", "MW"), func() {
-	var s MasqueSuite
-	BeforeAll(func() {
-		s.SetupSuite()
-	})
-	BeforeEach(func() {
-		s.SkipIfNotEnoughCpus = true
-	})
-	AfterAll(func() {
-		s.TeardownSuite()
-	})
-	AfterEach(func() {
-		s.TeardownTest()
-	})
+func describeMasqueMWSuite(suiteName string, group masqueMWGroup) bool {
+	labels := []string{"Masque", "Proxy", "ConnectProxy", "MW"}
+	if group != masqueMWAll {
+		labels = append(labels, MWWideLabel)
+	}
 
-	for filename, tests := range masqueMWTests {
-		for _, test := range tests {
-			test := test
+	return DescribeMWSuite(suiteName, labels, func() {
+		var s MasqueSuite
+		BeforeAll(func() {
+			s.SetupSuite()
+		})
+		BeforeEach(func() {
+			s.SkipIfNotEnoughCpus = true
+		})
+		AfterAll(func() {
+			s.TeardownSuite()
+		})
+		AfterEach(func() {
+			s.TeardownTest()
+		})
+
+		for _, registration := range masqueMWTests {
+			if group != masqueMWAll && registration.group != group {
+				continue
+			}
+			test := registration.test
 			pc := reflect.ValueOf(test).Pointer()
 			funcValue := runtime.FuncForPC(pc)
-			testName := filename + "/" + strings.Split(funcValue.Name(), ".")[2]
+			funcName := strings.Split(funcValue.Name(), ".")[2]
+			testName := registration.filename + "/" + funcName
 			It(testName, func(ctx SpecContext) {
 				Log("[* TEST BEGIN]: " + testName)
 				test(&s)
 			}, SpecTimeout(TestTimeout))
 		}
+	})
+}
+
+func describeMasqueMWSuites() bool {
+	if !MWParallelEnabled() {
+		return describeMasqueMWSuite("MasqueMWSuite", masqueMWAll)
 	}
-})
+
+	described := false
+	for _, suiteGroup := range masqueMWSuiteGroups {
+		described = describeMasqueMWSuite(suiteGroup.suiteName, suiteGroup.group) || described
+	}
+	return described
+}
+
+var _ = describeMasqueMWSuites()

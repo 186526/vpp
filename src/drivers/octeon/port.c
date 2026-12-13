@@ -8,10 +8,13 @@
 #include <octeon.h>
 #include "common.h"
 #include <vnet/ethernet/ethernet.h>
+#include <tm.h>
 
 #define OCT_FLOW_PREALLOC_SIZE	1
 #define OCT_FLOW_MAX_PRIORITY	7
 #define OCT_ETH_LINK_SPEED_100G 100000 /**< 100 Gbps */
+
+vnet_tm_system_t vnet_tm_system_ops;
 
 VLIB_REGISTER_LOG_CLASS (oct_log, static) = {
   .class_name = "octeon",
@@ -24,6 +27,17 @@ static const u64 rxq_cfg =
   ROC_NIX_LF_RX_CFG_CSUM_OL4 | ROC_NIX_LF_RX_CFG_CSUM_IL4 |
   ROC_NIX_LF_RX_CFG_LEN_OL3 | ROC_NIX_LF_RX_CFG_LEN_OL4 |
   ROC_NIX_LF_RX_CFG_LEN_IL3 | ROC_NIX_LF_RX_CFG_LEN_IL4;
+
+static int
+oct_init_tm_args (vnet_tm_system_t *tm)
+{
+  memset (tm, 0, sizeof (vnet_tm_system_t));
+  memcpy (tm, &oct_tm_ops, sizeof (vnet_tm_system_t));
+  /* Initialize flow_id -> tm_node_id mapping hash early */
+  if (oct_tm_flow_id_to_node_id_hash == 0)
+    oct_tm_flow_id_to_node_id_hash = hash_create (0, sizeof (uword));
+  return 0;
+}
 
 static vnet_dev_rv_t
 oct_roc_err (vnet_dev_t *dev, int rv, char *fmt, ...)
@@ -201,7 +215,7 @@ oct_port_init (vlib_main_t *vm, vnet_dev_port_t *port)
       return oct_roc_err (dev, rrv, "roc_nix_rss_default_setup() failed");
     }
 
-  roc_nix_rss_key_set (nix, port->rss_key.key);
+  roc_nix_rss_key_set (nix, port->rss_config.key);
 
   cp->npc.roc_nix = nix;
   cp->npc.flow_prealloc_size = OCT_FLOW_PREALLOC_SIZE;
@@ -213,7 +227,7 @@ oct_port_init (vlib_main_t *vm, vnet_dev_port_t *port)
     }
   cp->npc_initialized = 1;
 
-  if ((rrv = roc_nix_switch_hdr_set (nix, cp->switch_header_type, 0, 0, 0)))
+  if ((rrv = roc_nix_switch_hdr_set (nix, cp->switch_header_type, 0, 0, 0, 0)))
     {
       oct_port_deinit (vm, port);
       return oct_roc_err (dev, rrv, "roc_nix_switch_hdr_set() failed");
@@ -226,6 +240,14 @@ oct_port_init (vlib_main_t *vm, vnet_dev_port_t *port)
 	  oct_port_deinit (vm, port);
 	  return rv;
 	}
+
+  cd->ctqs =
+    clib_mem_alloc_aligned (sizeof (oct_txq_t *) * ifs->num_tx_queues, CLIB_CACHE_LINE_BYTES);
+  if (!cd->ctqs)
+    {
+      oct_port_deinit (vm, port);
+      return VNET_DEV_ERR_INTERNAL;
+    }
 
   foreach_vnet_dev_port_tx_queue (q, port)
     if (q->enabled)
@@ -261,6 +283,12 @@ oct_port_init (vlib_main_t *vm, vnet_dev_port_t *port)
   cp->q_intr_enabled = 1;
   oct_port_add_counters (vm, port);
 
+  if (cd->egress_tm)
+    {
+      oct_init_tm_args (&vnet_tm_system_ops);
+      vnet_tm_system_register (&vnet_tm_system_ops, ifs->primary_interface.hw_if_index);
+    }
+
   return VNET_DEV_OK;
 }
 
@@ -277,6 +305,9 @@ oct_port_deinit (vlib_main_t *vm, vnet_dev_port_t *port)
     oct_rxq_deinit (vm, q);
   foreach_vnet_dev_port_tx_queue (q, port)
     oct_txq_deinit (vm, q);
+
+  /* Disable switch hdr pkind */
+  roc_nix_switch_hdr_set (nix, 0, 0, 0, 0, 0);
 
   if (cp->npc_initialized)
     {
@@ -434,43 +465,6 @@ oct_rxq_stop (vlib_main_t *vm, vnet_dev_rx_queue_t *rxq)
 void
 oct_txq_stop (vlib_main_t *vm, vnet_dev_tx_queue_t *txq)
 {
-  vnet_dev_t *dev = txq->port->dev;
-  oct_txq_t *ctq = vnet_dev_get_tx_queue_data (txq);
-  oct_npa_batch_alloc_cl128_t *cl;
-  u32 n, off = ctq->hdr_off;
-
-  if (ctq->ba_num_cl > 0)
-    for (n = ctq->ba_num_cl, cl = ctq->ba_buffer + ctq->ba_first_cl; n;
-	 cl++, n--)
-      {
-	oct_npa_batch_alloc_status_t st;
-
-	st.as_u64 = __atomic_load_n (cl->iova, __ATOMIC_ACQUIRE);
-	if (st.status.ccode != ALLOC_CCODE_INVAL)
-	  for (u32 i = 0; i < st.status.count; i++)
-	    {
-#if (CLIB_DEBUG > 0)
-	      if (!i || (i == 8))
-		cl->iova[i] &= OCT_BATCH_ALLOC_IOVA0_MASK;
-#endif
-	      vlib_buffer_t *b = (vlib_buffer_t *) (cl->iova[i] + off);
-	      vlib_buffer_free_one (vm, vlib_get_buffer_index (vm, b));
-	      ctq->n_enq--;
-	    }
-      }
-
-  n = oct_aura_free_all_buffers (vm, ctq->aura_handle, off,
-				 0 /* To free all availiable buffers */);
-  ctq->n_enq -= n;
-
-  if (ctq->n_enq > 0)
-    log_err (dev, "%u buffers leaked on tx queue %u stop", ctq->n_enq,
-	     txq->queue_id);
-  else
-    log_debug (dev, "%u buffers freed from tx queue %u", n, txq->queue_id);
-
-  ctq->n_enq = 0;
-  ctq->ba_num_cl = ctq->ba_first_cl = 0;
 }
 
 vnet_dev_rv_t
@@ -481,7 +475,7 @@ oct_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
   oct_port_t *cp = vnet_dev_get_port_data (port);
   struct roc_nix *nix = cd->nix;
   struct roc_nix_eeprom_info eeprom_info = {};
-  vnet_dev_rv_t rv;
+  vnet_dev_rv_t rv = VNET_DEV_OK;
   int rrv;
 
   log_debug (port->dev, "port start: port %u", port->port_id);
@@ -489,12 +483,6 @@ oct_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
   foreach_vnet_dev_port_rx_queue (q, port)
     if ((rv = oct_rxq_start (vm, q)) != VNET_DEV_OK)
       goto done;
-
-  foreach_vnet_dev_port_tx_queue (q, port)
-    {
-      oct_txq_t *ctq = vnet_dev_get_tx_queue_data (q);
-      ctq->n_enq = 0;
-    }
 
   if ((rrv = roc_nix_npc_rx_ena_dis (nix, true)))
     {
@@ -511,21 +499,22 @@ oct_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
   if (!(roc_nix_is_sdp (nix) || roc_nix_is_lbk (nix)))
     {
 
-      rv = roc_nix_npc_promisc_ena_dis (nix, port->promisc);
-      if (rv)
+      rrv = roc_nix_npc_promisc_ena_dis (nix, port->promisc);
+      if (rrv)
 	{
-	  return oct_roc_err (dev, rv, "roc_nix_npc_promisc_ena_dis failed");
+	  rv = oct_roc_err (dev, rrv, "roc_nix_npc_promisc_ena_dis failed");
+	  goto done;
 	}
 
       if (roc_nix_is_pf (nix))
 	{
 
-	  rv = roc_nix_mac_promisc_mode_enable (nix, port->promisc);
-	  if (rv)
+	  rrv = roc_nix_mac_promisc_mode_enable (nix, port->promisc);
+	  if (rrv)
 	    {
-	      return oct_roc_err (dev, rv,
-				  "roc_nix_mac_promisc_mode_enable(%s) failed",
-				  port->promisc ? "true" : "false");
+	      rv = oct_roc_err (dev, rrv, "roc_nix_mac_promisc_mode_enable(%s) failed",
+				port->promisc ? "true" : "false");
+	      goto done;
 	    }
 	}
     }
@@ -540,7 +529,7 @@ oct_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
 done:
   if (rv != VNET_DEV_OK)
     oct_port_stop (vm, port);
-  return VNET_DEV_OK;
+  return rv;
 }
 
 void
@@ -588,6 +577,128 @@ oct_port_stop (vlib_main_t *vm, vnet_dev_port_t *port)
   /* Update the device status */
   cd->status = 0;
   cd->speed = 0;
+}
+
+vnet_dev_rv_t
+oct_validate_config_link_speed (vnet_dev_port_t *port, u32 link_speed)
+{
+  vnet_dev_t *dev = port->dev;
+  oct_device_t *cd = vnet_dev_get_data (dev);
+  struct roc_nix *nix = cd->nix;
+
+  if (roc_nix_is_sdp (nix) || !roc_nix_is_pf (nix))
+    return VNET_DEV_ERR_UNSUPPORTED_DEVICE;
+
+  return VNET_DEV_OK;
+}
+
+vnet_dev_rv_t
+oct_op_config_link_speed (vlib_main_t *vm, vnet_dev_port_t *port, u32 link_speed_kbps)
+{
+  /* Per speed: 'adv' bit drives the CGX mode; 'cgx_mode' checks port support.
+   * Variants ordered CR, KR, optical; first supported one wins. */
+  static const struct
+  {
+    u32 speed_mbps;
+    u64 adv;
+    u8 cgx_mode;
+  } link_modes[] = {
+    { 10, ROC_NIX_LINK_MODE_10BASET_FD, ETH_MODE_SGMII_10M_BIT },
+    { 100, ROC_NIX_LINK_MODE_100BASET_FD, ETH_MODE_SGMII_100M_BIT },
+    { 1000, ROC_NIX_LINK_MODE_1000BASEX_FD, CGX_MODE_1000_BASEX },
+    { 1000, ROC_NIX_LINK_MODE_1000BASEKX_FD, CGX_MODE_SFI_1G_BIT },
+    { 1000, ROC_NIX_LINK_MODE_1000BASET_FD, CGX_MODE_SGMII },
+    { 2500, ROC_NIX_LINK_MODE_2500BASEX_FD, ETH_MODE_2500_BASEX_BIT },
+    { 5000, ROC_NIX_LINK_MODE_5000BASET_FD, ETH_MODE_5000_BASEX_BIT },
+    { 10000, ROC_NIX_LINK_MODE_10000BASESR_FD, CGX_MODE_10G_C2C },
+    { 10000, ROC_NIX_LINK_MODE_10000BASELR_FD, CGX_MODE_10G_C2M },
+    { 10000, ROC_NIX_LINK_MODE_10000BASEKR_FD, CGX_MODE_10G_KR },
+    { 20000, ROC_NIX_LINK_MODE_20000BASEMLD2_FD, CGX_MODE_20G_C2C },
+    { 25000, ROC_NIX_LINK_MODE_25000BASECR_FD, CGX_MODE_25G_CR },
+    { 25000, ROC_NIX_LINK_MODE_25000BASECR_FD, CGX_MODE_25GBASE_CR_C_BIT },
+    { 25000, ROC_NIX_LINK_MODE_25000BASEKR_FD, CGX_MODE_25G_KR },
+    { 25000, ROC_NIX_LINK_MODE_25000BASEKR_FD, CGX_MODE_25GBASE_KR_C_BIT },
+    { 25000, ROC_NIX_LINK_MODE_25000BASESR_FD, CGX_MODE_25G_C2C },
+    { 25000, ROC_NIX_LINK_MODE_25000BASESR_FD, CGX_MODE_25G_C2M },
+    { 40000, ROC_NIX_LINK_MODE_40000BASECR4_FD, CGX_MODE_40G_CR4 },
+    { 40000, ROC_NIX_LINK_MODE_40000BASEKR4_FD, CGX_MODE_40G_KR4 },
+    { 40000, ROC_NIX_LINK_MODE_40000BASESR4_FD, CGX_MODE_40G_C2C },
+    { 40000, ROC_NIX_LINK_MODE_40000BASELR4_FD, CGX_MODE_40G_C2M },
+    { 50000, ROC_NIX_LINK_MODE_50000BASECR2_FD, CGX_MODE_50G_CR },
+    { 50000, ROC_NIX_LINK_MODE_50000BASEKR2_FD, CGX_MODE_50G_KR },
+    { 50000, ROC_NIX_LINK_MODE_50000BASESR2_FD, CGX_MODE_50G_C2C },
+    { 50000, ROC_NIX_LINK_MODE_50000BASEDR_FD, CGX_MODE_50G_C2M },
+    { 50000, ROC_NIX_LINK_MODE_50000BASECR_FD, CGX_MODE_50GBASE_CR2_C_BIT },
+    { 50000, ROC_NIX_LINK_MODE_50000BASEKR_FD, CGX_MODE_50GBASE_KR2_C_BIT },
+    { 50000, ROC_NIX_LINK_MODE_50000BASESR_FD, CGX_MODE_LAUI_2_C2C_BIT },
+    { 100000, ROC_NIX_LINK_MODE_100000BASECR4_FD, CGX_MODE_100G_CR4 },
+    { 100000, ROC_NIX_LINK_MODE_100000BASEKR4_FD, CGX_MODE_100G_KR4 },
+    { 100000, ROC_NIX_LINK_MODE_100000BASESR4_FD, CGX_MODE_100G_C2C },
+    { 100000, ROC_NIX_LINK_MODE_100000BASECR2_FD, CGX_MODE_100GBASE_CR2_BIT },
+    { 100000, ROC_NIX_LINK_MODE_100000BASEKR2_FD, CGX_MODE_100GBASE_KR2_BIT },
+    { 100000, ROC_NIX_LINK_MODE_100000BASESR2_FD, CGX_MODE_100GAUI_2_C2C_BIT },
+  };
+
+  vnet_dev_t *dev = port->dev;
+  oct_device_t *cd = vnet_dev_get_data (dev);
+  struct roc_nix *nix = cd->nix;
+  struct roc_nix_link_info link_info = {};
+  struct roc_nix_mac_fwdata fwdata = {};
+  u32 speed_mbps;
+  int rrv;
+
+  rrv = roc_nix_mac_fwdata_get (nix, &fwdata);
+  if (rrv)
+    return oct_roc_err (dev, rrv, "roc_nix_mac_fwdata_get failed");
+
+  /* Speed is stored in kbps; ROC MAC link API expects Mbps */
+  speed_mbps = link_speed_kbps / 1000;
+
+  /* 1000BASE-X uses clause-37 autoneg. Enable it for 1G to match the peer. */
+  link_info.autoneg = (speed_mbps == 1000) ? 1 : 0;
+  link_info.speed = speed_mbps;
+  link_info.full_duplex = ROC_NIX_LINK_DUPLEX_FULL;
+
+  for (u32 i = 0; i < ARRAY_LEN (link_modes); i++)
+    {
+      if (link_modes[i].speed_mbps != speed_mbps)
+	continue;
+      if (fwdata.supported_link_modes & BIT_ULL (link_modes[i].cgx_mode))
+	{
+	  link_info.advertising = link_modes[i].adv;
+	  break;
+	}
+    }
+
+  if (!link_info.advertising)
+    {
+      log_err (dev, "no supported link mode for speed %u Mbps", speed_mbps);
+      return VNET_DEV_ERR_NOT_SUPPORTED;
+    }
+
+  log_debug (dev,
+	     "link config: speed %u Mbps autoneg %u duplex %u "
+	     "advertising 0x%lx",
+	     link_info.speed, link_info.autoneg, link_info.full_duplex, link_info.advertising);
+
+  /* Bounce the CGX link so the SerDes retrains at the new rate. */
+  rrv = roc_nix_mac_link_state_set (nix, 0);
+  if (rrv)
+    oct_roc_err (dev, rrv, "roc_nix_mac_link_state_set(down) failed");
+
+  rrv = roc_nix_mac_link_info_set (nix, &link_info);
+  if (rrv)
+    {
+      vnet_dev_rv_t rv = oct_roc_err (dev, rrv, "roc_nix_mac_link_info_set() failed");
+      roc_nix_mac_link_state_set (nix, 1);
+      return rv;
+    }
+
+  rrv = roc_nix_mac_link_state_set (nix, 1);
+  if (rrv)
+    oct_roc_err (dev, rrv, "roc_nix_mac_link_state_set(up) failed");
+
+  return VNET_DEV_OK;
 }
 
 vnet_dev_rv_t
@@ -692,14 +803,26 @@ oct_op_config_max_rx_len (vlib_main_t *vm, vnet_dev_port_t *port,
 }
 
 vnet_dev_rv_t
-oct_op_config_set_rss_key (vlib_main_t *vm, vnet_dev_port_t *port,
-			   vnet_dev_rss_key_t *k)
+oct_op_config_set_rss_config (vlib_main_t *vm, vnet_dev_port_t *port, vnet_dev_rss_config_t *config)
 {
   vnet_dev_t *dev = port->dev;
   oct_device_t *cd = vnet_dev_get_data (dev);
   vnet_dev_rv_t rv = VNET_DEV_OK;
+  i32 rrv;
 
-  roc_nix_rss_key_set (cd->nix, k->key);
+  if (config->set_key)
+    roc_nix_rss_key_set (cd->nix, config->key);
+
+  if (config->set_lut)
+    {
+      rrv = roc_nix_rss_reta_set (cd->nix, 0, config->lut);
+      if (rrv)
+	{
+	  if (config->set_key)
+	    roc_nix_rss_key_set (cd->nix, port->rss_config.key);
+	  rv = oct_roc_err (dev, rrv, "roc_nix_rss_reta_set() failed");
+	}
+    }
 
   return rv;
 }
@@ -712,6 +835,10 @@ oct_port_cfg_change_validate (vlib_main_t *vm, vnet_dev_port_t *port,
 
   switch (req->type)
     {
+    case VNET_DEV_PORT_CFG_SET_LINK_SPEED:
+      rv = oct_validate_config_link_speed (port, req->link_speed);
+      break;
+
     case VNET_DEV_PORT_CFG_MAX_RX_FRAME_SIZE:
       if (port->started)
 	rv = VNET_DEV_ERR_PORT_STARTED;
@@ -723,15 +850,17 @@ oct_port_cfg_change_validate (vlib_main_t *vm, vnet_dev_port_t *port,
     case VNET_DEV_PORT_CFG_CHANGE_PRIMARY_HW_ADDR:
     case VNET_DEV_PORT_CFG_ADD_SECONDARY_HW_ADDR:
     case VNET_DEV_PORT_CFG_REMOVE_SECONDARY_HW_ADDR:
-    case VNET_DEV_PORT_CFG_SET_RSS_KEY:
+    case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
+      if ((req->rss_config.set_key && req->rss_config.key_len != ROC_NIX_RSS_KEY_LEN) ||
+	  (req->rss_config.set_lut && req->rss_config.lut_len != ROC_NIX_RSS_RETA_MAX))
+	rv = VNET_DEV_ERR_INVALID_DATA;
       break;
 
     case VNET_DEV_PORT_CFG_ADD_RX_FLOW:
     case VNET_DEV_PORT_CFG_DEL_RX_FLOW:
     case VNET_DEV_PORT_CFG_GET_RX_FLOW_COUNTER:
     case VNET_DEV_PORT_CFG_RESET_RX_FLOW_COUNTER:
-      rv = oct_flow_validate_params (vm, port, req->type, req->flow_index,
-				     req->private_data);
+      rv = oct_flow_validate_params (vm, port, req->type, req->flow_index);
       break;
 
     default:
@@ -749,6 +878,10 @@ oct_port_cfg_change (vlib_main_t *vm, vnet_dev_port_t *port,
 
   switch (req->type)
     {
+    case VNET_DEV_PORT_CFG_SET_LINK_SPEED:
+      rv = oct_op_config_link_speed (vm, port, req->link_speed);
+      break;
+
     case VNET_DEV_PORT_CFG_PROMISC_MODE:
       rv = oct_op_config_promisc_mode (vm, port, req->promisc);
       break;
@@ -769,16 +902,15 @@ oct_port_cfg_change (vlib_main_t *vm, vnet_dev_port_t *port,
       rv = oct_op_config_max_rx_len (vm, port, req->max_rx_frame_size);
       break;
 
-    case VNET_DEV_PORT_CFG_SET_RSS_KEY:
-      rv = oct_op_config_set_rss_key (vm, port, &req->rss_key);
+    case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
+      rv = oct_op_config_set_rss_config (vm, port, &req->rss_config);
       break;
 
     case VNET_DEV_PORT_CFG_ADD_RX_FLOW:
     case VNET_DEV_PORT_CFG_DEL_RX_FLOW:
     case VNET_DEV_PORT_CFG_GET_RX_FLOW_COUNTER:
     case VNET_DEV_PORT_CFG_RESET_RX_FLOW_COUNTER:
-      rv = oct_flow_ops_fn (vm, port, req->type, req->flow_index,
-			    req->private_data);
+      rv = oct_flow_ops_fn (vm, port, req->type, req->flow_index);
 
       break;
 

@@ -348,19 +348,65 @@ typedef struct
 // TODO: Find a way to abstract, or share, timeout definition.
 //       They should be either private to timer.h, or sharable between them.
 
+#define foreach_sfdp_timeout                                                                       \
+  _ (EMBRYONIC, 5, "embryonic")                                                                    \
+  _ (ESTABLISHED, 120, "established")                                                              \
+  _ (TCP_ESTABLISHED, 3600, "tcp-established")                                                     \
+  _ (SECURITY, 30, "security")
+
+enum
+{
+  SFDP_N_BASE_TIMEOUTS = 0
+#define _(id, value, string) +1
+  foreach_sfdp_timeout
+#undef _
+};
+
 /* Per-tenant timeout type */
 
 typedef struct sfdp_timeout
 {
   const char *name; // Timeout name used to parse config and display
-  u32 val;	    // Timeout value used when creating a new tenant
+  u32 val;	    // Default timeout value used when creating a new tenant
+  u32 index;	    // Index assigned during timeout registration
 } sfdp_timeout_t;
 
 STATIC_ASSERT_SIZEOF (sfdp_timeout_t[8], 16 * 8);
 
+typedef struct sfdp_timeout_registration
+{
+  struct sfdp_timeout_registration *next;
+  sfdp_timeout_t timeout;
+} sfdp_timeout_registration_t;
+
+__clib_export void sfdp_timeout_add_registration (sfdp_timeout_registration_t *registration);
+
+#define SFDP_TIMEOUT_DECLARE(x) extern sfdp_timeout_registration_t sfdp_timeout_registration_##x
+#define SFDP_TIMEOUT_INDEX(x)	(sfdp_timeout_registration_##x.timeout.index)
+
+#ifndef CLIB_MARCH_VARIANT
+#define SFDP_TIMEOUT_DEFINE(x, timeout_name, timeout_val)                                           \
+  sfdp_timeout_registration_t sfdp_timeout_registration_##x = {                                   \
+    .timeout = {                                                                                    \
+      .name = timeout_name,                                                                        \
+      .val = timeout_val,                                                                          \
+    },                                                                                             \
+  }; \
+  static void __sfdp_timeout_add_registration_##x (void) __attribute__ ((__constructor__));         \
+  static void __sfdp_timeout_add_registration_##x (void)                                            \
+  {                                                                                                 \
+    sfdp_timeout_add_registration (&sfdp_timeout_registration_##x);                                 \
+  }
+#else
+#define SFDP_TIMEOUT_DEFINE(x, timeout_name, timeout_val) SFDP_TIMEOUT_DECLARE (x)
+#endif
+
 /* Maximum number of tenant timers configurable */
 #define SFDP_MAX_TIMEOUTS 8
+#define SFDP_TIMEOUT_NAME_LEN	      32
 #define SFDP_DEFAULT_TIMER_INTERVAL_S ((f64) 1.0)
+
+STATIC_ASSERT (SFDP_N_BASE_TIMEOUTS <= SFDP_MAX_TIMEOUTS, "too many built-in SFDP timeouts");
 
 typedef struct
 {
@@ -413,6 +459,9 @@ typedef struct
   /* Timer names and defaults.
    * Timers with name equal to NULL are not configured. */
   sfdp_timeout_t timeouts[SFDP_MAX_TIMEOUTS];
+  sfdp_timeout_registration_t *next_timeout_registration;
+  u32 n_custom_timeouts;
+  u8 timeouts_initialized;
 
   u32 log2_sessions;
   u32 log2_sessions_cache_per_thread;
@@ -434,30 +483,35 @@ typedef struct
   u32 scope_index;
 } sfdp_lookup_node_runtime_data_t;
 
-#define sfdp_foreach_timeout(sfdp, timeout)                                   \
-  for (timeout = (sfdp)->timeouts;                                            \
-       timeout < (sfdp)->timeouts + SFDP_MAX_TIMEOUTS; timeout++)
-
 #define sfdp_foreach_session(sfdp, i, s)                                      \
   pool_foreach_index (i, (sfdp)->sessions)                                    \
     if ((s = sfdp_session_at_index (i)) && s->state != SFDP_SESSION_STATE_FREE)
 
-extern sfdp_main_t sfdp_main;
+__clib_export extern sfdp_main_t sfdp_main;
+
+clib_error_t *sfdp_timeout_register (sfdp_main_t *sfdp, sfdp_timeout_t *timeout);
+
+#define SFDP_N_REGISTERED_TIMEOUTS (SFDP_N_BASE_TIMEOUTS + sfdp_main.n_custom_timeouts)
+
+#define sfdp_foreach_timeout(sfdp, timeout)                                                        \
+  for ((timeout) = (sfdp)->timeouts; (timeout) < (sfdp)->timeouts + SFDP_N_REGISTERED_TIMEOUTS;    \
+       (timeout)++)
+
 extern vlib_node_registration_t sfdp_handoff_node;
 extern vlib_node_registration_t sfdp_lookup_ip4_icmp_node;
 extern vlib_node_registration_t sfdp_lookup_ip6_icmp_node;
-extern vlib_node_registration_t sfdp_lookup_ip4_node;
-extern vlib_node_registration_t sfdp_lookup_ip6_node;
+__clib_export extern vlib_node_registration_t sfdp_lookup_ip4_node;
+__clib_export extern vlib_node_registration_t sfdp_lookup_ip6_node;
 format_function_t format_sfdp_session;
-format_function_t format_sfdp_ipv4_context_id;
-format_function_t format_sfdp_ipv4_ingress;
-format_function_t format_sfdp_ipv4_egress;
-format_function_t format_sfdp_ipv6_context_id;
-format_function_t format_sfdp_ipv6_ingress;
-format_function_t format_sfdp_ipv6_egress;
+__clib_export format_function_t format_sfdp_ipv4_context_id;
+__clib_export format_function_t format_sfdp_ipv4_ingress;
+__clib_export format_function_t format_sfdp_ipv4_egress;
+__clib_export format_function_t format_sfdp_ipv6_context_id;
+__clib_export format_function_t format_sfdp_ipv6_ingress;
+__clib_export format_function_t format_sfdp_ipv6_egress;
 format_function_t format_sfdp_session_detail;
-format_function_t format_sfdp_session_state;
-format_function_t format_sfdp_session_type;
+__clib_export format_function_t format_sfdp_session_state;
+__clib_export format_function_t format_sfdp_session_type;
 format_function_t format_sfdp_tenant;
 format_function_t format_sfdp_tenant_extra;
 format_function_t format_sfdp_sp_node;
@@ -865,24 +919,25 @@ clib_error_t *sfdp_set_sp_node (sfdp_main_t *sfdp, u32 tenant_id, u32 sp_index,
 				u32 node_index);
 clib_error_t *sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id,
 					u8 is_ip6, u32 node_index);
-clib_error_t *sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all);
-void sfdp_normalise_ip4_key (sfdp_session_t *session,
-			     sfdp_session_ip4_key_t *result, u8 key_idx);
+int sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all);
+int sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max);
+__clib_export void sfdp_normalise_ip4_key (sfdp_session_t *session, sfdp_session_ip4_key_t *result,
+					   u8 key_idx);
 
-void sfdp_normalise_ip6_key (sfdp_session_t *session,
-			     sfdp_session_ip6_key_t *result, u8 key_idx);
+__clib_export void sfdp_normalise_ip6_key (sfdp_session_t *session, sfdp_session_ip6_key_t *result,
+					   u8 key_idx);
 
 void sfdp_table_format_add_header_col (table_t *t);
 u32 sfdp_table_format_insert_session (table_t *t, u32 n, u32 session_index,
 				      sfdp_session_t *session, u32 tenant_id,
 				      f64 now);
-int sfdp_bihash_add_del_inline_with_hash_24_8 (clib_bihash_24_8_t *h,
-					       clib_bihash_kv_24_8_t *kv,
-					       u64 hash, u8 is_add);
+__clib_export int sfdp_bihash_add_del_inline_with_hash_24_8 (clib_bihash_24_8_t *h,
+							     clib_bihash_kv_24_8_t *kv, u64 hash,
+							     u8 is_add);
 
-int sfdp_bihash_add_del_inline_with_hash_48_8 (clib_bihash_48_8_t *h,
-					       clib_bihash_kv_48_8_t *kv,
-					       u64 hash, u8 is_add);
+__clib_export int sfdp_bihash_add_del_inline_with_hash_48_8 (clib_bihash_48_8_t *h,
+							     clib_bihash_kv_48_8_t *kv, u64 hash,
+							     u8 is_add);
 
 void sfdp_ip4_full_reass_custom_context_register_next_node (u16 node_index);
 void sfdp_ip6_full_reass_custom_context_register_next_node (u16 node_index);

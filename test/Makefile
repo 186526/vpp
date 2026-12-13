@@ -65,6 +65,18 @@ else
 PYTHON_INTERP=$(PYTHON)
 endif
 
+# Use uv (https://docs.astral.sh/uv/) to build the venv when available - it is
+# dramatically faster than python -m venv + pip-tools. Falls back to the
+# stock pip/pip-tools path when uv is not installed, so no environment is
+# required to have it. The checked-in lockfile (requirements-N.txt) is
+# consumed as-is by both paths; only test-refresh-deps regenerates it.
+UV := $(shell command -v uv 2>/dev/null)
+ifeq ($(UV),)
+VENV_BUILDER=pip
+else
+VENV_BUILDER=uv
+endif
+
 ifeq ($(V),)
 V=0
 endif
@@ -75,16 +87,19 @@ VPP_OPT_DEPS_LIBRARY_PATH?=/opt/vpp/optional/${MACHINE}/lib64
 endif
 
 PYTHON_VERSION=$(shell $(PYTHON_INTERP) -c 'import sys; print(sys.version_info.major)')
-PIP_VERSION=26.0.1
+PIP_VERSION=26.2.1
 # Keep in sync with requirements.txt
-PIP_TOOLS_VERSION=7.5.3
-PIP_SETUPTOOLS_VERSION=82.0.1
+PIP_TOOLS_VERSION=7.6.1
+PIP_SETUPTOOLS_VERSION=84.0.0
 PYTHON_DEPENDS=requirements-$(PYTHON_VERSION).txt
 SCAPY_SOURCE=$(shell find $(VENV_PATH)/lib/python* -name site-packages)
 SCAPY_VERSION=$(shell grep scapy $(TEST_DIR)/requirements.txt | cut -d'=' -f3 | cut -d';' -f1)
 BUILD_COV_DIR=$(BR)/test-coverage
 
-PIP_TOOLS_INSTALL_DONE=$(VENV_RUN_DIR)/pip-tools-install-$(PYTHON_VERSION)-$(PIP_TOOLS_VERSION).done
+# The builder is part of the stamp name so that switching between the uv and
+# pip paths forces a clean venv rebuild (the rule wipes $(VENV_PATH)) rather
+# than reusing a venv the other path cannot drive.
+PIP_TOOLS_INSTALL_DONE=$(VENV_RUN_DIR)/pip-tools-install-$(VENV_BUILDER)-$(PYTHON_VERSION)-$(PIP_TOOLS_VERSION).done
 PIP_INSTALL_DONE=$(VENV_RUN_DIR)/pip-install-$(PYTHON_VERSION)-$(PIP_VERSION).done
 PIP_PATCH_DONE=$(VENV_RUN_DIR)/pip-patch-$(PYTHON_VERSION).done
 PAPI_INSTALL_DONE=$(VENV_RUN_DIR)/papi-install-$(PYTHON_VERSION).done
@@ -94,6 +109,8 @@ PAPI_WIPE_DIST=$(WS_ROOT)/src/vpp-api/vapi/__pycache__ \
 	$(PAPI_PYTHON_SRC_DIR)/vpp_papi.egg-info \
 	$(PAPI_PYTHON_SRC_DIR)/vpp_papi/__pycache__
 
+ifeq ($(UV),)
+# --- pip / pip-tools path (uv not available) ---
 $(PIP_TOOLS_INSTALL_DONE):
 	@rm -rf $(VENV_PATH)
 	@mkdir -p $(VENV_RUN_DIR)
@@ -117,6 +134,33 @@ $(PIP_INSTALL_DONE): $(PIP_TOOLS_INSTALL_DONE) $(PYTHON_DEPENDS)
 		  python3 -m piptools sync $(PYTHON_DEPENDS)"
 	@touch $@
 
+$(PAPI_INSTALL_DONE): $(PIP_PATCH_DONE)
+	@bash -c "source $(VENV_PATH)/bin/activate && python3 -m pip install -e $(PAPI_PYTHON_SRC_DIR)"
+	@touch $@
+else
+# --- uv path ---
+# uv is a standalone binary, so pip/pip-tools/setuptools are not installed into
+# the venv at all. uv reads the pip-tools-format lockfile directly.
+$(PIP_TOOLS_INSTALL_DONE):
+	@rm -rf $(VENV_PATH)
+	@uv venv --python $(PYTHON_INTERP) $(VENV_PATH)
+	@mkdir -p $(VENV_RUN_DIR)
+	@touch $@
+
+$(PYTHON_DEPENDS): requirements.txt
+	@uv pip compile -q --generate-hashes \
+		--custom-compile-command '$(MAKE) test-refresh-deps (or update requirements.txt)' \
+		--python $(VENV_PATH)/bin/python requirements.txt --output-file $@
+
+$(PIP_INSTALL_DONE): $(PIP_TOOLS_INSTALL_DONE) $(PYTHON_DEPENDS)
+	@uv pip sync --python $(VENV_PATH)/bin/python $(PYTHON_DEPENDS)
+	@touch $@
+
+$(PAPI_INSTALL_DONE): $(PIP_PATCH_DONE)
+	@uv pip install --python $(VENV_PATH)/bin/python -e $(PAPI_PYTHON_SRC_DIR)
+	@touch $@
+endif
+
 $(PIP_PATCH_DONE): $(PIP_INSTALL_DONE)
 	@echo --- patching ---
 	@sleep 1 # Ensure python recompiles patched *.py files -> *.pyc
@@ -127,10 +171,6 @@ $(PIP_PATCH_DONE): $(PIP_INSTALL_DONE)
 		[ $$retCode -gt 1 ] && exit $$retCode; \
 	done; \
 	touch $@
-
-$(PAPI_INSTALL_DONE): $(PIP_PATCH_DONE)
-	@bash -c "source $(VENV_PATH)/bin/activate && python3 -m pip install -e $(PAPI_PYTHON_SRC_DIR)"
-	@touch $@
 
 .PHONY: refresh-deps
 refresh-deps: clean-deps $(PIP_INSTALL_DONE) $(PYTHON_DEPENDS)
@@ -261,16 +301,26 @@ ifneq ($(DECODE_PCAPS),)
 ARG18=--decode-pcaps=$(DECODE_PCAPS)
 endif
 
-ifneq ($(findstring $(API_PRELOAD),1 y yes),)
-ARG19=--api-preload
+ifneq ($(findstring $(API_PRELOAD),0 n no),)
+ARG19=--no-api-preload
 else
-ARG19=
+ARG19=--api-preload
 endif
 
 ifneq ($(VPP_OPT_DEPS_LIBRARY_PATH),)
 ARG20=--vpp-opt-deps-library-path=$(VPP_OPT_DEPS_LIBRARY_PATH)
 else
 ARG20=
+endif
+
+ARG21=
+ifneq ($(findstring $(USE_SMT),1 y yes),)
+ARG21=--use-smt
+endif
+
+ARG22=
+ifneq ($(TMP_DIR),)
+ARG22=--tmp-dir=$(TMP_DIR)
 endif
 
 EXC_PLUGINS_ARG=
@@ -281,7 +331,7 @@ endif
 
 
 
-EXTRA_ARGS=$(ARG0) $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6) $(ARG7) $(ARG8) $(ARG9) $(ARG10) $(ARG11) $(ARG12) $(ARG13) $(ARG14) $(ARG15) $(ARG16) $(ARG17) $(ARG18) $(ARG19) $(ARG20)
+EXTRA_ARGS=$(ARG0) $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6) $(ARG7) $(ARG8) $(ARG9) $(ARG10) $(ARG11) $(ARG12) $(ARG13) $(ARG14) $(ARG15) $(ARG16) $(ARG17) $(ARG18) $(ARG19) $(ARG20) $(ARG21) $(ARG22)
 
 RUN_TESTS_ARGS=--failed-dir=$(FAILED_DIR) --verbose=$(V) --jobs=$(TEST_JOBS) --filter=$(TEST) --skip-filter=$(SKIP_TESTS) --retries=$(RETRIES) --venv-dir=$(VENV_PATH) --vpp-ws-dir=$(WS_ROOT) --vpp-tag=$(TAG) --rnd-seed=$(RND_SEED) --vpp-worker-count="$(VPP_WORKER_COUNT)" --keep-pcaps $(PLUGIN_PATH_ARGS) $(EXC_PLUGINS_ARG) $(TEST_PLUGIN_PATH_ARGS) $(EXTRA_ARGS)
 RUN_SCRIPT_ARGS=--python-opts=$(PYTHON_OPTS)
@@ -314,6 +364,10 @@ test-dep: $(PAPI_INSTALL_DONE) $(FAILED_DIR)
 .PHONY: test
 test: test-dep sanity
 	$(call retest-func)
+
+.PHONY: test-list
+test-list: test-dep
+	@scripts/run.sh $(RUN_SCRIPT_ARGS) $(RUN_TESTS_ARGS) --list
 
 .PHONY: retest
 retest: verify-env sanity $(FAILED_DIR)
@@ -399,7 +453,7 @@ COV_REM_TODO_NO_TEST="*/vpp-api/client/*" \
 ifeq ($(HS_TEST),1)
 COV_REM_HST_UNUSED_FEAT= "*/plugins/ping/*" "*/plugins/unittest/mpcap_node.c" "*/vnet/bfd/*" \
 			                 "*/vnet/bier/*" "*/vnet/bonding/*" "*/vnet/classify/*" \
-					 "*/vnet/gso/*" "*/vnet/ipfix-export/*" "*/vnet/ipip/*" \
+					 "*/vnet/gso/*" "*/vnet/ipfix-export/*" "*/plugins/ipip/*" \
 					 "*/vnet/ipsec/*" "*/vnet/l2/*" "*/vnet/mpls/*" \
 					 "*/vnet/pg/*" "*/vnet/policer/*" "*/vnet/snap/*" \
 					 "*/vnet/span/*" "*/vnet/srv6/*" "*/vnet/teib/*" \
@@ -533,6 +587,13 @@ help:
 	@echo "       'auto' sets to number of available cpus"
 	@echo "       (default: auto)"
 	@echo ""
+	@echo "   USE_SMT=[1|y|yes]"
+	@echo "       allow VPP threads to share physical cores by allocating"
+	@echo "       logical CPUs (hyperthread siblings) instead of whole"
+	@echo "       physical cores; relaxes core isolation to fit more"
+	@echo "       suites on an SMT box"
+	@echo "       (default: no)"
+	@echo ""
 	@echo "   CACHE_OUTPUT=[0|n|no]"
 	@echo "       disable caching VPP stdout/stderr and logging it"
 	@echo "       as one block after test finishes"
@@ -579,6 +640,10 @@ help:
 	@echo "       run before running tests"
 	@echo "       (default: yes)"
 	@echo ""
+	@echo "   API_PRELOAD=[0|n|no]"
+	@echo "       disable parsing the API once before forking workers"
+	@echo "       (default: yes)"
+	@echo ""
 	@echo "   EXTENDED_TESTS=[1|y|yes]"
 	@echo "       run extended tests"
 	@echo "       (default: no)"
@@ -602,6 +667,11 @@ help:
 	@echo "               <file>.<class>.<test function>"
 	@echo "           each of the tokens can be left empty or replaced"
 	@echo "           with '*' to select all objects available"
+	@echo "           each token is a (case-sensitive) shell-style glob"
+	@echo "           pattern ('*', '?', '[seq]'), matched against the"
+	@echo "           file, class and function names respectively - this"
+	@echo "           is the way to select parameterized tests, whose"
+	@echo "           names are suffixed by the parameterization"
 	@echo "           examples:"
 	@echo "               TEST=test_bfd.*.*"
 	@echo "               TEST=test_bfd.."
@@ -623,6 +693,12 @@ help:
 	@echo "                    select all test functions in test_bfd.py,"
 	@echo "                    test_ip4.py and all test functions named"
 	@echo "                    'test_icmp_error' in all files"
+	@echo "               TEST=bfd.BFDAPITestCase_*."
+	@echo "                    select all parameterized variants of the"
+	@echo "                    BFDAPITestCase class in test_bfd.py"
+	@echo "               TEST=..test_add_bfd_*"
+	@echo "                    select all parameterized variants of test"
+	@echo "                    functions named test_add_bfd in all files"
 	@echo "       (default: '')"
 	@echo ""
 	@echo "   SKIP_TESTS=<filter>,[<filter>],..."

@@ -40,19 +40,24 @@ add_vpp_plugin(unittest
   ipsec_test.c
   ip_psh_cksum_test.c
   llist_test.c
+  link_speed_test.c
   mactime_test.c
   mem_bulk_test.c
   mfib_test.c
   mpcap_node.c
   policer_test.c
+  pool_cache_perf_test.c
+  pool_cache_test.c
   pool_test.c
   punt_test.c
   rbtree_test.c
   session_test.c
+  session_ct_test.c
   sparse_vec_test.c
   string_test.c
   svm_fifo_test.c
   segment_manager_test.c
+  tcp/tcp_tamper.c
   tcp_test.c
   test_buffer.c
   time_test.c

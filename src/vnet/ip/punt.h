@@ -94,9 +94,7 @@ typedef struct punt_reg_t_
   punt_union_t punt;
 } punt_reg_t;
 
-
-clib_error_t *vnet_punt_add_del (vlib_main_t * vm,
-				 const punt_reg_t * pr, bool is_add);
+__clib_export clib_error_t *vnet_punt_add_del (vlib_main_t *vm, const punt_reg_t *pr, bool is_add);
 clib_error_t *vnet_punt_socket_add (vlib_main_t * vm,
 				    u32 header_version,
 				    const punt_reg_t * pr,
@@ -166,24 +164,27 @@ typedef walk_rc_t (*punt_client_walk_cb_t) (const punt_client_t * pc,
 extern void punt_client_walk (punt_type_t pt,
 			      punt_client_walk_cb_t cb, void *ctx);
 
-extern u8 *format_vnet_punt_reason_flags (u8 *s, va_list *args);
+__clib_export extern u8 *format_vnet_punt_reason_flags (u8 *s, va_list *args);
 
 /*
  * inlines for the data-plane
+ *
+ * A UDP port and an ICMP6 type share the same numeric range but are separate
+ * namespaces, so the L4 client key packs af:1, protocol:8 and port:16 bits.
  */
 static_always_inline u32
-punt_client_l4_mk_key (ip_address_family_t af, u16 port)
+punt_client_l4_mk_key (ip_address_family_t af, ip_protocol_t protocol, u16 port)
 {
-  return (af << BITS (port) | port);
+  return ((u32) af << 24 | (u32) protocol << 16 | port);
 }
 
 static_always_inline punt_client_t *
-punt_client_l4_get (ip_address_family_t af, u16 port)
+punt_client_l4_get (ip_address_family_t af, ip_protocol_t protocol, u16 port)
 {
   punt_main_t *pm = &punt_main;
   uword *p;
 
-  p = hash_get (pm->db.clients_by_l4_port, punt_client_l4_mk_key (af, port));
+  p = hash_get (pm->db.clients_by_l4_port, punt_client_l4_mk_key (af, protocol, port));
 
   if (p)
     return (pool_elt_at_index (pm->punt_client_pool, p[0]));

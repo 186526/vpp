@@ -35,10 +35,21 @@ unformat_rdma_create_if_args (unformat_input_t * input, va_list * vargs)
 	args->mode = RDMA_MODE_IBV;
       else if (unformat (line_input, "mode dv"))
 	args->mode = RDMA_MODE_DV;
+      else if (unformat (line_input, "port-num %u", &tmp))
+	{
+	  if (tmp == 0 || tmp > 255)
+	    {
+	      ret = 0;
+	      break;
+	    }
+	  args->port_num = tmp;
+	}
       else if (unformat (line_input, "no-striding"))
 	args->disable_striding_rq = 1;
       else if (unformat (line_input, "no-multi-seg"))
 	args->no_multi_seg = 1;
+      else if (unformat (line_input, "no-rx-cksum"))
+	args->no_rx_cksum = 1;
       else if (unformat (line_input, "max-pktlen %u", &tmp))
 	args->max_pktlen = tmp;
       else if (unformat (line_input, "rss ipv4-udp"))
@@ -62,5 +73,10 @@ unformat_rdma_create_if_args (unformat_input_t * input, va_list * vargs)
     }
 
   unformat_free (line_input);
+  if (!ret)
+    {
+      vec_free (args->ifname);
+      vec_free (args->name);
+    }
   return ret;
 }

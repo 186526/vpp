@@ -7,6 +7,7 @@ import subprocess
 
 from asfframework import VppAsfTestCase, VppTestRunner
 from vpp_ip_route import VppIpTable, VppIpRoute, VppRoutePath
+from config import config
 
 
 def checkQat():
@@ -52,6 +53,9 @@ def checkAll():
     return ret
 
 
+@unittest.skipIf(
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
+)
 class TestTLS(VppAsfTestCase):
     """TLS Qat Test Case."""
 
@@ -106,7 +110,7 @@ class TestTLS(VppAsfTestCase):
 
     @unittest.skipUnless(checkAll(), "QAT or OpenSSL not satisfied,skip.")
     def test_tls_transfer(self):
-        """TLS qat echo client/server transfer"""
+        """TLS qat vperf client/server transfer"""
 
         # Add inter-table routes
         ip_t01 = VppIpRoute(
@@ -135,14 +139,14 @@ class TestTLS(VppAsfTestCase):
         # Start builtin server and client
         uri = "tls://" + self.loop0.local_ip4 + "/1234"
         error = self.vapi.cli(
-            "test echo server appns 0 fifo-size 4k tls-engine 1 uri " + uri
+            "vperf server appns 0 fifo-size 4k tls-engine 1 uri " + uri
         )
         if error:
             self.logger.critical(error)
             self.assertNotIn("failed", error)
 
         error = self.vapi.cli(
-            "test echo client bytes 10m appns 1 "
+            "vperf client bytes 10m appns 1 "
             "fifo-size 4k test-bytes "
             "tls-engine 1 "
             "syn-timeout 2 uri " + uri
@@ -154,6 +158,33 @@ class TestTLS(VppAsfTestCase):
         # Delete inter-table routes
         ip_t01.remove_vpp_config()
         ip_t10.remove_vpp_config()
+
+
+@unittest.skipIf(
+    "tlsopenssl" in config.excluded_plugins or "unittest" in config.excluded_plugins,
+    "Requires OpenSSL and session unit tests",
+)
+class TestDTLSCleanup(VppAsfTestCase):
+    """DTLS immediate failure and OpenSSL resource ownership."""
+
+    vpp_worker_count = 0
+
+    def test_dtls_cleanup(self):
+        """Named/unnamed DTLS failures and migration, async off/on, without QAT"""
+        self.vapi.session_enable_disable(is_enable=1)
+        try:
+            response = self.vapi.cli_return_response("test session dtls-cleanup")
+            self.assertEqual(response.retval, 0, response.reply)
+            self.assertIn("DTLS cleanup: 4 modes passed", response.reply)
+            self.assertIn("SUCCESS", response.reply)
+        finally:
+            self.vapi.session_enable_disable(is_enable=0)
+
+
+class TestDTLSCleanupWorker(TestDTLSCleanup):
+    """DTLS cleanup on the transport client worker."""
+
+    vpp_worker_count = 1
 
 
 if __name__ == "__main__":

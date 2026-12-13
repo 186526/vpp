@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 
+import re
 import unittest
 
 import scapy.compat
 from scapy.packet import Raw
 from scapy.layers.l2 import Ether, Dot1Q, GRE
 from scapy.layers.inet import IP, UDP
-from scapy.layers.inet6 import IPv6
+from scapy.layers.inet6 import IPv6, ICMPv6EchoRequest
 from scapy.volatile import RandMAC, RandIP
 
 from framework import VppTestCase
 from asfframework import VppTestRunner, tag_fixme_vpp_workers
 from vpp_sub_interface import L2_VTR_OP, VppDot1QSubint
 from vpp_gre_interface import VppGreInterface
+from vpp_neighbor import VppNeighbor
+from vpp_ipsec import VppIpsecSA
 from vpp_teib import VppTeib
 from vpp_ip import DpoProto
 from vpp_ip_route import (
     VppIpRoute,
     VppRoutePath,
     VppIpTable,
+    VppIpInterfaceAddress,
     VppMplsLabel,
 )
 from vpp_mpls_tunnel_interface import VppMPLSTunnelInterface
-from util import ppp, ppc
+from util import ppp, ppc, StatsDiff
 from vpp_papi import VppEnum
 from config import config
 
@@ -154,7 +158,20 @@ class TestGRE(VppTestCase):
             pkts.append(p)
         return pkts
 
-    def create_tunnel_stream_4o4(self, src_if, tunnel_src, tunnel_dst, src_ip, dst_ip):
+    def create_short_gre_stream_4(self, src_if, dst_ip):
+        pkts = []
+        for i in range(0, 257):
+            info = self.create_packet_info(src_if, src_if)
+            p = Ether(dst=src_if.local_mac, src=src_if.remote_mac) / IP(
+                src=src_if.remote_ip4, dst=dst_ip, proto=47, flags="DF"
+            )
+            info.data = p.copy()
+            pkts.append(p)
+        return pkts
+
+    def create_tunnel_stream_4o4(
+        self, src_if, tunnel_src, tunnel_dst, src_ip, dst_ip, gre_header=None
+    ):
         pkts = []
         for i in range(0, 257):
             info = self.create_packet_info(src_if, src_if)
@@ -162,7 +179,7 @@ class TestGRE(VppTestCase):
             p = (
                 Ether(dst=src_if.local_mac, src=src_if.remote_mac)
                 / IP(src=tunnel_src, dst=tunnel_dst)
-                / GRE()
+                / (GRE() if gre_header is None else gre_header)
                 / IP(src=src_ip, dst=dst_ip)
                 / UDP(sport=1234, dport=1234)
                 / Raw(payload)
@@ -645,8 +662,15 @@ class TestGRE(VppTestCase):
             self.pg0.local_ip4,
             self.pg0.remote_ip4,
         )
+        decap_counter_before = self.statistics.get_err_counter(
+            "/err/gre4-input/GRE input packets decapsulated"
+        )
         rx = self.send_and_expect(self.pg0, tx, self.pg0)
         self.verify_decapped_4o4(self.pg0, rx, tx)
+        decap_counter_after = self.statistics.get_err_counter(
+            "/err/gre4-input/GRE input packets decapsulated"
+        )
+        self.assertEqual(decap_counter_after, decap_counter_before + len(tx))
 
         #
         # Send tunneled packets that do not match the tunnel's src
@@ -841,6 +865,484 @@ class TestGRE(VppTestCase):
         # Cleanup
         route_tun_dst.remove_vpp_config()
         route_via_tun.remove_vpp_config()
+        gre_if.remove_vpp_config()
+
+    def test_gre_input_short_header(self):
+        """GRE input drops a protocol 47 packet with no GRE header"""
+        gre_if = VppGreInterface(self, self.pg0.local_ip4, "1.1.1.2")
+        gre_if.add_vpp_config()
+
+        short_counter = self.statistics.get_err_counter(
+            "/err/gre4-input/GRE input packets dropped due to short header"
+        )
+
+        #
+        # A 20 byte IPv4 packet with protocol 47 carries no GRE header.
+        # gre4-input must drop it instead of reading past the packet.
+        #
+        tx = self.create_short_gre_stream_4(self.pg0, self.pg0.local_ip4)
+        self.pg_send(self.pg0, tx)
+        for pg_if in self.pg_interfaces:
+            self.assertEqual(len(pg_if.get_capture(0)), 0)
+
+        self.assertEqual(
+            self.statistics.get_err_counter(
+                "/err/gre4-input/GRE input packets dropped due to short header"
+            ),
+            short_counter + len(tx),
+        )
+
+        gre_if.remove_vpp_config()
+
+    def test_gre_input_error_attribution(self):
+        """GRE input keeps the protocol and version errors of a packet no
+        tunnel matches"""
+
+        gre_if = VppGreInterface(self, self.pg0.local_ip4, "1.1.1.2")
+        gre_if.add_vpp_config()
+
+        #
+        # ip4-local drops a packet whose source address has no route back
+        # before the protocol registration hands it to gre4-input, so the
+        # probe source needs a route for gre4-input to receive the packet
+        # and attribute its rejection at all.
+        #
+        route_probe_src = VppIpRoute(
+            self,
+            "1.1.1.3",
+            32,
+            [VppRoutePath(self.pg0.remote_ip4, self.pg0.sw_if_index)],
+        )
+        route_probe_src.add_vpp_config()
+
+        missing_tunnel = (
+            "/err/gre4-input/GRE input packets dropped due to missing tunnel"
+        )
+        src_lookup_miss = "/err/ip4-local/src_lookup_miss"
+
+        #
+        # The outer source 1.1.1.3 matches no tunnel, so the tunnel hash
+        # misses for a packet the protocol or version check already rejected.
+        # The test guards that the rejection survives that miss: the per-cause
+        # counter rises by the stream length while the missing tunnel counter
+        # stays at zero.
+        #
+        streams = (
+            (
+                "unregistered protocol",
+                "/err/gre4-input/unknown protocol",
+                GRE(proto=0x88B5),
+            ),
+            (
+                "unsupported version",
+                "/err/gre4-input/unsupported version",
+                GRE(proto=0x0800, version=1),
+            ),
+        )
+
+        for label, counter, gre_header in streams:
+            tx = self.create_tunnel_stream_4o4(
+                self.pg0,
+                "1.1.1.3",
+                self.pg0.local_ip4,
+                self.pg0.local_ip4,
+                self.pg0.remote_ip4,
+                gre_header,
+            )
+            self.send_and_assert_no_replies(
+                self.pg0,
+                tx,
+                remark=f"GRE packets with a {label} forwarded",
+                stats_diff=StatsDiff(
+                    {
+                        "err": {
+                            counter: len(tx),
+                            missing_tunnel: 0,
+                            # The probe must reach gre4-input; a rise here
+                            # would mean ip4-local dropped it first and the
+                            # error under test never got assigned.
+                            src_lookup_miss: 0,
+                        },
+                    }
+                ),
+            )
+
+        route_probe_src.remove_vpp_config()
+        gre_if.remove_vpp_config()
+
+    def verify_gre_header_copy(self, capture, expected_inner, tunnel, tunnel_dst):
+        outer_type = IPv6 if ":" in tunnel.t_src else IP
+        outer = capture[outer_type]
+        gre = GRE(scapy.compat.raw(outer.payload))
+        inner = gre.payload
+        self.assertEqual(outer.src, tunnel.t_src)
+        self.assertEqual(outer.dst, tunnel_dst)
+        self.assertEqual(gre.key_present, bool(tunnel.t_gre_key))
+        self.assertEqual(
+            gre.proto, 0x0800 if isinstance(expected_inner, IP) else 0x86DD
+        )
+        if tunnel.t_gre_key:
+            self.assertEqual(gre.key, tunnel.t_gre_key)
+        gre_length = 8 if tunnel.t_gre_key else 4
+        outer_length = 20 if outer_type is IP else 40
+        self.assertEqual(len(outer) - len(inner), outer_length + gre_length)
+        self.assertEqual(scapy.compat.raw(inner), scapy.compat.raw(expected_inner))
+
+        flags = tunnel.t_flags
+        e = VppEnum.vl_api_tunnel_encap_decap_flags_t
+        expected_tc = 0
+        if flags & e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DSCP:
+            expected_tc |= 5 << 2
+        if flags & e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_ECN:
+            expected_tc |= 1
+        expected_hop = 254 if outer_type is IP else 255
+        if flags & e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT:
+            expected_hop = 63
+        # The inner midchain and the outer underlay each decrement their header.
+        if outer_type is IP:
+            self.assertEqual(outer.tos, expected_tc)
+            self.assertEqual(outer.ttl, expected_hop - 1)
+            self.assertEqual(outer.len, len(outer))
+            self.assertEqual(
+                int(outer.flags),
+                2 if flags & e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DF else 0,
+            )
+        else:
+            self.assertEqual(outer.tc, expected_tc)
+            self.assertEqual(outer.hlim, expected_hop - 1)
+            self.assertEqual(outer.plen, len(gre))
+            self.assertEqual(
+                outer.fl,
+                (
+                    0xABCDE
+                    if flags & e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_FLOW_LABEL
+                    else 0
+                ),
+            )
+        self.assert_packet_checksums_valid(outer)
+
+    def send_gre_header_copy(self, tunnel, inner_type, tunnel_dst=None):
+        if inner_type is IP:
+            inner = IP(
+                src="5.5.5.5", dst="4.4.4.4", tos=0x15, ttl=64, id=0x2233, flags="DF"
+            )
+        else:
+            inner = IPv6(src="2001::2", dst="2001::1", tc=0x15, hlim=64, fl=0xABCDE)
+        ingress = self.pg0 if inner_type is IP else self.pg2
+        egress = self.pg0 if ":" not in tunnel.t_src else self.pg2
+        tunnel_dst = tunnel.t_dst if tunnel_dst is None else tunnel_dst
+        for count in (1, 65):
+            with self.subTest(count=count):
+                packets = [
+                    Ether(src=ingress.remote_mac, dst=ingress.local_mac)
+                    / inner
+                    / UDP(sport=1234, dport=4321)
+                    / Raw(b"gre-header-copy" + sequence.to_bytes(2, "big"))
+                    for sequence in range(count)
+                ]
+                capture = self.send_and_expect(ingress, packets, egress)
+                self.assertEqual(len(capture), count)
+                for sent, received in zip(packets, capture):
+                    expected_inner = inner_type(scapy.compat.raw(sent[inner_type]))
+                    if inner_type is IP:
+                        expected_inner.ttl -= 1
+                        del expected_inner.chksum
+                    else:
+                        expected_inner.hlim -= 1
+                    self.verify_gre_header_copy(
+                        received, expected_inner, tunnel, tunnel_dst
+                    )
+
+    def gre_header_copy(self, inner_type, outer_type):
+        e = VppEnum.vl_api_tunnel_encap_decap_flags_t
+        copy_flags = (
+            e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DSCP,
+            e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_ECN,
+            e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT,
+        )
+        combined = copy_flags[0] | copy_flags[1] | copy_flags[2]
+        if inner_type is IP and outer_type is IP:
+            combined |= e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DF
+        if inner_type is IPv6 and outer_type is IPv6:
+            combined |= e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_FLOW_LABEL
+        underlay = self.pg0 if outer_type is IP else self.pg2
+        tunnel_src = underlay.local_ip4 if outer_type is IP else underlay.local_ip6
+        tunnel_dst = underlay.remote_ip4 if outer_type is IP else underlay.remote_ip6
+        for key in (0, 0x0FFF0304):
+            for flags in (0, *copy_flags, combined):
+                with self.subTest(key=key, flags=flags):
+                    tunnel = VppGreInterface(
+                        self, tunnel_src, tunnel_dst, flags=flags, gre_key=key
+                    )
+                    tunnel.add_vpp_config()
+                    tunnel.admin_up()
+                    if inner_type is IP:
+                        tunnel.config_ip4()
+                        destination, prefix, next_hop = "4.4.4.4", 32, "0.0.0.0"
+                    else:
+                        tunnel.config_ip6()
+                        destination, prefix, next_hop = "2001::1", 128, "::"
+                    route = VppIpRoute(
+                        self,
+                        destination,
+                        prefix,
+                        [VppRoutePath(next_hop, tunnel.sw_if_index)],
+                    )
+                    route.add_vpp_config()
+                    self.send_gre_header_copy(tunnel, inner_type)
+                    route.remove_vpp_config()
+                    tunnel.remove_vpp_config()
+
+    def test_gre_header_copy_4o4(self):
+        """GRE IPv4-in-IPv4 header copying with and without a key"""
+        self.gre_header_copy(IP, IP)
+
+    def test_gre_header_copy_6o4(self):
+        """GRE IPv6-in-IPv4 header copying with and without a key"""
+        self.gre_header_copy(IPv6, IP)
+
+    def test_gre_header_copy_4o6(self):
+        """GRE IPv4-in-IPv6 header copying with and without a key"""
+        self.gre_header_copy(IP, IPv6)
+
+    def test_gre_header_copy_6o6(self):
+        """GRE IPv6-in-IPv6 header copying with and without a key"""
+        self.gre_header_copy(IPv6, IPv6)
+
+    def test_mgre_header_copy_with_key(self):
+        """Keyed mGRE header copying through a completed TEIB adjacency"""
+        e = VppEnum.vl_api_tunnel_encap_decap_flags_t
+        tunnel = VppGreInterface(
+            self,
+            self.pg0.local_ip4,
+            "0.0.0.0",
+            mode=VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_MP,
+            gre_key=0x0FFF0304,
+            flags=(
+                e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DSCP
+                | e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_ECN
+                | e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT
+                | e.TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_DF
+            ),
+        )
+        tunnel.add_vpp_config()
+        tunnel.admin_up()
+        tunnel.config_ip4()
+        teib = VppTeib(self, tunnel, tunnel.remote_ip4, self.pg0.remote_ip4)
+        teib.add_vpp_config()
+        route = VppIpRoute(
+            self, "4.4.4.4", 32, [VppRoutePath(tunnel.remote_ip4, tunnel.sw_if_index)]
+        )
+        route.add_vpp_config()
+        self.send_gre_header_copy(tunnel, IP, self.pg0.remote_ip4)
+        route.remove_vpp_config()
+        teib.remove_vpp_config()
+        tunnel.remove_vpp_config()
+
+    def midchain_rewrite(self, tunnel):
+        """Rewrite of the tunnel's own adjacency, from 'show adj nbr'.
+
+        A midchain adjacency prints its rewrite and then a 'stacked-on'
+        section for the DPO underneath it, which carries a rewrite of its own.
+        Only the part before that section belongs to the tunnel.
+
+        A tunnel has one adjacency per outer protocol, so the one whose next
+        hop is 0.0.0.0, the automatic adjacency of a point to point link, is
+        selected explicitly rather than assuming there is only one.
+
+        format_hex_bytes switches to a form with an 'offset: ' prefix on every
+        32 byte block once the rewrite is longer than that, which the outer
+        header of an IPv6 tunnel is, so the prefixes are stripped.
+        """
+        out = self.vapi.cli(f"show adj nbr {tunnel.name}")
+        own = out.split("stacked-on")[0]
+        rewrites = [
+            hexstr
+            for via, hexstr in re.findall(
+                r"via (\S+) .*?flags:\[[^\]]*\]\s+([0-9a-f: \n]+)", own, re.S
+            )
+            if via == "0.0.0.0"
+        ]
+        self.assertEqual(
+            1,
+            len(rewrites),
+            f"one automatic adjacency expected on {tunnel.name}:\n{out}",
+        )
+        return bytes.fromhex(re.sub(r"[0-9a-f]{8}:|\s", "", rewrites[0]))
+
+    def test_l3_midchain_rewrite_is_the_outer_header(self):
+        """A neighbour must not replace the outer header of a GRE tunnel"""
+        for key in (0, 0x0FFF0304):
+            with self.subTest(key=key):
+                tunnel = VppGreInterface(
+                    self, self.pg0.local_ip4, self.pg0.remote_ip4, gre_key=key
+                )
+                tunnel.add_vpp_config()
+                tunnel.admin_up()
+                tunnel.config_ip4()
+                route = VppIpRoute(
+                    self, "4.4.4.4", 32, [VppRoutePath("0.0.0.0", tunnel.sw_if_index)]
+                )
+                route.add_vpp_config()
+
+                rewrite = self.midchain_rewrite(tunnel)
+                self.assertEqual(len(rewrite), 28 if key else 24, rewrite.hex())
+                self.assertEqual(rewrite[0], 0x45)
+                self.assertEqual(rewrite[8], 254)
+                self.assertEqual(rewrite[9], 47)
+                if key:
+                    self.assertEqual(rewrite[20:22], b"\x20\x00")
+                    self.assertEqual(rewrite[22:24], b"\x08\x00")
+                    self.assertEqual(rewrite[24:28], key.to_bytes(4, "big"))
+                else:
+                    self.assertEqual(rewrite[20:24], b"\x00\x00\x08\x00")
+
+                # the kernel reports a neighbour for the zero next hop of a
+                # point-to-point link, and linux-cp used to import it
+                nbr = VppNeighbor(
+                    self,
+                    tunnel.sw_if_index,
+                    "00:00:00:00:33:00",
+                    "0.0.0.0",
+                    is_static=True,
+                )
+                nbr.add_vpp_config()
+                self.assertTrue(nbr.query_vpp_config())
+                self.assertEqual(self.midchain_rewrite(tunnel), rewrite)
+                nbr.remove_vpp_config()
+
+                route.remove_vpp_config()
+                tunnel.remove_vpp_config()
+
+        # the same with an IPv6 outer header
+        tunnel = VppGreInterface(self, self.pg2.local_ip6, self.pg2.remote_ip6)
+        tunnel.add_vpp_config()
+        tunnel.admin_up()
+        tunnel.config_ip4()
+        route = VppIpRoute(
+            self, "4.4.4.5", 32, [VppRoutePath("0.0.0.0", tunnel.sw_if_index)]
+        )
+        route.add_vpp_config()
+
+        rewrite = self.midchain_rewrite(tunnel)
+        self.assertEqual(len(rewrite), 44, rewrite.hex())
+        self.assertEqual(rewrite[0], 0x60)
+        self.assertEqual(rewrite[6], 47)
+        self.assertEqual(rewrite[7], 255)
+        self.assertEqual(rewrite[40:44], b"\x00\x00\x08\x00")
+
+        route.remove_vpp_config()
+        tunnel.remove_vpp_config()
+
+    def test_non_erspan_session_id_is_rejected(self):
+        tunnel_type = VppEnum.vl_api_gre_tunnel_type_t.GRE_API_TUNNEL_TYPE_L3
+        tunnel_mode = VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_P2P
+
+        with self.vapi.assert_negative_api_retval():
+            self.vapi.gre_tunnel_add_del_v2(
+                is_add=1,
+                tunnel={
+                    "src": self.pg0.local_ip4,
+                    "dst": "1.1.1.2",
+                    "outer_table_id": 0,
+                    "instance": 0xFFFFFFFF,
+                    "type": tunnel_type,
+                    "mode": tunnel_mode,
+                    "flags": 0,
+                    "session_id": 1,
+                    "key": 0,
+                },
+            )
+
+    def test_teib_ipv6_peer_over_ipv4_underlay(self):
+        """a TEIB peer may use a different family than its next hop"""
+        e = VppEnum.vl_api_tunnel_mode_t
+        gre_if = VppGreInterface(
+            self,
+            self.pg3.local_ip4,
+            "0.0.0.0",
+            mode=e.TUNNEL_API_MODE_MP,
+        )
+        gre_if.add_vpp_config()
+        gre_if.admin_up()
+        gre_if.config_ip4()
+
+        ll1 = "fe80:1::1"
+        ll2 = "fe80:2::2"
+
+        VppIpInterfaceAddress(self, gre_if, ll1, 128).add_vpp_config()
+
+        p_echo_request = (
+            Ether(src=self.pg3.remote_mac, dst=self.pg3.local_mac)
+            / IP(src=self.pg3.remote_ip4, dst=self.pg3.local_ip4)
+            / GRE()
+            / IPv6(src=ll2, dst=ll1)
+            / ICMPv6EchoRequest()
+        )
+
+        # the tunnel has no peer in the link-local table yet
+        self.send_and_assert_no_replies(self.pg3, [p_echo_request])
+
+        # the peer is IPv6 link-local, the next hop is IPv4
+        teib = VppTeib(self, gre_if, ll2, self.pg3.remote_ip4)
+        teib.add_vpp_config()
+        self.assertTrue(teib.query_vpp_config())
+
+        self.logger.info(self.vapi.cli("sh ip6-ll %s %s" % (gre_if.name, ll2)))
+        self.send_and_expect(self.pg3, [p_echo_request], self.pg3)
+
+        # the tunnel is gone, so is its teib entry; the registry removes the
+        # remaining objects in reverse order
+        teib.remove_vpp_config()
+        gre_if.admin_down()
+        gre_if.remove_vpp_config()
+
+    def test_ipsec_protect_rejects_tunnel_subinterface(self):
+        """IPsec protect on a sub-interface of a GRE tunnel is rejected"""
+
+        gre_if = VppGreInterface(
+            self,
+            self.pg0.local_ip4,
+            self.pg0.remote_ip4,
+            type=(VppEnum.vl_api_gre_tunnel_type_t.GRE_API_TUNNEL_TYPE_TEB),
+        )
+        gre_if.add_vpp_config()
+        gre_if.admin_up()
+
+        # only the tunnel's own interface is in the lookup table, so asking
+        # about this one must not run off the end of the table
+        sub_if = VppDot1QSubint(self, gre_if, 500)
+
+        sa_out = VppIpsecSA(
+            self,
+            1,
+            100,
+            VppEnum.vl_api_ipsec_integ_alg_t.IPSEC_API_INTEG_ALG_SHA1_96,
+            b"b" * 20,
+            VppEnum.vl_api_ipsec_crypto_alg_t.IPSEC_API_CRYPTO_ALG_AES_CBC_128,
+            b"a" * 16,
+            VppEnum.vl_api_ipsec_proto_t.IPSEC_API_PROTO_ESP,
+        )
+        sa_out.add_vpp_config()
+
+        with self.vapi.assert_negative_api_retval():
+            self.vapi.ipsec_tunnel_protect_update(
+                tunnel={
+                    "sw_if_index": sub_if.sw_if_index,
+                    "n_sa_in": 0,
+                    "sa_out": sa_out.id,
+                    "sa_in": [],
+                    "nh": "0.0.0.0",
+                }
+            )
+
+        # the rejected call may not have recorded a protection for the
+        # sub-interface either
+        for entry in self.vapi.ipsec_tunnel_protect_dump(sw_if_index=0xFFFFFFFF):
+            self.assertNotEqual(entry.tun.sw_if_index, sub_if.sw_if_index)
+
+        sub_if.remove_vpp_config()
+        gre_if.admin_down()
         gre_if.remove_vpp_config()
 
     def test_gre6(self):
@@ -1093,6 +1595,22 @@ class TestGRE(VppTestCase):
         # Send in tunnel encapped L2. expect out tunnel encapped L2
         # in both directions
         #
+        tx = self.create_tunnel_stream_l2o4(self.pg0, "2.2.2.2", self.pg0.local_ip4)
+        rx = self.send_and_expect(self.pg0, tx, self.pg0)
+        self.verify_tunneled_l2o4(self.pg0, rx, tx, self.pg0.local_ip4, "2.2.2.3")
+
+        tx = self.create_tunnel_stream_l2o4(self.pg0, "2.2.2.3", self.pg0.local_ip4)
+        rx = self.send_and_expect(self.pg0, tx, self.pg0)
+        self.verify_tunneled_l2o4(self.pg0, rx, tx, self.pg0.local_ip4, "2.2.2.2")
+
+        #
+        # A TEB tunnel is an Ethernet interface, and its MAC address can
+        # be changed. The tunnel's adjacency is a midchain, which has no
+        # MAC address in its rewrite: the traffic is not affected
+        #
+        self.vapi.sw_interface_set_mac_address(gre_if1.sw_if_index, "00:de:ad:be:ef:01")
+        self.vapi.sw_interface_set_mac_address(gre_if2.sw_if_index, "00:de:ad:be:ef:02")
+
         tx = self.create_tunnel_stream_l2o4(self.pg0, "2.2.2.2", self.pg0.local_ip4)
         rx = self.send_and_expect(self.pg0, tx, self.pg0)
         self.verify_tunneled_l2o4(self.pg0, rx, tx, self.pg0.local_ip4, "2.2.2.3")

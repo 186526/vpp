@@ -85,6 +85,21 @@ static char *l2_input_classify_error_strings[] = {
 #undef _
 };
 
+/* An interface past the last slot the set-tables path has grown carries no
+   table: report it as ~0 so the caller skips the table dereference. */
+static_always_inline u32
+l2_input_classify_table_index (l2_input_classify_main_t *cm, u32 type_index, u32 sw_if_index)
+{
+  u32 *table_index_by_sw_if_index;
+
+  table_index_by_sw_if_index = cm->classify_table_index_by_sw_if_index[type_index];
+
+  if (PREDICT_FALSE (sw_if_index >= vec_len (table_index_by_sw_if_index)))
+    return ~0;
+
+  return table_index_by_sw_if_index[sw_if_index];
+}
+
 /**
  * @brief l2 input classifier node.
  * @node l2-input-classify
@@ -213,10 +228,8 @@ VLIB_NODE_FN (l2_input_classify_node) (vlib_main_t * vm,
       type_index1 = (type1 == ETHERNET_TYPE_IP6)
 	? L2_INPUT_CLASSIFY_TABLE_IP6 : type_index1;
 
-      vnet_buffer (b0)->l2_classify.table_index =
-	table_index0 =
-	rt->l2cm->classify_table_index_by_sw_if_index
-	[type_index0][sw_if_index0];
+      vnet_buffer (b0)->l2_classify.table_index = table_index0 =
+	l2_input_classify_table_index (rt->l2cm, type_index0, sw_if_index0);
 
       if (table_index0 != ~0)
 	{
@@ -227,10 +240,8 @@ VLIB_NODE_FN (l2_input_classify_node) (vlib_main_t * vm,
 	  vnet_classify_prefetch_bucket (t0, hash0);
 	}
 
-      vnet_buffer (b1)->l2_classify.table_index =
-	table_index1 =
-	rt->l2cm->classify_table_index_by_sw_if_index
-	[type_index1][sw_if_index1];
+      vnet_buffer (b1)->l2_classify.table_index = table_index1 =
+	l2_input_classify_table_index (rt->l2cm, type_index1, sw_if_index1);
 
       if (table_index1 != ~0)
 	{
@@ -272,9 +283,8 @@ VLIB_NODE_FN (l2_input_classify_node) (vlib_main_t * vm,
       type_index0 = (type0 == ETHERNET_TYPE_IP6)
 	? L2_INPUT_CLASSIFY_TABLE_IP6 : type_index0;
 
-      vnet_buffer (b0)->l2_classify.table_index =
-	table_index0 = rt->l2cm->classify_table_index_by_sw_if_index
-	[type_index0][sw_if_index0];
+      vnet_buffer (b0)->l2_classify.table_index = table_index0 =
+	l2_input_classify_table_index (rt->l2cm, type_index0, sw_if_index0);
 
       if (table_index0 != ~0)
 	{
@@ -525,6 +535,7 @@ vnet_l2_input_classify_set_tables (u32 sw_if_index,
 {
   l2_input_classify_main_t *cm = &l2_input_classify_main;
   vnet_classify_main_t *vcm = cm->vnet_classify_main;
+  u32 **tables_by_type = cm->classify_table_index_by_sw_if_index;
 
   /* Assume that we've validated sw_if_index in the API layer */
 
@@ -540,26 +551,13 @@ vnet_l2_input_classify_set_tables (u32 sw_if_index,
       pool_is_free_index (vcm->tables, other_table_index))
     return VNET_API_ERROR_NO_SUCH_TABLE3;
 
-  vec_validate
-    (cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_IP4],
-     sw_if_index);
+  vec_validate_init_empty (tables_by_type[L2_INPUT_CLASSIFY_TABLE_IP4], sw_if_index, ~0);
+  vec_validate_init_empty (tables_by_type[L2_INPUT_CLASSIFY_TABLE_IP6], sw_if_index, ~0);
+  vec_validate_init_empty (tables_by_type[L2_INPUT_CLASSIFY_TABLE_OTHER], sw_if_index, ~0);
 
-  vec_validate
-    (cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_IP6],
-     sw_if_index);
-
-  vec_validate
-    (cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_OTHER],
-     sw_if_index);
-
-  cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_IP4]
-    [sw_if_index] = ip4_table_index;
-
-  cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_IP6]
-    [sw_if_index] = ip6_table_index;
-
-  cm->classify_table_index_by_sw_if_index[L2_INPUT_CLASSIFY_TABLE_OTHER]
-    [sw_if_index] = other_table_index;
+  tables_by_type[L2_INPUT_CLASSIFY_TABLE_IP4][sw_if_index] = ip4_table_index;
+  tables_by_type[L2_INPUT_CLASSIFY_TABLE_IP6][sw_if_index] = ip6_table_index;
+  tables_by_type[L2_INPUT_CLASSIFY_TABLE_OTHER][sw_if_index] = other_table_index;
 
   return 0;
 }

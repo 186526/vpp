@@ -94,6 +94,12 @@ ssvm_server_init_shm (ssvm_private_t * ssvm)
   sh->heap = clib_mem_create_heap (((u8 *) sh) + page_size,
 				   ssvm->ssvm_size - page_size,
 				   1 /* locked */ , "ssvm server shm");
+  if (sh->heap == 0)
+    {
+      clib_unix_warning ("heap alloc");
+      clib_mem_vm_unmap (sh);
+      return SSVM_API_ERROR_CREATE_FAILURE;
+    }
 
   oldheap = ssvm_push_heap (sh);
   sh->name = format (0, "%s", ssvm->name, 0);
@@ -136,6 +142,8 @@ ssvm_client_init_shm (ssvm_private_t * ssvm)
 	goto map_it;
     }
   clib_warning ("client timeout");
+  if (ssvm_fd >= 0)
+    close (ssvm_fd);
   return SSVM_API_ERROR_CLIENT_TIMEOUT;
 
 map_it:
@@ -197,7 +205,10 @@ ssvm_delete_shm (ssvm_private_t * ssvm)
   vec_free (ssvm->name);
 
   if (ssvm->is_server)
-    clib_mem_vm_unmap (ssvm->sh);
+    {
+      clib_mem_destroy_heap (ssvm->sh->heap);
+      clib_mem_vm_unmap (ssvm->sh);
+    }
   else
     munmap ((void *) ssvm->sh, ssvm->ssvm_size);
 }
@@ -235,6 +246,8 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
   if (log2_page_size == 0)
     {
       clib_unix_warning ("cannot determine page size");
+      close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_CREATE_FAILURE;
     }
 
@@ -243,6 +256,8 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
   if ((ftruncate (memfd->fd, n_pages << log2_page_size)) == -1)
     {
       clib_unix_warning ("memfd ftruncate failure");
+      close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_CREATE_FAILURE;
     }
 
@@ -253,6 +268,7 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
     {
       clib_unix_warning ("memfd map (fd %d)", memfd->fd);
       close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_CREATE_FAILURE;
     }
 
@@ -269,6 +285,14 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
   sh->heap = clib_mem_create_heap (((u8 *) sh) + page_size,
 				   memfd->ssvm_size - page_size,
 				   1 /* locked */ , "ssvm server memfd");
+  if (sh->heap == 0)
+    {
+      clib_unix_warning ("heap alloc");
+      clib_mem_vm_unmap (memfd->sh);
+      close (memfd->fd);
+      memfd->fd = -1;
+      return SSVM_API_ERROR_CREATE_FAILURE;
+    }
   oldheap = ssvm_push_heap (sh);
   sh->name = format (0, "%s", memfd->name, 0);
   ssvm_pop_heap (oldheap);
@@ -283,6 +307,10 @@ ssvm_server_init_memfd (ssvm_private_t * memfd)
  * Subtly different than svm_client_init. The caller needs to acquire
  * a usable file descriptor for the memfd segment e.g. via
  * vppinfra/socket.c:default_socket_recvmsg
+ *
+ * Ownership of memfd->fd passes to this function: it closes the descriptor
+ * and sets memfd->fd to -1 if the attach fails, and ssvm_delete_memfd closes
+ * it otherwise. The caller must not close it after calling this.
  */
 int
 ssvm_client_init_memfd (ssvm_private_t * memfd)
@@ -297,6 +325,8 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
   if (!page_size)
     {
       clib_unix_warning ("page size unknown");
+      close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -310,6 +340,7 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
     {
       clib_unix_warning ("client research mmap (fd %d)", memfd->fd);
       close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -331,6 +362,7 @@ ssvm_client_init_memfd (ssvm_private_t * memfd)
     {
       clib_unix_warning ("client final mmap");
       close (memfd->fd);
+      memfd->fd = -1;
       return SSVM_API_ERROR_MMAP;
     }
 
@@ -344,7 +376,10 @@ ssvm_delete_memfd (ssvm_private_t * memfd)
 {
   vec_free (memfd->name);
   if (memfd->is_server)
-    clib_mem_vm_unmap (memfd->sh);
+    {
+      clib_mem_destroy_heap (memfd->sh->heap);
+      clib_mem_vm_unmap (memfd->sh);
+    }
   else
     munmap (memfd->sh, memfd->ssvm_size);
   close (memfd->fd);
@@ -384,7 +419,8 @@ ssvm_server_init_private (ssvm_private_t * ssvm)
   if (heap == 0)
     {
       clib_unix_warning ("heap alloc");
-      return -1;
+      clib_mem_vm_unmap (sh);
+      return SSVM_API_ERROR_CREATE_FAILURE;
     }
 
   rnd_size = clib_mem_get_heap_free_space (heap);

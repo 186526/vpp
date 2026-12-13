@@ -5,14 +5,21 @@
 
 #include <vnet/classify/vnet_classify.h>
 #include <vnet/classify/in_out_acl.h>
+#include <vnet/classify/policer_classify.h>
+#include <vnet/classify/flow_classify.h>
 #include <vnet/ip/ip.h>
 #include <vnet/api_errno.h>	/* for API error numbers */
 #include <vnet/l2/l2_classify.h>	/* for L2_INPUT_CLASSIFY_NEXT_xxx */
+#include <vnet/l2/l2_rw.h>
+#include <vnet/dpo/classify_dpo.h>
+#include <vnet/ipfix-export/flow_report.h>
+#include <vnet/ipfix-export/flow_report_classify.h>
 #include <vnet/fib/fib_table.h>
 #include <vppinfra/lock.h>
+#include <vppinfra/bitmap.h>
 #include <vnet/classify/trace_classify.h>
-
-
+#include <vppinfra/hash.h>
+#include <vppinfra/format.h>
 
 /**
  * @file
@@ -138,7 +145,6 @@ vnet_classify_new_table (vnet_classify_main_t *cm, const u8 *mask,
   t->match_n_vectors = match_n_vectors;
   t->skip_n_vectors = skip_n_vectors;
   t->entries_per_page = 2;
-  t->load_mask = pow2_mask (match_n_vectors * 2);
 
   t->mheap = clib_mem_create_heap (0, memory_size, 1 /* locked */ ,
 				   "classify");
@@ -147,9 +153,269 @@ vnet_classify_new_table (vnet_classify_main_t *cm, const u8 *mask,
   oldheap = clib_mem_set_heap (t->mheap);
 
   clib_spinlock_init (&t->writer_lock);
+
+  /*
+   * The dataplane inserts sessions and must not grow a vector while it
+   * holds a packet: growing one allocates from the table heap with a
+   * fail-fast allocator.  Size the vectors the insert path touches here,
+   * where the table heap is still empty.
+   *
+   * freelists is indexed by the page number, so cover the largest page
+   * the heap can hold plus the two levels a resplit can add.
+   */
+  {
+    u32 entry_bytes = sizeof (vnet_classify_entry_t) + match_n_vectors * sizeof (u32x4);
+    u32 max_entries = memory_size / entry_bytes;
+    u32 max_pages = max_entries / t->entries_per_page;
+    u32 max_log2_pages = max_pages ? max_log2 (max_pages) : 0;
+
+    vec_validate (t->working_copies, vlib_get_n_threads () - 1);
+    vec_validate (t->working_copy_lengths, vlib_get_n_threads () - 1);
+    vec_validate (t->freelists, max_log2_pages + 2);
+  }
+
   clib_mem_set_heap (oldheap);
   return (t);
 }
+
+static int
+vnet_classify_index_vector_holds (u32 *indices, u32 table_index)
+{
+  u32 i;
+
+  /* A vector only stores indices; the slot values are never dereferenced,
+     and unset slots hold ~0, which no live table index can equal. */
+  if (table_index == ~0)
+    return 0;
+
+  for (i = 0; i < vec_len (indices); i++)
+    if (indices[i] == table_index)
+      return 1;
+
+  return 0;
+}
+
+static int
+vnet_classify_index_vectors_hold (u32 **indices_by_type, u32 n_types, u32 table_index)
+{
+  u32 ti;
+
+  for (ti = 0; ti < n_types; ti++)
+    if (vnet_classify_index_vector_holds (indices_by_type[ti], table_index))
+      return 1;
+
+  return 0;
+}
+
+/*
+ * The l2 rewrite node follows its table on every packet and checks neither
+ * the ~0 sentinel nor the pool state.  l2_rw_get_config initializes a slot
+ * when it creates it, but vec_validate leaves the slots below a skipped
+ * index untouched, so the bitmap, not the slot value, says whether the
+ * entry was ever initialized.
+ */
+static int
+vnet_classify_l2_rw_holds (u32 table_index)
+{
+  l2_rw_main_t *rwm = &l2_rw_main;
+  uword sw_if_index;
+
+  if (!rwm->configs_bitmap)
+    return 0;
+
+  for (sw_if_index = 0; sw_if_index < vec_len (rwm->configs); sw_if_index++)
+    {
+      if (!clib_bitmap_get (rwm->configs_bitmap, sw_if_index))
+	continue;
+      if (rwm->configs[sw_if_index].table_index == table_index)
+	return 1;
+    }
+
+  return 0;
+}
+
+/*
+ * A flow report names a classify table and dereferences it when it sends
+ * a report, outside the packet path.  ipfix_classify_delete_table clears
+ * the slot, so a bound report is the only state this scan can see.
+ */
+static int
+vnet_classify_ipfix_report_holds (u32 table_index)
+{
+  flow_report_classify_main_t *fcm = &flow_report_classify_main;
+  uword i;
+
+  for (i = 0; i < vec_len (fcm->tables); i++)
+    if (fcm->tables[i].classify_table_index == table_index)
+      return 1;
+
+  return 0;
+}
+
+/*
+ * The dataplane reaches a table through a per-interface binding vector, a
+ * classify DPO, or another table's next_table_index.  A table that any of
+ * them still names must not be freed: the holder would dereference a freed
+ * pool element on the next packet.
+ *
+ * Besides the bindings this module owns, table indices are held by the L2
+ * input, output and rewrite nodes, by the ip4/ip6 lookup main and its
+ * classify DPOs, and by the ipfix classify flow reports.  Those modules
+ * create and clear the bindings themselves; this function only reads their
+ * state.
+ */
+static int
+vnet_classify_table_is_bound (vnet_classify_main_t *cm, u32 table_index)
+{
+  in_out_acl_main_t *am = &in_out_acl_main;
+  policer_classify_main_t *pcm = &policer_classify_main;
+  flow_classify_main_t *fcm = &flow_classify_main;
+  l2_input_classify_main_t *l2im = &l2_input_classify_main;
+  l2_output_classify_main_t *l2om = &l2_output_classify_main;
+  classify_dpo_t *cd;
+  u32 group;
+  uword i;
+
+  if (vlib_global_main.trace_filter.classify_table_index == table_index)
+    return 1;
+
+  if (vnet_classify_index_vector_holds (cm->classify_table_index_by_sw_if_index, table_index))
+    return 1;
+
+  for (group = 0; group < IN_OUT_ACL_N_TABLE_GROUPS; group++)
+    if (vnet_classify_index_vectors_hold (
+	  am->classify_table_index_by_sw_if_index[group],
+	  ARRAY_LEN (am->classify_table_index_by_sw_if_index[group]), table_index))
+      return 1;
+
+  if (vnet_classify_index_vectors_hold (pcm->classify_table_index_by_sw_if_index,
+					ARRAY_LEN (pcm->classify_table_index_by_sw_if_index),
+					table_index))
+    return 1;
+
+  if (vnet_classify_index_vectors_hold (fcm->classify_table_index_by_sw_if_index,
+					ARRAY_LEN (fcm->classify_table_index_by_sw_if_index),
+					table_index))
+    return 1;
+
+  if (vnet_classify_index_vectors_hold (l2im->classify_table_index_by_sw_if_index,
+					ARRAY_LEN (l2im->classify_table_index_by_sw_if_index),
+					table_index))
+    return 1;
+
+  if (vnet_classify_index_vectors_hold (l2om->classify_table_index_by_sw_if_index,
+					ARRAY_LEN (l2om->classify_table_index_by_sw_if_index),
+					table_index))
+    return 1;
+
+  if (vnet_classify_index_vector_holds (ip4_main.lookup_main.classify_table_index_by_sw_if_index,
+					table_index))
+    return 1;
+
+  if (vnet_classify_index_vector_holds (ip6_main.lookup_main.classify_table_index_by_sw_if_index,
+					table_index))
+    return 1;
+
+  if (vnet_classify_l2_rw_holds (table_index))
+    return 1;
+
+  if (vnet_classify_ipfix_report_holds (table_index))
+    return 1;
+
+  /* A live classify DPO is a FIB entry the ip_classify node follows. */
+  pool_foreach_index (i, classify_dpo_pool)
+    {
+      cd = pool_elt_at_index (classify_dpo_pool, i);
+      if (cd->cd_table_index == table_index)
+	return 1;
+    }
+
+  return 0;
+}
+
+/*
+ * Report whether deleting table_index would leave a reference to a freed
+ * table.  A delete frees the table itself and, with del_chain, every table
+ * chained after it, so each of them is checked.  The predecessor of a chain
+ * member is exempt because it is part of the same delete.
+ *
+ * A chain visits each table at most once, so it cannot be longer than the
+ * table pool; walking further means the chain loops, which is itself a
+ * reason to refuse the delete.
+ */
+static int
+vnet_classify_table_in_use (vnet_classify_main_t *cm, u32 table_index, int del_chain)
+{
+  vnet_classify_table_t *t;
+  u32 member = table_index;
+  u32 previous = ~0;
+  u32 depth;
+  uword referrer;
+
+  for (depth = 0; member != ~0; depth++)
+    {
+      if (depth >= vec_len (cm->tables))
+	return 1;
+
+      if (pool_is_free_index (cm->tables, member))
+	break;
+
+      if (vnet_classify_table_is_bound (cm, member))
+	return 1;
+
+      pool_foreach_index (referrer, cm->tables)
+	{
+	  t = pool_elt_at_index (cm->tables, referrer);
+	  if (t->next_table_index == member && referrer != previous)
+	    return 1;
+	}
+
+      if (!del_chain)
+	break;
+
+      t = pool_elt_at_index (cm->tables, member);
+      previous = member;
+      member = t->next_table_index;
+    }
+
+  return 0;
+}
+
+/*
+ * A next_table_index names either a live table or the end of the chain.  It
+ * may not name a free table, and it may not close a loop: the dataplane
+ * chain walks could never leave one.
+ */
+static int
+vnet_classify_next_table_index_is_valid (vnet_classify_main_t *cm, u32 table_index,
+					 u32 next_table_index)
+{
+  vnet_classify_table_t *t;
+  u32 index;
+  u32 depth;
+
+  if (next_table_index == ~0)
+    return 1;
+
+  for (index = next_table_index, depth = 0; index != ~0; depth++)
+    {
+      if (depth >= vec_len (cm->tables))
+	return 0;
+
+      if (index == table_index)
+	return 0;
+
+      if (pool_is_free_index (cm->tables, index))
+	return 0;
+
+      t = pool_elt_at_index (cm->tables, index);
+      index = t->next_table_index;
+    }
+
+  return 1;
+}
+
+static void vnet_classify_release_table_entries (vnet_classify_table_t *t);
 
 void
 vnet_classify_delete_table_index (vnet_classify_main_t * cm,
@@ -166,6 +432,7 @@ vnet_classify_delete_table_index (vnet_classify_main_t * cm,
     /* Recursively delete the entire chain */
     vnet_classify_delete_table_index (cm, t->next_table_index, del_chain);
 
+  vnet_classify_release_table_entries (t);
   vec_free (t->buckets);
   clib_mem_destroy_heap (t->mheap);
   pool_put (cm->tables, t);
@@ -179,25 +446,30 @@ vnet_classify_entry_alloc (vnet_classify_table_t * t, u32 log2_pages)
   void *oldheap;
 
   CLIB_SPINLOCK_ASSERT_LOCKED (&t->writer_lock);
+
+  /* The freelist vector is sized at table creation to the largest page
+     the table heap can hold; anything beyond that cannot be allocated. */
+  if (log2_pages >= vec_len (t->freelists))
+    return 0;
+
   required_length =
     (sizeof (vnet_classify_entry_t) + (t->match_n_vectors * sizeof (u32x4)))
     * t->entries_per_page * (1 << log2_pages);
 
-  if (log2_pages >= vec_len (t->freelists) || t->freelists[log2_pages] == 0)
+  if (t->freelists[log2_pages] == 0)
     {
       oldheap = clib_mem_set_heap (t->mheap);
 
-      vec_validate (t->freelists, log2_pages);
-
-      rv = clib_mem_alloc_aligned (required_length, CLIB_CACHE_LINE_BYTES);
+      rv = clib_mem_alloc_aligned_or_null (required_length, CLIB_CACHE_LINE_BYTES);
       clib_mem_set_heap (oldheap);
-      goto initialize;
+      if (PREDICT_FALSE (rv == 0))
+	return 0;
     }
-  rv = t->freelists[log2_pages];
-  t->freelists[log2_pages] = rv->next_free;
-
-initialize:
-  ASSERT (rv);
+  else
+    {
+      rv = t->freelists[log2_pages];
+      t->freelists[log2_pages] = rv->next_free;
+    }
 
   clib_memset (rv, 0xff, required_length);
   return rv;
@@ -215,13 +487,13 @@ vnet_classify_entry_free (vnet_classify_table_t * t,
   t->freelists[log2_pages] = v;
 }
 
-static inline void make_working_copy
-  (vnet_classify_table_t * t, vnet_classify_bucket_t * b)
+static inline int
+make_working_copy (vnet_classify_table_t *t, vnet_classify_bucket_t *b)
 {
   vnet_classify_entry_t *v;
   vnet_classify_bucket_t working_bucket __attribute__ ((aligned (8)));
   void *oldheap;
-  vnet_classify_entry_t *working_copy;
+  vnet_classify_entry_t *working_copy, *new_working_copy;
   clib_thread_index_t thread_index = vlib_get_thread_index ();
   int working_copy_length, required_length;
 
@@ -250,10 +522,15 @@ static inline void make_working_copy
 
   if (required_length > working_copy_length)
     {
+      new_working_copy = clib_mem_alloc_aligned_or_null (required_length, CLIB_CACHE_LINE_BYTES);
+      if (PREDICT_FALSE (new_working_copy == 0))
+	{
+	  clib_mem_set_heap (oldheap);
+	  return -1;
+	}
       if (working_copy)
 	clib_mem_free (working_copy);
-      working_copy =
-	clib_mem_alloc_aligned (required_length, CLIB_CACHE_LINE_BYTES);
+      working_copy = new_working_copy;
       t->working_copies[thread_index] = working_copy;
     }
 
@@ -268,17 +545,23 @@ static inline void make_working_copy
   CLIB_MEMORY_BARRIER ();
   b->as_u64 = working_bucket.as_u64;
   t->working_copies[thread_index] = working_copy;
+  return 0;
 }
 
 static vnet_classify_entry_t *
-split_and_rehash (vnet_classify_table_t * t,
-		  vnet_classify_entry_t * old_values, u32 old_log2_pages,
-		  u32 new_log2_pages)
+split_and_rehash (vnet_classify_table_t *t, vnet_classify_entry_t *old_values, u32 old_log2_pages,
+		  u32 new_log2_pages, int *alloc_failed)
 {
   vnet_classify_entry_t *new_values, *v, *new_v;
   int i, j, length_in_entries;
 
+  *alloc_failed = 0;
   new_values = vnet_classify_entry_alloc (t, new_log2_pages);
+  if (PREDICT_FALSE (new_values == 0))
+    {
+      *alloc_failed = 1;
+      return 0;
+    }
   length_in_entries = (1 << old_log2_pages) * t->entries_per_page;
 
   for (i = 0; i < length_in_entries; i++)
@@ -322,14 +605,19 @@ split_and_rehash (vnet_classify_table_t * t,
 }
 
 static vnet_classify_entry_t *
-split_and_rehash_linear (vnet_classify_table_t * t,
-			 vnet_classify_entry_t * old_values,
-			 u32 old_log2_pages, u32 new_log2_pages)
+split_and_rehash_linear (vnet_classify_table_t *t, vnet_classify_entry_t *old_values,
+			 u32 old_log2_pages, u32 new_log2_pages, int *alloc_failed)
 {
   vnet_classify_entry_t *new_values, *v, *new_v;
   int i, j, new_length_in_entries, old_length_in_entries;
 
+  *alloc_failed = 0;
   new_values = vnet_classify_entry_alloc (t, new_log2_pages);
+  if (PREDICT_FALSE (new_values == 0))
+    {
+      *alloc_failed = 1;
+      return 0;
+    }
   new_length_in_entries = (1 << new_log2_pages) * t->entries_per_page;
   old_length_in_entries = (1 << old_log2_pages) * t->entries_per_page;
 
@@ -381,6 +669,7 @@ vnet_classify_entry_claim_resource (vnet_classify_entry_t * e)
     case CLASSIFY_ACTION_SET_IP6_FIB_INDEX:
       fib_table_lock (e->metadata, FIB_PROTOCOL_IP6, FIB_SOURCE_CLASSIFY);
       break;
+    case CLASSIFY_ACTION_MARK_FLOW:
     case CLASSIFY_ACTION_SET_METADATA:
     case CLASSIFY_ACTION_NONE:
       break;
@@ -398,9 +687,42 @@ vnet_classify_entry_release_resource (vnet_classify_entry_t * e)
     case CLASSIFY_ACTION_SET_IP6_FIB_INDEX:
       fib_table_unlock (e->metadata, FIB_PROTOCOL_IP6, FIB_SOURCE_CLASSIFY);
       break;
+    case CLASSIFY_ACTION_MARK_FLOW:
     case CLASSIFY_ACTION_SET_METADATA:
     case CLASSIFY_ACTION_NONE:
       break;
+    }
+}
+
+/*
+ * Unlock the fib tables the busy entries of a table hold.  Called before the
+ * table's bucket vector and heap go away, where no lookup can be running: an
+ * entry whose action takes no lock is a no-op here, so every entry that
+ * claimed a lock, and only those, gives it back.
+ */
+static void
+vnet_classify_release_table_entries (vnet_classify_table_t *t)
+{
+  vnet_classify_entry_t *v, *save_v;
+  vnet_classify_bucket_t *b;
+  u32 i, j, k;
+
+  for (i = 0; i < t->nbuckets; i++)
+    {
+      b = &t->buckets[i];
+      if (b->offset == 0)
+	continue;
+
+      save_v = vnet_classify_get_entry (t, b->offset);
+      for (j = 0; j < (1 << b->log2_pages); j++)
+	{
+	  for (k = 0; k < t->entries_per_page; k++)
+	    {
+	      v = vnet_classify_entry_at_index (t, save_v, j * t->entries_per_page + k);
+	      if (vnet_classify_entry_is_busy (v))
+		vnet_classify_entry_release_resource (v);
+	    }
+	}
     }
 }
 
@@ -421,6 +743,7 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
   u8 *key_minus_skip;
   int resplit_once = 0;
   int mark_bucket_linear;
+  int alloc_failed = 0;
 
   ASSERT ((add_v->flags & VNET_CLASSIFY_ENTRY_FREE) == 0);
 
@@ -446,6 +769,11 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 	}
 
       v = vnet_classify_entry_alloc (t, 0 /* new_log2_pages */ );
+      if (PREDICT_FALSE (v == 0))
+	{
+	  rv = -1;
+	  goto unlock;
+	}
       clib_memcpy_fast (v, add_v, sizeof (vnet_classify_entry_t) +
 			t->match_n_vectors * sizeof (u32x4));
       v->flags &= ~(VNET_CLASSIFY_ENTRY_FREE);
@@ -460,7 +788,11 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
       goto unlock;
     }
 
-  make_working_copy (t, b);
+  if (PREDICT_FALSE (make_working_copy (t, b) != 0))
+    {
+      rv = -1;
+      goto unlock;
+    }
 
   save_v = vnet_classify_get_entry (t, t->saved_bucket.offset);
   value_index = hash & ((1 << t->saved_bucket.log2_pages) - 1);
@@ -485,6 +817,12 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 	  if (!memcmp
 	      (v->key, add_v->key, t->match_n_vectors * sizeof (u32x4)))
 	    {
+	      /*
+	       * The entry keeps its place but takes the new action and
+	       * metadata, so hand back what the old ones held before the
+	       * copy overwrites them.
+	       */
+	      vnet_classify_entry_release_resource (v);
 	      clib_memcpy_fast (v, add_v, sizeof (vnet_classify_entry_t) +
 				t->match_n_vectors * sizeof (u32x4));
 	      v->flags &= ~(VNET_CLASSIFY_ENTRY_FREE);
@@ -549,7 +887,9 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 
   mark_bucket_linear = 0;
 
-  new_v = split_and_rehash (t, working_copy, old_log2_pages, new_log2_pages);
+  new_v = split_and_rehash (t, working_copy, old_log2_pages, new_log2_pages, &alloc_failed);
+  if (PREDICT_FALSE (alloc_failed))
+    goto table_full;
 
   if (new_v == 0)
     {
@@ -557,8 +897,9 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
       resplit_once = 1;
       new_log2_pages++;
 
-      new_v = split_and_rehash (t, working_copy, old_log2_pages,
-				new_log2_pages);
+      new_v = split_and_rehash (t, working_copy, old_log2_pages, new_log2_pages, &alloc_failed);
+      if (PREDICT_FALSE (alloc_failed))
+	goto table_full;
       if (new_v == 0)
 	{
 	mark_linear:
@@ -566,8 +907,10 @@ vnet_classify_add_del (vnet_classify_table_t *t, vnet_classify_entry_t *add_v,
 
 	linear_resplit:
 	  /* pinned collisions, use linear search */
-	  new_v = split_and_rehash_linear (t, working_copy, old_log2_pages,
-					   new_log2_pages);
+	  new_v = split_and_rehash_linear (t, working_copy, old_log2_pages, new_log2_pages,
+					   &alloc_failed);
+	  if (PREDICT_FALSE (alloc_failed))
+	    goto table_full;
 	  /* A new linear-search bucket? */
 	  if (!t->saved_bucket.linear_search)
 	    t->linear_buckets++;
@@ -624,6 +967,11 @@ expand_ok:
   t->active_elements++;
   v = vnet_classify_get_entry (t, t->saved_bucket.offset);
   vnet_classify_entry_free (t, v, old_log2_pages);
+  goto unlock;
+
+table_full:
+  rv = -1;
+  b->as_u64 = t->saved_bucket.as_u64;
 
 unlock:
   clib_spinlock_unlock (&t->writer_lock);
@@ -751,16 +1099,34 @@ vnet_classify_add_del_table (vnet_classify_main_t *cm, const u8 *mask,
 	  if (nbuckets == 0)
 	    return VNET_API_ERROR_INVALID_VALUE;
 
-	  if (match < 1 || match > 5)
+	  if (match < 1 || match > VNET_CLASSIFY_MAX_N_VECTORS)
+	    return VNET_API_ERROR_INVALID_VALUE;
+
+	  /* The dataplane reads the key at skip_n_vectors * 16 bytes into
+	     the packet and the mask holds only the match vectors, so the key
+	     itself may not start past them.  A key that reaches further out
+	     than the mask still holds the sessions programmed at a smaller
+	     skip, each at most VNET_CLASSIFY_MAX_N_VECTORS all told, which
+	     is where skip plus match is bounded.  A table like that takes
+	     the sessions it was created for, so nothing is warned about. */
+	  if (skip > VNET_CLASSIFY_MAX_N_VECTORS)
 	    return VNET_API_ERROR_INVALID_VALUE;
 
 	  t = vnet_classify_new_table (cm, mask, nbuckets, memory_size,
 				       skip, match);
+	  *table_index = t - cm->tables;
+
+	  if (!vnet_classify_next_table_index_is_valid (cm, *table_index, next_table_index))
+	    {
+	      vnet_classify_delete_table_index (cm, *table_index, 0);
+	      *table_index = ~0;
+	      return VNET_API_ERROR_INVALID_VALUE;
+	    }
+
 	  t->next_table_index = next_table_index;
 	  t->miss_next_index = miss_next_index;
 	  t->current_data_flag = current_data_flag;
 	  t->current_data_offset = current_data_offset;
-	  *table_index = t - cm->tables;
 	}
       else			/* update */
 	{
@@ -768,11 +1134,18 @@ vnet_classify_add_del_table (vnet_classify_main_t *cm, const u8 *mask,
 	  if (pool_is_free_index (cm->tables, *table_index))
 	    return VNET_API_ERROR_CLASSIFY_TABLE_NOT_FOUND;
 
+	  if (!vnet_classify_next_table_index_is_valid (cm, *table_index, next_table_index))
+	    return VNET_API_ERROR_INVALID_VALUE;
+
 	  t = pool_elt_at_index (cm->tables, *table_index);
 	  t->next_table_index = next_table_index;
 	}
       return 0;
     }
+
+  if (!pool_is_free_index (cm->tables, *table_index) &&
+      vnet_classify_table_in_use (cm, *table_index, del_chain))
+    return VNET_API_ERROR_RSRC_IN_USE;
 
   vnet_classify_delete_table_index (cm, *table_index, del_chain);
   return 0;
@@ -1685,15 +2058,32 @@ u32
 classify_sort_table_chain (vnet_classify_main_t * cm, u32 table_index)
 {
   /*
-   * Form a vector of all classifier tables in this chain.
+   * Form a vector of all classifier tables in this chain. The walk is
+   * bounded by the table pool and stops at an index the pool no longer
+   * holds, so a corrupt chain cannot loop here or dereference freed
+   * memory. Relinking the collected prefix also cuts such a chain short.
    */
   u32 *tables = 0;
   vnet_classify_table_t *t;
   u32 cti;
-  for (cti = table_index; cti != ~0; cti = t->next_table_index)
+  u32 depth;
+
+  for (cti = table_index, depth = 0; cti != ~0; depth++)
     {
+      if (depth >= vec_len (cm->tables))
+	break;
+      if (pool_is_free_index (cm->tables, cti))
+	break;
+
       vec_add1 (tables, cti);
       t = pool_elt_at_index (cm->tables, cti);
+      cti = t->next_table_index;
+    }
+
+  if (vec_len (tables) == 0)
+    {
+      vec_free (tables);
+      return table_index;
     }
 
   /*
@@ -1743,7 +2133,15 @@ classify_set_trace_chain (vnet_classify_main_t * cm, u32 table_index)
       u32 old_table_index;
 
       old_table_index = vlib_global_main.trace_filter.classify_table_index;
-      vnet_classify_delete_table_index (cm, old_table_index, 1);
+
+      /*
+       * Drop this reference before asking whether the chain is still in
+       * use: another binding may name the same table.
+       */
+      vlib_global_main.trace_filter.classify_table_index = ~0;
+
+      if (!vnet_classify_table_in_use (cm, old_table_index, 1))
+	vnet_classify_delete_table_index (cm, old_table_index, 1);
     }
 
   vlib_global_main.trace_filter.classify_table_index = table_index;
@@ -1767,34 +2165,32 @@ classify_set_pcap_chain (vnet_classify_main_t * cm,
 			 u32 sw_if_index, u32 table_index)
 {
   vnet_main_t *vnm = vnet_get_main ();
+  u32 old_table_index = ~0;
 
   if (sw_if_index != ~0 && table_index != ~0)
     vec_validate_init_empty (cm->classify_table_index_by_sw_if_index,
 			     sw_if_index, ~0);
 
-  if (table_index == ~0)
-    {
-      u32 old_table_index = ~0;
-
-      if (sw_if_index < vec_len (cm->classify_table_index_by_sw_if_index))
-	old_table_index =
-	  cm->classify_table_index_by_sw_if_index[sw_if_index];
-
-      vnet_classify_delete_table_index (cm, old_table_index, 1);
-    }
-
   /*
-   * Put the table index where device drivers can find them.
-   * This table index will be either a valid table or a ~0 to clear it.
+   * Put the table index where device drivers can find them.  This happens
+   * before the old chain is deleted, so that no packet finds a freed table
+   * there.  This table index will be either a valid table or a ~0 to clear
+   * it.
    */
   if (vec_len (cm->classify_table_index_by_sw_if_index) > sw_if_index)
-    cm->classify_table_index_by_sw_if_index[sw_if_index] = table_index;
+    {
+      old_table_index = cm->classify_table_index_by_sw_if_index[sw_if_index];
+      cm->classify_table_index_by_sw_if_index[sw_if_index] = table_index;
+    }
   if (sw_if_index > 0)
     {
       vnet_hw_interface_t *hi;
       hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
       hi->trace_classify_table_index = table_index;
     }
+
+  if (table_index == ~0 && !vnet_classify_table_in_use (cm, old_table_index, 1))
+    vnet_classify_delete_table_index (cm, old_table_index, 1);
 }
 
 
@@ -2019,21 +2415,9 @@ classify_filter_command_fn (vlib_main_t * vm,
 
   vec_free (match_vector);
 
-  return 0;
-}
+  if (rv)
+    return clib_error_return (0, "vnet_classify_add_del_session returned %d", rv);
 
-/** Enable / disable packet trace filter */
-int
-vlib_enable_disable_pkt_trace_filter (int enable)
-{
-  if (enable)
-    {
-      vlib_global_main.trace_filter.trace_filter_enable = 1;
-    }
-  else
-    {
-      vlib_global_main.trace_filter.trace_filter_enable = 0;
-    }
   return 0;
 }
 
@@ -2767,8 +3151,14 @@ vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
 			       u32 metadata, int is_add)
 {
   vnet_classify_table_t *t;
-  vnet_classify_entry_5_t _max_e __attribute__ ((aligned (16)));
+  /* The work area: the entry and the key vectors the add copies out of,
+     which the hash and the key compares read, plus the slack in front of
+     the entry for its alignment and one vector past the match vectors that
+     no read reaches, margin held for the assertion below */
+  u8 _entry[sizeof (vnet_classify_entry_t) + (VNET_CLASSIFY_MAX_N_VECTORS + 3) * sizeof (u32x4)];
   vnet_classify_entry_t *e;
+  uword e_offset, key_offset;
+  u32 n_vectors;
   int i, rv;
 
   if (pool_is_free_index (cm->tables, table_index))
@@ -2776,7 +3166,35 @@ vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
 
   t = pool_elt_at_index (cm->tables, table_index);
 
-  e = (vnet_classify_entry_t *) & _max_e;
+  /* An entry is match_n_vectors long.  Its hash starts skip_n_vectors
+     before that, so a skipped vector past the end of the entry would be
+     hashed from whatever lies next to this buffer, and the session could
+     never be found; refuse to add it instead.  The buffer is sized for the
+     limit this checks, so this is also what bounds the reads below. */
+  if (!VNET_CLASSIFY_SKIP_MATCH_FIT (t->skip_n_vectors, t->match_n_vectors))
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  n_vectors = t->skip_n_vectors + t->match_n_vectors;
+
+  clib_memset (_entry, 0, sizeof (_entry));
+
+  /* The key has to sit on a vector boundary, as the entries the table
+     allocates are.  Start the entry one vector into the buffer so there is
+     room ahead of the key, then move it on until the key, a fixed distance
+     along it, lands on a boundary.  The reads from here reach the key plus
+     the match vectors; the vector this leaves behind them is margin for the
+     assertion below, not for a read. */
+  e_offset = sizeof (u32x4);
+  key_offset =
+    ((uword) _entry + e_offset + offsetof (vnet_classify_entry_t, key)) & (sizeof (u32x4) - 1);
+  e_offset += (sizeof (u32x4) - key_offset) & (sizeof (u32x4) - 1);
+  e = (vnet_classify_entry_t *) (_entry + e_offset);
+
+  ASSERT (sizeof (_entry) - e_offset >=
+	  sizeof (vnet_classify_entry_t) + (n_vectors + 1) * sizeof (u32x4));
+  ASSERT (e_offset >= sizeof (u32x4));
+  ASSERT (((uword) e + offsetof (vnet_classify_entry_t, key)) % sizeof (u32x4) == 0);
+
   e->next_index = hit_next_index;
   e->opaque_index = opaque_index;
   e->advance = advance;
@@ -2797,6 +3215,9 @@ vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
   else
     e->metadata = 0;
 
+  if (action == CLASSIFY_ACTION_MARK_FLOW && is_add)
+    e->metadata = metadata;
+
   /* Copy key data, honoring skip_n_vectors */
   clib_memcpy_fast (&e->key, match + t->skip_n_vectors * sizeof (u32x4),
 		    t->match_n_vectors * sizeof (u32x4));
@@ -2809,6 +3230,8 @@ vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
 
   vnet_classify_entry_release_resource (e);
 
+  /* Only the add or delete itself failing means no such entry; the check
+     above has already returned its own code */
   if (rv)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
   return 0;
@@ -2828,6 +3251,7 @@ classify_session_command_fn (vlib_main_t * vm,
   i32 advance = 0;
   u32 action = 0;
   u32 metadata = 0;
+  u8 *flow_name = 0;
   int i, rv;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
@@ -2868,6 +3292,8 @@ classify_session_command_fn (vlib_main_t * vm,
 	action = 2;
       else if (unformat (input, "action set-sr-policy-index %d", &metadata))
 	action = 3;
+      else if (unformat (input, "action mark-flow %s", &flow_name))
+	action = CLASSIFY_ACTION_MARK_FLOW;
       else
 	{
 	  /* Try registered opaque-index unformat fns */
@@ -2889,6 +3315,18 @@ classify_session_command_fn (vlib_main_t * vm,
   if (is_add && match == 0)
     return clib_error_return (0, "Match value required");
 
+  if (action == CLASSIFY_ACTION_MARK_FLOW && is_add)
+    {
+      if (!flow_name)
+	return clib_error_return (0, "Flow name required for mark-flow action");
+
+      uword *value = hash_get_mem (vnet_tm_flow_name_to_id_hash, flow_name);
+      if (!value)
+	return clib_error_return (0, "Invalid flow name: %s", flow_name);
+
+      metadata = (u32) (*value);
+    }
+
   rv = vnet_classify_add_del_session (cm, table_index, match,
 				      hit_next_index,
 				      opaque_index, advance,
@@ -2909,13 +3347,13 @@ classify_session_command_fn (vlib_main_t * vm,
 }
 
 VLIB_CLI_COMMAND (classify_session_command, static) = {
-    .path = "classify session",
-    .short_help =
-    "classify session [hit-next|l2-input-hit-next|l2-output-hit-next|"
-    "acl-hit-next <next_index>|policer-hit-next <policer_name>]"
-    "\n table-index <nn> match [hex] [l2] [l3 ip4] [opaque-index <index>]"
-    "\n [action set-ip4-fib-id|set-ip6-fib-id|set-sr-policy-index <n>] [del]",
-    .function = classify_session_command_fn,
+  .path = "classify session",
+  .short_help = "classify session [hit-next|l2-input-hit-next|l2-output-hit-next|"
+		"acl-hit-next <next_index>|policer-hit-next <policer_name>]"
+		"\n table-index <nn> match [hex] [l2] [l3 ip4] [opaque-index <index>]"
+		"\n [action set-ip4-fib-id|set-ip6-fib-id|set-sr-policy-index <n>|"
+		"mark-flow <flow_name>] [del]",
+  .function = classify_session_command_fn,
 };
 
 static uword

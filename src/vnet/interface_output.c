@@ -577,12 +577,6 @@ VLIB_NODE_FN (vnet_interface_output_node)
   if (!(si->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) ||
       !(hi->flags & VNET_HW_INTERFACE_FLAG_LINK_UP))
     {
-      vlib_simple_counter_main_t *cm;
-
-      cm = vec_elt_at_index (vnm->interface_main.sw_if_counters,
-			     VNET_INTERFACE_COUNTER_TX_ERROR);
-      vlib_increment_simple_counter (cm, ti, sw_if_index, n_buffers);
-
       return vlib_error_drop_buffers (
 	vm, node, from,
 	/* buffer stride */ 1, n_buffers, VNET_INTERFACE_OUTPUT_NEXT_DROP,
@@ -1050,10 +1044,15 @@ interface_drop_punt (vlib_main_t * vm,
 	  (cm, thread_index, sw_if0->sup_sw_if_index, count);
     }
 
-  vnet_interface_main_t *im = &vnm->interface_main;
-  u8 arc_index = im->drop_feature_arc_index;
   u32 nextAll = 0;
-  vnet_feature_arc_start (arc_index, sw_if_index[0], &nextAll, bufs[0]);
+
+  if (disposition == VNET_ERROR_DISPOSITION_DROP)
+    {
+      vnet_interface_main_t *im = &vnm->interface_main;
+      u8 arc_index = im->drop_feature_arc_index;
+      vnet_feature_arc_start (arc_index, sw_if_index[0], &nextAll, bufs[0]);
+    }
+
   vlib_buffer_enqueue_to_single_next (vm, node, from, nextAll,
 				      frame->n_vectors);
 

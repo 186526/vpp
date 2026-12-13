@@ -192,20 +192,20 @@ typedef enum
   APP_OPTIONS_N_OPTIONS
 } app_attach_options_index_t;
 
-#define foreach_app_options_flags                                             \
-  _ (ACCEPT_REDIRECT, "Use FIFO with redirects")                              \
-  _ (ADD_SEGMENT, "Add segment and signal app if needed")                     \
-  _ (IS_BUILTIN, "Application is builtin")                                    \
-  _ (IS_TRANSPORT_APP, "Application is a transport proto")                    \
-  _ (IS_PROXY, "Application is proxying")                                     \
-  _ (USE_GLOBAL_SCOPE, "App can use global session scope")                    \
-  _ (USE_LOCAL_SCOPE, "App can use local session scope")                      \
-  _ (EVT_MQ_USE_EVENTFD, "Use eventfds for signaling")                        \
-  _ (MEMFD_FOR_BUILTIN, "Use memfd for builtin app segs")                     \
-  _ (USE_HUGE_PAGE, "Use huge page for FIFO")                                 \
-  _ (GET_ORIGINAL_DST, "Get original dst enabled")                            \
-  _ (EVT_COLLECTOR, "App requests event collector")                           \
-  _ (NO_DUMP_SEGMENTS, "Do not dump segments in core dumps")
+#define foreach_app_options_flags                                                                  \
+  _ (ACCEPT_REDIRECT, "accept-redirect")                                                           \
+  _ (ADD_SEGMENT, "add-segment")                                                                   \
+  _ (IS_BUILTIN, "builtin")                                                                        \
+  _ (IS_TRANSPORT_APP, "transport-app")                                                            \
+  _ (IS_PROXY, "proxy")                                                                            \
+  _ (USE_GLOBAL_SCOPE, "global-scope")                                                             \
+  _ (USE_LOCAL_SCOPE, "local-scope")                                                               \
+  _ (EVT_MQ_USE_EVENTFD, "mq-eventfd")                                                             \
+  _ (MEMFD_FOR_BUILTIN, "builtin-memfd")                                                           \
+  _ (USE_HUGE_PAGE, "huge-page")                                                                   \
+  _ (GET_ORIGINAL_DST, "original-dst")                                                             \
+  _ (EVT_COLLECTOR, "evt-collector")                                                               \
+  _ (NO_DUMP_SEGMENTS, "no-dump-segments")
 
 typedef enum _app_options
 {
@@ -242,24 +242,24 @@ typedef enum session_fd_flag_
 #undef _
 } session_fd_flag_t;
 
-session_error_t parse_uri (char *uri, session_endpoint_cfg_t *sep);
-session_error_t parse_target (char **uri, char **target);
+__clib_export session_error_t parse_uri (char *uri, session_endpoint_cfg_t *sep);
+__clib_export session_error_t parse_target (char **uri, char **target);
 session_error_t vnet_bind_uri (vnet_listen_args_t *);
 session_error_t vnet_unbind_uri (vnet_unlisten_args_t *a);
 session_error_t vnet_connect_uri (vnet_connect_args_t *a);
 
-session_error_t vnet_application_attach (vnet_app_attach_args_t *a);
-session_error_t vnet_application_detach (vnet_app_detach_args_t *a);
-session_error_t vnet_listen (vnet_listen_args_t *a);
-session_error_t vnet_connect (vnet_connect_args_t *a);
-session_error_t vnet_connect2 (vnet_connect_args_t *a);
-session_error_t vnet_connect_stream (vnet_connect_args_t *a);
-session_error_t vnet_unlisten (vnet_unlisten_args_t *a);
-session_error_t vnet_shutdown_session (vnet_shutdown_args_t *a);
-session_error_t vnet_disconnect_session (vnet_disconnect_args_t *a);
+__clib_export session_error_t vnet_application_attach (vnet_app_attach_args_t *a);
+__clib_export session_error_t vnet_application_detach (vnet_app_detach_args_t *a);
+__clib_export session_error_t vnet_listen (vnet_listen_args_t *a);
+__clib_export session_error_t vnet_connect (vnet_connect_args_t *a);
+__clib_export session_error_t vnet_connect2 (vnet_connect_args_t *a);
+__clib_export session_error_t vnet_connect_stream (vnet_connect_args_t *a);
+__clib_export session_error_t vnet_unlisten (vnet_unlisten_args_t *a);
+__clib_export session_error_t vnet_shutdown_session (vnet_shutdown_args_t *a);
+__clib_export session_error_t vnet_disconnect_session (vnet_disconnect_args_t *a);
 
-int vnet_app_add_cert_key_pair (vnet_app_add_cert_key_pair_args_t * a);
-int vnet_app_del_cert_key_pair (u32 index);
+__clib_export int vnet_app_add_cert_key_pair (vnet_app_add_cert_key_pair_args_t *a);
+__clib_export int vnet_app_del_cert_key_pair (u32 index);
 
 uword unformat_vnet_uri (unformat_input_t *input, va_list *args);
 

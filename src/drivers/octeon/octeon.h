@@ -32,6 +32,29 @@ typedef struct
 
 #define OCT_NPA_MAX_POOLS	   128
 #define OCT_BATCH_ALLOC_IOVA0_MASK 0xFFFFFFFFFFFFFF80
+#define OCT_BAR_ALIGN		   (ROC_AURA_ID_MASK + 1)
+#define OCT_BAR_DEFAULT_SIZE	   (32ULL << 20)
+
+typedef enum
+{
+  OCT_DRV_ARG_NPA_MAX_POOLS = 1,
+  OCT_DRV_ARG_END,
+} oct_drv_args_t;
+
+typedef enum
+{
+  OCT_PORT_ARG_EN_ETH_PAUSE_FRAME = 1,
+  OCT_PORT_ARG_RSS_FLOW_KEY = 2,
+  OCT_PORT_ARG_SWITCH_HEADER_TYPE = 3,
+  OCT_PORT_ARG_END
+} oct_port_args_t;
+
+typedef enum
+{
+  OCT_DEV_ARG_CRYPTO_N_DESC = 1,
+  OCT_DEV_ARG_EGRESS_TM,
+  OCT_DEV_ARG_END,
+} oct_dev_args_t;
 
 typedef enum
 {
@@ -51,14 +74,53 @@ typedef enum
 
 typedef struct
 {
+  CLIB_ALIGN_MARK (cl, 128);
+  u64 iova[16];
+} oct_npa_batch_alloc_cl128_t;
+
+typedef union
+{
+  struct npa_batch_alloc_status_s status;
+  u64 as_u64;
+} oct_npa_batch_alloc_status_t;
+
+STATIC_ASSERT_SIZEOF (oct_npa_batch_alloc_cl128_t, 128);
+
+typedef struct
+{
+  u8 sq_initialized : 1;
+  u32 n_enq;
+  u64 io_addr;
+  void *lmt_addr;
+  CLIB_CACHE_LINE_ALIGN_MARK (data0);
+  struct roc_nix_sq sq;
+  i32 cached_pkts;
+} oct_txq_t;
+
+typedef struct
+{
+  u8 npa_pool_initialized : 1;
+  u16 hdr_off;
+  u64 aura_handle;
+  oct_npa_batch_alloc_cl128_t *ba_buffer;
+  u8 ba_first_cl;
+  u8 ba_num_cl;
+} oct_per_thread_data_t;
+
+typedef struct
+{
   oct_device_type_t type;
   u8 nix_initialized : 1;
+  u8 txq_fini_failed : 1;
   u8 status : 1;
   u8 full_duplex : 1;
+  u8 egress_tm : 1;
   u32 speed;
   struct plt_pci_device plt_pci_dev;
   struct roc_nix *nix;
   oct_msix_handler_info_t *msix_handler;
+  oct_txq_t **ctqs;
+  oct_per_thread_data_t *per_thread_data;
 } oct_device_t;
 
 typedef struct
@@ -100,36 +162,6 @@ typedef struct
 
 typedef struct
 {
-  CLIB_ALIGN_MARK (cl, 128);
-  u64 iova[16];
-} oct_npa_batch_alloc_cl128_t;
-
-typedef union
-{
-  struct npa_batch_alloc_status_s status;
-  u64 as_u64;
-} oct_npa_batch_alloc_status_t;
-
-STATIC_ASSERT_SIZEOF (oct_npa_batch_alloc_cl128_t, 128);
-
-typedef struct
-{
-  u8 sq_initialized : 1;
-  u8 npa_pool_initialized : 1;
-  u16 hdr_off;
-  u32 n_enq;
-  u64 aura_handle;
-  u64 io_addr;
-  void *lmt_addr;
-  oct_npa_batch_alloc_cl128_t *ba_buffer;
-  u8 ba_first_cl;
-  u8 ba_num_cl;
-  CLIB_CACHE_LINE_ALIGN_MARK (data0);
-  struct roc_nix_sq sq;
-} oct_txq_t;
-
-typedef struct
-{
   u8 is_config_done;
   u32 npa_max_pools;
 } oct_main_t;
@@ -166,11 +198,9 @@ format_function_t format_oct_rxq_info;
 format_function_t format_oct_txq_info;
 
 /* flow.c */
-vnet_dev_rv_t oct_flow_ops_fn (vlib_main_t *, vnet_dev_port_t *,
-			       vnet_dev_port_cfg_type_t, u32, uword *);
-vnet_dev_rv_t oct_flow_validate_params (vlib_main_t *, vnet_dev_port_t *,
-					vnet_dev_port_cfg_type_t, u32,
-					uword *);
+vnet_dev_rv_t oct_flow_ops_fn (vlib_main_t *, vnet_dev_port_t *, vnet_dev_port_cfg_type_t, u32);
+vnet_dev_rv_t oct_flow_validate_params (vlib_main_t *, vnet_dev_port_t *, vnet_dev_port_cfg_type_t,
+					u32);
 vnet_dev_rv_t oct_flow_query (vlib_main_t *, vnet_dev_port_t *, u32, uword,
 			      u64 *);
 
@@ -201,14 +231,14 @@ vnet_dev_rv_t oct_txq_get_stats (vlib_main_t *, vnet_dev_port_t *,
   vlib_log (VLIB_LOG_LEVEL_ERR, oct_log.class, "%U: " f,                      \
 	    format_vnet_dev_addr, (dev), ##__VA_ARGS__)
 
-#define foreach_oct_tx_node_counter                                           \
-  _ (CHAIN_TOO_LONG, chain_too_long, ERROR, "drop due to buffer chain > 6")   \
-  _ (NO_FREE_SLOTS, no_free_slots, ERROR, "no free tx slots")                 \
-  _ (AURA_BATCH_ALLOC_ISSUE_FAIL, aura_batch_alloc_issue_fail, ERROR,         \
-     "aura batch alloc issue failed")                                         \
-  _ (AURA_BATCH_ALLOC_NOT_READY, aura_batch_alloc_not_ready, ERROR,           \
-     "aura batch alloc not ready")                                            \
-  _ (MTU_EXCEEDED, mtu_exceeded, ERROR, "mtu exceeded")
+#define foreach_oct_tx_node_counter                                                                \
+  _ (CHAIN_TOO_LONG, chain_too_long, ERROR, "drop due to buffer chain > 6")                        \
+  _ (NO_FREE_SLOTS, no_free_slots, ERROR, "no free tx slots")                                      \
+  _ (AURA_BATCH_ALLOC_ISSUE_FAIL, aura_batch_alloc_issue_fail, ERROR,                              \
+     "aura batch alloc issue failed")                                                              \
+  _ (AURA_BATCH_ALLOC_NOT_READY, aura_batch_alloc_not_ready, ERROR, "aura batch alloc not ready")  \
+  _ (MTU_EXCEEDED, mtu_exceeded, ERROR, "mtu exceeded")                                            \
+  _ (TM_FLOW_ID_UNMAPPED, tm_flow_id_unmapped, INFO, "tm flow_id valid but unmapped to local queue")
 
 typedef enum
 {
@@ -229,4 +259,7 @@ typedef struct
   u32 sw_if_index;
   oct_tx_desc_t desc;
 } oct_tx_trace_t;
+
+extern vnet_tm_system_t oct_tm_ops;
+
 #endif /* _OCTEON_H_ */

@@ -18,11 +18,15 @@ static clib_error_t *
 rdma_create_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			vlib_cli_command_t * cmd)
 {
-  rdma_create_if_args_t args;
+  rdma_create_if_args_t args = { };
 
   if (!unformat_user (input, unformat_rdma_create_if_args, &args))
-    return clib_error_return (0, "unknown input `%U'",
-			      format_unformat_error, input);
+    {
+      vec_free (args.ifname);
+      vec_free (args.name);
+      return clib_error_return (0, "unknown input `%U'",
+				format_unformat_error, input);
+    }
 
   rdma_create_if (vm, &args);
 
@@ -37,6 +41,7 @@ VLIB_CLI_COMMAND (rdma_create_command, static) = {
   .short_help = "create interface rdma <host-if ifname> [name <name>]"
 		" [rx-queue-size <size>] [tx-queue-size <size>]"
 		" [num-rx-queues <size>] [mode <auto|ibv|dv>]"
+		" [port-num <n>]"
 		" [no-multi-seg] [no-striding]"
 		" [max-pktlen <size>]",
   .function = rdma_create_command_fn,
@@ -65,8 +70,12 @@ rdma_delete_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			 vnm, &sw_if_index))
 	;
       else
-	return clib_error_return (0, "unknown input `%U'",
-				  format_unformat_error, input);
+	{
+	  clib_error_t *error = clib_error_return (
+	    0, "unknown input `%U'", format_unformat_error, input);
+	  unformat_free (line_input);
+	  return error;
+	}
     }
   unformat_free (line_input);
 
@@ -116,8 +125,12 @@ test_rdma_dump_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			 vnm, &sw_if_index))
 	;
       else
-	return clib_error_return (0, "unknown input `%U'",
-				  format_unformat_error, input);
+	{
+	  clib_error_t *error = clib_error_return (
+	    0, "unknown input `%U'", format_unformat_error, input);
+	  unformat_free (line_input);
+	  return error;
+	}
     }
   unformat_free (line_input);
 

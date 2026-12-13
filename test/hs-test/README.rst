@@ -136,6 +136,134 @@ Tests can also be filtered using labels. In our case, operators have to be escap
 See `<https://onsi.github.io/ginkgo/#spec-labels>`_ for more information.
 
 
+Parallel multi-worker test execution
+------------------------------------
+
+Multi-worker (MW) suites run serially by default. To opt in to NUMA-aware MW
+parallelism, use ``MW_PARALLEL=true`` together with ``PARALLEL=auto``::
+
+        make test PARALLEL=auto MW_PARALLEL=true
+
+For a full run, non-MW tests keep the process count selected by
+``PARALLEL=auto``. MW tests then run in separate NUMA-aware phases:
+
+* The ``MWWide`` phase uses one Ginkgo worker per NUMA node. Add this label to
+  CPU-heavy MW suites or tests that need the full per-worker CPU budget.
+* The narrow phase runs MW tests without the ``MWWide`` label. It may use
+  multiple Ginkgo workers per NUMA node when enough CPUs are available.
+
+``MW_WORKERS_PER_NUMA`` controls the narrow-phase worker count. Its default,
+``auto``, derives a safe value from the smallest NUMA node and caps it at two.
+An explicit positive integer can be used for experiments. The option is valid
+only when ``MW_PARALLEL=true``.
+
+For non-MASQUE suites, Ginkgo labels select the phase. An MW test without the
+``MWWide`` label runs in the narrow phase. If every MW test in a suite needs a
+full NUMA worker, pass ``MWWideLabels(...)`` to ``DescribeMWSuite``. If only
+some tests need it, build those tests' label lists with ``MWWideLabels(...)``.
+This helper adds ``MWWideLabel`` only when MW parallelism is enabled.
+
+MASQUE placement is selected by the registration function. Register the test
+with the function matching its protocol, for example::
+
+        RegisterMasqueMWTcpTests(MyConnectTcpMWTest)
+
+``RegisterMasqueMWTcpTests``, ``RegisterMasqueMWUdpTests``,
+``RegisterMasqueMWHttp3TcpTests``, and ``RegisterMasqueMWControlTests`` create
+independent wide Ordered suites. No separate test-name map needs to be updated.
+
+``REPEAT=N`` runs the selected sequence once and then repeats it ``N`` more
+times, stopping at the first failed phase. A full run repeats the complete
+non-MW/wide/narrow sequence; ``LABEL=MW`` or ``TEST=MW`` repeats the wide/narrow
+sequence. For these split MW runs, hs-test writes every completed phase and
+attempt to ``summary/report.json`` and prints aggregate selected, executed,
+passed, failed, skipped, and elapsed-time statistics. With
+``MW_PARALLEL=false``, repeat remains native Ginkgo behavior and its JSON report
+contains the final attempt.
+
+
+Running several checkouts at once
+---------------------------------
+
+Every run is identified by ``RUN_ID``, which defaults to the current branch name.
+It names the Ginkgo container that owns the run's network namespace
+(``ginkgo-$RUN_ID``), is part of every container name, and is set as the
+``io.fd.hs-test.run`` label on every container, so runs from different checkouts
+do not collide::
+
+    # in a checkout on branch 'feature-a'
+    $ make test TEST=...
+
+    # in another checkout on branch 'feature-b', at the same time
+    $ make test TEST=...
+
+Characters a container name cannot contain are replaced with ``-``. On a detached
+HEAD the checkout's directory name is used, then the ``make`` process' PID. Pass
+``RUN_ID`` explicitly to run the same branch twice, which would otherwise fail on
+the duplicate container name.
+
+Per-test directories get a short token derived from ``RUN_ID``: VPP's api socket
+is reached through the host side of a container volume, and that path is limited
+to 107 bytes, which a readable ``RUN_ID`` would not fit.
+
+``make cleanup-hst`` removes the containers of one run, selected by label. It uses
+the id recorded in ``.last_hst_run_id`` unless ``RUN_ID`` is given.
+
+``make clean-hst-docker-state`` removes all hs-test labelled containers and their
+anonymous volumes, hs-test images, the local registry container and its contents,
+the ``hst_builder`` builder and its cache, and the default builder cache.
+Run it only when no other hs-test instance is using the same Docker daemon, since
+it removes resources for every hs-test run on that daemon. It does not remove
+named volumes or run a broad ``docker system prune``.
+
+Images are tagged with ``RUN_ID`` too, so ``make build`` in one checkout does not
+replace the VPP under test in the other. Topology files name images without a tag
+(``hs-test/nginx-server``); the run's tag is added when the container is created,
+so images from elsewhere are used as written. This costs build time rather than
+disk, because docker stores identical layers once.
+
+Every checkout that has been built leaves a set of images behind, and a rebuild
+only reclaims the ones it replaces. ``make clean-hst-images`` removes the images
+of one run, and ``make clean-hst-images-all`` removes the images of every run.
+Pass ``RUN_ID`` to clean up after a branch you are no longer on::
+
+    $ make clean-hst-images RUN_ID=review-46432
+    $ make clean-hst-images-all
+
+Both also remove ``.last_state_hash`` when it names an image they deleted, so the
+next ``make test`` rebuilds instead of skipping the build and failing on a missing
+image.
+
+``make test-wipe`` removes ``/tmp/hst``, where every run leaves its logs, core
+dumps and generated configs, and the ``summary`` directory holding the Ginkgo
+report. Unlike ``cleanup-hst`` it is not per run, so do not use it while another
+checkout is testing.
+
+Container CPUs are pinned and handed out from the start of the allocator's list, so
+two runs left to themselves pin to the same cores while the rest of the machine
+idles. Each run therefore reserves the cores it may use before Ginkgo starts, and no
+two runs are given the same core.
+
+The share is the usable cores divided by the number of runs, this one included, so
+nothing has to be passed on the command line. A run on its own reserves everything.
+When a second run starts it takes its share from the first, which notices at its
+next test and carries on with fewer cores; a third run splits the machine three
+ways, and so on. Reservations are keyed on the run's Ginkgo container, so a killed
+run releases its cores instead of holding them until the file is cleaned by hand.
+
+What has to fit is the total worker count across all runs, roughly one worker per
+four usable cores. On a 24 core machine that is about five workers, so two runs at
+``PARALLEL=3`` fit while two at ``PARALLEL=auto`` do not, and the second is left
+with a small share.
+
+``MW_PARALLEL=true`` allocates per NUMA node and needs whole nodes, so such a run
+takes the machine and is never trimmed: it will not start while other runs hold
+cores, and other runs will not start while it is going. Run it on its own.
+
+Two runs from the *same* checkout are not supported: Ginkgo compiles the suite to
+``hs-test.test`` in the package directory and removes it when the run ends, so the
+runs would delete it under each other.
+
 Modifying the framework
 -----------------------
 
@@ -375,9 +503,16 @@ Utility methods
 **Packet Capture**
 
 It is possible to use VPP pcap trace to capture received and sent packets.
-You just need to add ``EnablePcapTrace`` to ``SetupTest`` method in test suite and ``CollectPcapTrace`` to ``TeardownTest``.
-This way pcap trace is enabled on all interfaces and to capture maximum 10000 packets.
-Your pcap file will be located in the test execution directory.
+The easiest way is to run tests with ``PCAP=true``:
+
+::
+
+    $ make test TEST=HttpClientGetResponseBodyTest PCAP=true
+
+This enables pcap trace on every VPP instance right after it starts and collects it when the test ends.
+To capture only a part of a test, call ``EnablePcapTrace`` and ``CollectPcapTrace`` on the VPP instance
+directly. Both ways capture packets on all interfaces, up to a maximum of 10000 packets. Your pcap file
+will be located in the test execution directory, named after the container the VPP instance runs in.
 
 **Event Logger**
 

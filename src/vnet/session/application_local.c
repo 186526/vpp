@@ -27,6 +27,7 @@ typedef struct ct_main_
   ct_worker_t *wrk;			/**< Per-worker state */
   u32 n_workers;			/**< Number of vpp workers */
   u32 n_sessions;			/**< Cumulative sessions counter */
+  u64 listener_id;			/**< Last assigned listener identity */
   u32 *ho_reusable;			/**< Vector of reusable ho indices */
   clib_spinlock_t ho_reuseable_lock;	/**< Lock for reusable ho indices */
   u32 **fwrk_pending_connects;		/**< First wrk pending half-opens */
@@ -115,6 +116,33 @@ ct_half_open_add_reusable (u32 ho_index)
   clib_spinlock_lock (&cm->ho_reuseable_lock);
   vec_add1 (cm->ho_reusable, ho_index);
   clib_spinlock_unlock (&cm->ho_reuseable_lock);
+}
+
+u32
+ct_connection_count (void)
+{
+  ct_main_t *cm = &ct_main;
+  ct_worker_t *wrk;
+  u32 count = 0;
+
+  ASSERT (vlib_thread_is_main_w_barrier ());
+  vec_foreach (wrk, cm->wrk)
+    count += pool_elts (wrk->connections);
+  /* Migrated half-opens stay allocated until the next connect reclaims them. */
+  return count - vec_len (cm->ho_reusable);
+}
+
+u32
+ct_half_open_free_count (void)
+{
+  ct_main_t *cm = &ct_main;
+  ct_worker_t *wrk = ct_worker_get (cm->fwrk_thread);
+
+  ASSERT (vlib_thread_is_main_w_barrier ());
+  /* The first allocation initializes an empty pool with the safe threshold. */
+  if (!wrk->connections)
+    return POOL_REALLOC_SAFE_ELT_THRESH;
+  return pool_free_elts (wrk->connections) + vec_len (cm->ho_reusable);
 }
 
 session_t *
@@ -226,10 +254,13 @@ connect_error:
 
   app_worker_connect_notify (client_wrk, 0, err, cct->client_opaque);
 
-cleanup_client:
-
+  /* The server CT fifos are not yet attached to a client session, so cct still owns the client-side
+   * reference. Drop client-side CT accounting explicitly; generic fifo cleanup would account these
+   * server-flagged fifos as server side cleanup. */
   if (cct->client_rx_fifo)
-    segment_manager_dealloc_fifos (cct->client_rx_fifo, cct->client_tx_fifo);
+    segment_manager_dealloc_fifos_ct (cct->client_rx_fifo, cct->client_tx_fifo, 1 /* is_client */);
+
+cleanup_client:
   ct_connection_free (cct);
 
   return -1;
@@ -240,7 +271,7 @@ ct_accept_one (clib_thread_index_t thread_index, u32 ho_index)
 {
   ct_connection_t *sct, *cct, *ho;
   transport_connection_t *ll_ct;
-  app_worker_t *server_wrk;
+  app_worker_t *client_wrk, *server_wrk;
   u32 cct_index, ll_index;
   session_t *ss, *ll;
 
@@ -268,7 +299,12 @@ ct_accept_one (clib_thread_index_t thread_index, u32 ho_index)
    * and mark ho connection index reusable. Avoids another rpc
    */
   session_half_open_migrate_notify (&cct->connection);
-  session_half_open_migrated_notify (&cct->connection);
+  if (session_half_open_migrated_notify (&cct->connection))
+    {
+      ct_connection_free (cct);
+      ct_half_open_add_reusable (ho_index);
+      return;
+    }
   ct_half_open_add_reusable (ho_index);
 
   /*
@@ -276,9 +312,15 @@ ct_accept_one (clib_thread_index_t thread_index, u32 ho_index)
    */
 
   ll_index = cct->peer_index;
-  ll = listen_session_get (ll_index);
+  /* A queued accept may outlive the listener; listen_session_get would assert. */
+  ll = session_get_if_valid (ll_index, 0);
+  if (PREDICT_FALSE (!ll || ll->session_state != SESSION_STATE_LISTENING || !cct->listener_id ||
+		     clib_atomic_load_relax_n (&ll->ct_listener_id) != cct->listener_id))
+    goto stale_listener;
+
   sct = ct_connection_alloc (thread_index);
   /* Transport not necessarily ct but it might, so grab after sct alloc */
+  ll = listen_session_get (ll_index);
   ll_ct = listen_session_get_transport (ll);
 
   /* Make sure cct is valid after sct alloc */
@@ -328,6 +370,15 @@ ct_accept_one (clib_thread_index_t thread_index, u32 ho_index)
       ct_connection_free (sct);
       session_free (ss);
     }
+  return;
+
+stale_listener:
+  cct = ct_connection_get (cct_index, thread_index);
+  session_half_open_delete_notify (&cct->connection);
+  client_wrk = app_worker_get_if_valid (cct->client_wrk);
+  if (client_wrk)
+    app_worker_connect_notify (client_wrk, 0, SESSION_E_REFUSED, cct->client_opaque);
+  ct_connection_free (cct);
 }
 
 static void
@@ -373,7 +424,7 @@ ct_fwrk_flush_connects (void *rpc_args)
   clib_thread_index_t thread_index, fwrk_index, n_workers;
   ct_main_t *cm = &ct_main;
   ct_worker_t *wrk;
-  u8 need_rpc;
+  u8 need_rpc = 0;
 
   fwrk_index = cm->fwrk_thread;
   n_workers = vec_len (cm->fwrk_pending_connects);
@@ -441,8 +492,23 @@ static int
 ct_connect (app_worker_t *client_wrk, session_t *ll,
 	    session_endpoint_cfg_t *sep)
 {
+  ct_main_t *cm = &ct_main;
   ct_connection_t *ho;
-  u32 ho_index;
+  u32 ho_index, ll_index;
+  u64 listener_id;
+
+  ASSERT (session_vlib_thread_is_cl_thread ());
+
+  /* Connects run on the control thread or main with the worker barrier. */
+  listener_id = clib_atomic_load_relax_n (&ll->ct_listener_id);
+  if (!listener_id)
+    {
+      if (PREDICT_FALSE (cm->listener_id == (u64) ~0))
+	return SESSION_E_ALLOC;
+      listener_id = ++cm->listener_id;
+      clib_atomic_store_relax_n (&ll->ct_listener_id, listener_id);
+    }
+  ll_index = ll->session_index;
 
   /*
    * Alloc and init client half-open transport
@@ -455,7 +521,8 @@ ct_connect (app_worker_t *client_wrk, session_t *ll,
   ho->c_is_ip4 = sep->is_ip4;
   ho->client_opaque = sep->opaque;
   ho->client_wrk = client_wrk->wrk_index;
-  ho->peer_index = ll->session_index;
+  ho->peer_index = ll_index;
+  ho->listener_id = listener_id;
   ho->c_proto = TRANSPORT_PROTO_CT;
   ho->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
   clib_memcpy (&ho->c_rmt_ip, &sep->ip, sizeof (sep->ip));
@@ -535,6 +602,18 @@ ct_cleanup_ho (u32 ho_index)
   ct_connection_free (ho);
 }
 
+static inline u8
+ct_listener_is_self_proxy (application_t *app, session_t *ll)
+{
+  app_listener_t *al;
+
+  if (!(ll->flags & SESSION_F_PROXY))
+    return 0;
+
+  al = app_listener_get (ll->al_index);
+  return al->app_index == app->app_index;
+}
+
 static int
 ct_session_connect (transport_endpoint_cfg_t * tep)
 {
@@ -543,7 +622,6 @@ ct_session_connect (transport_endpoint_cfg_t * tep)
   app_worker_t *app_wrk;
   session_handle_t lh;
   application_t *app;
-  app_listener_t *al;
   u32 table_index;
   session_t *ll;
   u8 fib_proto;
@@ -563,14 +641,12 @@ ct_session_connect (transport_endpoint_cfg_t * tep)
     goto global_scope;
 
   ll = listen_session_get_from_handle (lh);
-  al = app_listener_get (ll->al_index);
 
   /*
-   * Break loop if rule in local table points to connecting app. This
-   * can happen if client is a generic proxy. Route connect through
-   * global table instead.
+   * Break loop if local lookup found the connecting app's proxy listener.
+   * Route connect through global table instead.
    */
-  if (al->app_index == app->app_index)
+  if (ct_listener_is_self_proxy (app, ll))
     goto global_scope;
 
   return ct_connect (app_wrk, ll, sep_ext);
@@ -582,7 +658,7 @@ ct_session_connect (transport_endpoint_cfg_t * tep)
 
 global_scope:
   if (session_endpoint_is_local (sep))
-    return SESSION_E_NOROUTE;
+    return SESSION_E_REFUSED;
 
   if (!application_has_global_scope (app))
     return SESSION_E_SCOPE;
@@ -591,11 +667,10 @@ global_scope:
   table_index = session_lookup_get_index_for_fib (fib_proto, sep->fib_index);
   ll = session_lookup_listener_wildcard (table_index, sep);
 
-  /* Avoid connecting app to own listener */
+  /* Avoid connecting app to own proxy listener */
   if (ll)
     {
-      al = app_listener_get (ll->al_index);
-      if (al->app_index != app->app_index)
+      if (!ct_listener_is_self_proxy (app, ll))
 	return ct_connect (app_wrk, ll, sep_ext);
     }
 
@@ -691,6 +766,20 @@ ct_program_cleanup (ct_connection_t *ct)
   wrk->have_cleanups = 1;
   session_send_rpc_evt_to_thread_force (
     thread_index, ct_handle_cleanups, uword_to_pointer (thread_index, void *));
+}
+
+static void
+ct_session_half_close (u32 ct_index, clib_thread_index_t thread_index)
+{
+  ct_connection_t *ct, *peer_ct;
+
+  ct = ct_connection_get (ct_index, thread_index);
+  if (!ct)
+    return;
+
+  peer_ct = ct_connection_get (ct->peer_index, thread_index);
+  if (peer_ct)
+    session_transport_closing_notify (&peer_ct->connection);
 }
 
 static void
@@ -958,6 +1047,7 @@ static const transport_proto_vft_t cut_thru_proto = {
   .cleanup = ct_session_cleanup,
   .cleanup_ho = ct_cleanup_ho,
   .connect = ct_session_connect,
+  .half_close = ct_session_half_close,
   .close = ct_session_close,
   .reset = ct_session_reset,
   .custom_tx = ct_custom_tx,
@@ -985,7 +1075,9 @@ int
 ct_session_tx (session_t * s)
 {
   ct_connection_t *ct, *peer_ct;
+  u32 want_deq_ntf;
   session_t *peer_s;
+  svm_fifo_t *df;
 
   if (!ct_session_can_tx (s))
     return 0;
@@ -996,10 +1088,20 @@ ct_session_tx (session_t * s)
   peer_s = session_get (peer_ct->c_s_index, peer_ct->c_thread_index);
   if (peer_s->session_state >= SESSION_STATE_TRANSPORT_CLOSING)
     return 0;
-  peer_s->flags |= SESSION_F_RX_EVT;
   /* Propagate dequeue ntf request along with enqueue notify */
-  if (s->tx_fifo->signals->want_deq_ntf)
-    peer_s->rx_fifo->signals->want_deq_ntf = s->tx_fifo->signals->want_deq_ntf;
+  want_deq_ntf = svm_fifo_get_want_deq_ntf (s->tx_fifo);
+  if (want_deq_ntf)
+    {
+      svm_fifo_add_want_deq_ntf (peer_s->rx_fifo, want_deq_ntf);
+      df = (ct->flags & CT_CONN_F_CLIENT) ? ct->client_tx_fifo : s->tx_fifo;
+      /* All data drained while tx notification was propagating */
+      if (svm_fifo_is_empty (df))
+	{
+	  svm_fifo_del_want_deq_ntf (peer_s->rx_fifo, want_deq_ntf);
+	  session_dequeue_notify (s);
+	}
+    }
+  peer_s->flags |= SESSION_F_RX_EVT;
   return session_enqueue_notify (peer_s);
 }
 

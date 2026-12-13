@@ -118,6 +118,8 @@ session_program_rx_io_evt (session_handle_tu_t sh)
   if (sh.thread_index == vlib_get_thread_index ())
     {
       session_t *s = session_get_from_handle (sh);
+      if (PREDICT_FALSE (s->session_state >= SESSION_STATE_TRANSPORT_CLOSING))
+	return 0;
       return session_enqueue_notify (s);
     }
   else
@@ -177,8 +179,9 @@ session_add_self_custom_tx_evt (transport_connection_t * tc, u8 has_prio)
   if (!(s->flags & SESSION_F_CUSTOM_TX))
     {
       s->flags |= SESSION_F_CUSTOM_TX;
-      if (svm_fifo_set_event (s->tx_fifo)
-	  || transport_connection_is_descheduled (tc))
+      u8 new_event = svm_fifo_set_event (s->tx_fifo);
+      u8 was_descheduled = transport_connection_is_descheduled (tc);
+      if (new_event || was_descheduled)
 	{
 	  session_evt_elt_t *elt;
 	  session_worker_t *wrk;
@@ -190,7 +193,8 @@ session_add_self_custom_tx_evt (transport_connection_t * tc, u8 has_prio)
 	    elt = session_evt_alloc_old (wrk);
 	  elt->evt.session_index = tc->s_index;
 	  elt->evt.event_type = SESSION_IO_EVT_TX;
-	  tc->flags &= ~TRANSPORT_CONNECTION_F_DESCHED;
+	  if (was_descheduled)
+	    transport_connection_tx_reactivate (tc);
 
 	  if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
 	    vlib_node_set_interrupt_pending (wrk->vm,
@@ -250,6 +254,7 @@ session_alloc (clib_thread_index_t thread_index)
   s->session_index = s - wrk->sessions;
   s->thread_index = thread_index;
   s->al_index = APP_INVALID_INDEX;
+  s->listener_handle = SESSION_INVALID_HANDLE;
 
   return s;
 }
@@ -342,6 +347,14 @@ void
 session_program_cleanup (session_t *s)
 {
   ASSERT (s->session_state == SESSION_STATE_TRANSPORT_DELETED);
+
+  /* The transport delete and a close notification queued before it can both
+   * reach this point for the same session, and only one cleanup may be
+   * scheduled: the second would be served after the session was freed. */
+  if (s->flags & SESSION_F_CLEANUP_PENDING)
+    return;
+  s->flags |= SESSION_F_CLEANUP_PENDING;
+
   session_cleanup_notify (s, SESSION_CLEANUP_SESSION);
 }
 
@@ -495,11 +508,11 @@ session_alloc_for_connection (transport_connection_t * tc)
 
   s = session_alloc (thread_index);
   s->session_type = session_type_from_proto_and_ip (tc->proto, tc->is_ip4);
-  session_set_state (s, SESSION_STATE_CLOSED);
 
   /* Attach transport to session and vice versa */
   s->connection_index = tc->c_index;
   tc->s_index = s->session_index;
+  session_set_state (s, SESSION_STATE_CLOSED);
   return s;
 }
 
@@ -519,9 +532,11 @@ session_alloc_for_stream (session_handle_t parent_handle)
       session_free (s);
       return 0;
     }
-  s->listener_handle = SESSION_INVALID_HANDLE;
   s->session_type = ps->session_type;
-  session_set_state (s, SESSION_STATE_CLOSED);
+  s->connection_index = SESSION_INVALID_INDEX;
+  /* don't use session_set_state() here because connection index is not valid and elog might assert
+   */
+  s->session_state = SESSION_STATE_CLOSED;
 
   return s;
 }
@@ -774,7 +789,6 @@ session_stream_connect_notify (transport_connection_t * tc,
   s = session_alloc_for_connection (tc);
   session_set_state (s, SESSION_STATE_CONNECTING);
   s->app_wrk_index = app_wrk->wrk_index;
-  s->listener_handle = SESSION_INVALID_HANDLE;
   s->opaque = opaque;
   new_si = s->session_index;
   new_ti = s->thread_index;
@@ -830,8 +844,6 @@ session_switch_pool (session_switch_pool_args_t *args)
 
   if (!(s->flags & SESSION_F_PROXY))
     {
-      if (svm_fifo_max_dequeue (s->tx_fifo))
-	session_program_tx_io_evt (args->new_sh, SESSION_IO_EVT_TX);
       /* Cleanup fifo segment slice state for fifos */
       segment_manager_detach_fifo (&s->rx_fifo);
       segment_manager_detach_fifo (&s->tx_fifo);
@@ -898,6 +910,19 @@ session_program_thread_migration (session_switch_pool_args_t *args)
     }
 }
 
+void
+session_migrate_accept (session_t *s)
+{
+  s->flags &= ~SESSION_F_IS_MIGRATING;
+  s->flags |= SESSION_F_RX_READY;
+
+  if (s->tx_fifo && svm_fifo_max_dequeue (s->tx_fifo))
+    session_program_tx_io_evt (session_handle (s), SESSION_IO_EVT_TX);
+
+  if (s->flags & SESSION_F_RX_EVT)
+    session_program_rx_io_evt (session_handle (s));
+}
+
 /**
  * Move dgram session to the right thread
  */
@@ -906,15 +931,18 @@ session_dgram_connect_notify (transport_connection_t *tc,
 			      session_handle_tu_t osh, session_t **new_session)
 {
   session_t *new_s;
+  svm_fifo_t *old_rx_fifo = 0;
+  u32 old_rx_slice = 0;
+  int rx_attached = 0;
 
   /*
    * Clone half-open session to the right thread.
    */
   new_s = session_clone_safe (tc->s_index, osh.thread_index);
   new_s->connection_index = tc->c_index;
-  new_s->listener_handle = SESSION_INVALID_HANDLE;
   session_set_state (new_s, SESSION_STATE_READY);
   new_s->flags |= SESSION_F_IS_MIGRATING;
+  new_s->flags &= ~SESSION_F_RX_READY;
 
   if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
     session_lookup_add_connection (tc, session_handle (new_s));
@@ -922,8 +950,13 @@ session_dgram_connect_notify (transport_connection_t *tc,
   if (!(new_s->flags & SESSION_F_PROXY))
     {
       /* New set of fifos attached to the same shared memory */
-      segment_manager_attach_fifo (&new_s->rx_fifo, new_s);
-      segment_manager_attach_fifo (&new_s->tx_fifo, new_s);
+      old_rx_fifo = new_s->rx_fifo;
+      old_rx_slice = old_rx_fifo->shr->slice_index;
+      if (segment_manager_attach_fifo (&new_s->rx_fifo, new_s) < 0)
+	goto attach_error;
+      rx_attached = 1;
+      if (segment_manager_attach_fifo (&new_s->tx_fifo, new_s) < 0)
+	goto attach_error;
     }
 
   /*
@@ -937,6 +970,16 @@ session_dgram_connect_notify (transport_connection_t *tc,
   new_s->connection_index = tc->c_index;
   *new_session = new_s;
   return 0;
+
+attach_error:
+  if (rx_attached)
+    segment_manager_abort_fifo_attach (old_rx_fifo, &new_s->rx_fifo, old_rx_slice);
+  /* The entry was pointed at new_s above: give it back to the session that
+   * stays in use */
+  if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
+    session_lookup_add_connection (tc, osh.handle);
+  session_free (new_s);
+  return -1;
 }
 
 /**
@@ -1005,6 +1048,21 @@ session_transport_delete_notify (transport_connection_t * tc)
       session_lookup_del_session (s);
       session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
       session_cleanup_notify (s, SESSION_CLEANUP_TRANSPORT);
+      /* The only thing that would complete this close later is the close
+       * event session_close () queued, which session_transport_close ()
+       * serves, and that event is best effort: session_input.c skips the
+       * disconnect and reset notifications for SESSION_F_APP_CLOSED, and
+       * session_program_transport_ctrl_evt () discards the result of a
+       * cross-thread send, so the event is lost when the target worker's
+       * event ring is full. Program the cleanup here as well, so a lost close
+       * event cannot strand the session, and only here, after the transport
+       * has been undeployed, so no transport is still reading the session or
+       * the buffers it queued. session_program_cleanup () serves only the
+       * first request, so a close event served later does not clean up
+       * twice. Half-opens are left to session_cleanup_half_open (), which
+       * frees them already. */
+      if ((s->flags & SESSION_F_APP_CLOSED) && !(s->flags & SESSION_F_HALF_OPEN))
+	session_program_cleanup (s);
       break;
     case SESSION_STATE_APP_CLOSED:
       /* Cleanup lookup table as transport needs to still be valid.
@@ -1073,6 +1131,14 @@ session_transport_delete_request (transport_connection_t *tc,
       session_lookup_del_session (s);
       session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
       session_cleanup_notify_custom (s, SESSION_CLEANUP_TRANSPORT, cb_fn);
+      /* Same as session_transport_delete_notify: the queued close event is
+       * best effort and is lost when session_program_transport_ctrl_evt ()
+       * discards a cross-thread send that finds the target worker's event
+       * ring full, so program the session cleanup here too, once the transport
+       * has been undeployed. Half-opens are left to
+       * session_cleanup_half_open (), which frees them already. */
+      if ((s->flags & SESSION_F_APP_CLOSED) && !(s->flags & SESSION_F_HALF_OPEN))
+	session_program_cleanup (s);
       break;
     case SESSION_STATE_APP_CLOSED:
       /* Cleanup lookup table as transport needs to still be valid.
@@ -1086,7 +1152,7 @@ session_transport_delete_request (transport_connection_t *tc,
       session_program_transport_ctrl_evt (s, SESSION_CTRL_EVT_CLOSE);
       break;
     case SESSION_STATE_TRANSPORT_DELETED:
-      transport_cleanup_cb (cb_fn, tc);
+      /* Transport cleanup was already requested or completed. */
       break;
     case SESSION_STATE_CLOSED:
       session_lookup_del_session (s);
@@ -1164,8 +1230,10 @@ session_transport_reset_notify (transport_connection_t * tc)
       return;
     }
   session_set_state (s, SESSION_STATE_TRANSPORT_CLOSING);
-  app_wrk = app_worker_get (s->app_wrk_index);
-  app_worker_reset_notify (app_wrk, s);
+
+  app_wrk = app_worker_get_if_valid (s->app_wrk_index);
+  if (app_wrk)
+    app_worker_reset_notify (app_wrk, s);
 }
 
 int
@@ -1420,8 +1488,6 @@ session_open_stream (session_endpoint_cfg_t *sep, session_handle_t *rsh)
       return app_worker_connect_notify (app_wrk, 0, rv, sep->opaque);
     }
 
-  session_set_state (s, SESSION_STATE_READY);
-
   tc =
     transport_get_connection (sep->transport_proto, conn_index,
 			      session_thread_from_handle (sep->parent_handle));
@@ -1429,6 +1495,8 @@ session_open_stream (session_endpoint_cfg_t *sep, session_handle_t *rsh)
   /* Attach transport to session and vice versa */
   s->connection_index = tc->c_index;
   tc->s_index = s->session_index;
+
+  session_set_state (s, SESSION_STATE_READY);
 
   /* builtin apps are synchronous */
   if (app_worker_application_is_builtin (app_wrk))
@@ -1625,11 +1693,12 @@ session_detach_app (session_t *s)
 void
 session_transport_half_close (session_t *s)
 {
-  /* Only READY session can be half-closed */
-  if (s->session_state != SESSION_STATE_READY)
-    {
-      return;
-    }
+  /* A half-close may also be requested after the peer has already sent FIN.
+   * In that case the session is transport-closing and the transport must be
+   * allowed to send its FIN to complete the passive close. */
+  if (s->session_state != SESSION_STATE_READY &&
+      s->session_state != SESSION_STATE_TRANSPORT_CLOSING)
+    return;
 
   transport_half_close (session_get_transport_proto (s), s->connection_index,
 			s->thread_index);
@@ -1712,19 +1781,51 @@ session_transport_cleanup (session_t * s)
 }
 
 /**
+ * Release the worker mqs segment built by session_vpp_wrk_mqs_alloc()
+ *
+ * Only the queues attached before the failure have a shared queue and an
+ * open event fd, so the queue vector is trimmed to those before the
+ * segment's own cleanup runs over it. The segment is owned by session_main
+ * rather than by a fifo segment pool, which rules out fifo_segment_delete(),
+ * and its ssvm must be dropped last because the queues live inside it.
+ */
+static void
+session_vpp_wrk_mqs_seg_free (session_main_t *smm, u32 n_attached)
+{
+  fifo_segment_t *mqs_seg = &smm->wrk_mqs_segment;
+  u32 i;
+
+  /* The queue vector exists once the first allocation is attempted, with
+   * every entry still zeroed: trimming its length keeps fifo_segment_cleanup
+   * off the entries that never got a queue and an event fd. */
+  vec_set_len (mqs_seg->mqs, n_attached);
+
+  fifo_segment_cleanup (mqs_seg);
+  ssvm_delete (&mqs_seg->ssvm);
+  clib_memset (mqs_seg, 0, sizeof (*mqs_seg));
+
+  for (i = 0; i < vec_len (smm->wrk); i++)
+    smm->wrk[i].vpp_event_queue = 0;
+}
+
+/**
  * Allocate worker mqs in share-able segment
  *
  * That can only be a newly created memfd segment, that must be mapped
  * by all apps/stack users unless private rx mqs are enabled.
+ *
+ * Returns 0 once the segment and one queue per worker are allocated, and
+ * non-zero otherwise. A failed attempt releases everything it allocated
+ * so that a later attempt starts from the same state as the first one.
  */
-void
+int
 session_vpp_wrk_mqs_alloc (session_main_t *smm)
 {
   u32 mq_q_length = 2048, evt_size = sizeof (session_event_t);
   fifo_segment_t *mqs_seg = &smm->wrk_mqs_segment;
   svm_msg_q_cfg_t _cfg, *cfg = &_cfg;
   uword mqs_seg_size;
-  int i;
+  u32 n_mqs, i;
 
   mq_q_length = clib_max (mq_q_length, smm->configured_wrk_mq_length);
 
@@ -1753,16 +1854,28 @@ session_vpp_wrk_mqs_alloc (session_main_t *smm)
   if (ssvm_server_init (&mqs_seg->ssvm, SSVM_SEGMENT_MEMFD))
     {
       clib_warning ("failed to initialize queue segment");
-      return;
+      vec_free (mqs_seg->ssvm.name);
+      clib_memset (mqs_seg, 0, sizeof (*mqs_seg));
+      return -1;
     }
 
   fifo_segment_init (mqs_seg);
 
   /* Special fifo segment that's filled only with mqs */
-  mqs_seg->h->n_mqs = vec_len (smm->wrk);
+  mqs_seg->h->n_mqs = n_mqs = vec_len (smm->wrk);
 
-  for (i = 0; i < vec_len (smm->wrk); i++)
-    smm->wrk[i].vpp_event_queue = fifo_segment_msg_q_alloc (mqs_seg, i, cfg);
+  for (i = 0; i < n_mqs; i++)
+    {
+      smm->wrk[i].vpp_event_queue = fifo_segment_msg_q_alloc (mqs_seg, i, cfg);
+      if (!smm->wrk[i].vpp_event_queue)
+	{
+	  clib_warning ("failed to allocate event queue for worker %u", i);
+	  session_vpp_wrk_mqs_seg_free (smm, i);
+	  return -1;
+	}
+    }
+
+  return 0;
 }
 
 fifo_segment_t *
@@ -2009,20 +2122,47 @@ session_manager_main_enable (vlib_main_t *vm,
   session_worker_t *wrk;
   int i;
 
-  if (session_rt_backend_enable_disable (rt_engine_type))
-    return clib_error_return (0, "error on enable backend engine");
-
-  /* We only initialize once and do not de-initialized on disable */
+  /* We only initialize once and do not de-initialized on disable. Disable
+   * unregisters the backend engine, so a repeated enable registers it
+   * again without touching the rest of the state. */
   if (smm->is_initialized)
-    goto done;
+    {
+      if (session_rt_backend_enable_disable (rt_engine_type))
+	return clib_error_return (0, "error on enable backend engine");
+      goto done;
+    }
 
   num_threads = 1 /* main thread */  + vtm->n_threads;
 
   if (num_threads < 1)
-    return clib_error_return (0, "n_thread_stacks not set");
+    {
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "n_thread_stacks not set");
+    }
 
-  /* Allocate cache line aligned worker contexts */
+  /* Allocate cache line aligned worker contexts. The worker event queues
+   * are allocated first: their segment has no owner pool to hand it back
+   * to, so failing before the per-worker contexts exist keeps the failure
+   * path to releasing that segment alone. */
   vec_validate_aligned (smm->wrk, num_threads - 1, CLIB_CACHE_LINE_BYTES);
+
+  /* Allocate vpp event queues segment and queue */
+  if (session_vpp_wrk_mqs_alloc (smm))
+    {
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "failed to allocate worker event queues");
+    }
+
+  /* Register the backend engine only once the worker event queues exist,
+   * so a failed attempt records nothing as enabled and a retry starts from
+   * the same state as the first attempt. */
+  if (session_rt_backend_enable_disable (rt_engine_type))
+    {
+      session_vpp_wrk_mqs_seg_free (smm, vec_len (smm->wrk));
+      smm->rt_engine_type = RT_BACKEND_ENGINE_DISABLE;
+      return clib_error_return (0, "error on enable backend engine");
+    }
+
   clib_spinlock_init (&session_main.pool_realloc_lock);
 
   for (i = 0; i < num_threads; i++)
@@ -2044,9 +2184,6 @@ session_manager_main_enable (vlib_main_t *vm,
       if (!smm->no_adaptive && smm->use_private_rx_mqs)
 	session_wrk_enable_adaptive_mode (wrk);
     }
-
-  /* Allocate vpp event queues segment and queue */
-  session_vpp_wrk_mqs_alloc (smm);
 
   /* Initialize segment manager properties */
   segment_manager_main_init (smm->no_dump_segments);
@@ -2243,6 +2380,9 @@ vnet_session_enable_disable (vlib_main_t *vm,
 	return 0;
 
       error = session_manager_main_enable (vm, args->rt_engine_type);
+      if (error)
+	return error;
+
       session_node_enable_disable (1);
     }
   else
@@ -2281,6 +2421,7 @@ static clib_error_t *
 session_main_loop_init (vlib_main_t * vm)
 {
   session_main_t *smm = &session_main;
+  clib_error_t *error = 0;
 
   if (smm->session_enable_asap)
     {
@@ -2289,8 +2430,11 @@ session_main_loop_init (vlib_main_t * vm)
 					       smm->rt_engine_type };
 
       vlib_worker_thread_barrier_sync (vm);
-      vnet_session_enable_disable (vm, &args);
+      error = vnet_session_enable_disable (vm, &args);
       vlib_worker_thread_barrier_release (vm);
+
+      if (error)
+	return error;
     }
   return 0;
 }

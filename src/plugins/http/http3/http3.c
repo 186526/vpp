@@ -5,10 +5,12 @@
 #include <http/http3/http3.h>
 #include <http/http3/frame.h>
 #include <http/http3/qpack.h>
-#include <http/http_timer.h>
 #include <http/http_status_codes.h>
 
 #define HTTP3_SERVER_MAX_STREAM_ID (HTTP_VARINT_MAX - 3)
+
+/* estimated http response/request overhead, excluded app headers and target */
+#define HTTP3_HEADERS_OVERHEAD 256
 
 static http_token_t http3_ext_connect_proto[] = { { http_token_lit ("bug") },
 #define _(sym, str) { http_token_lit (str) },
@@ -58,6 +60,15 @@ http3_stream_alloc_req (u32 stream_index, clib_thread_index_t thread_index, u8 i
 }
 
 static_always_inline void
+http3_req_free (http_ctx_t *req)
+{
+  vec_free (req->headers);
+  vec_free (req->target);
+  http_buffer_free (&req->tx_buf);
+  http_ctx_free (req);
+}
+
+static_always_inline void
 http3_stream_free_req (http_ctx_t *stream)
 {
   http_ctx_t *req;
@@ -66,16 +77,13 @@ http3_stream_free_req (http_ctx_t *stream)
   req = http_ctx_get_w_thread (stream->http_req_index, stream->c_thread_index);
   HTTP_DBG (1, "req [%u]%x", stream->c_thread_index,
 	    ((http_req_handle_t) req->hr_req_handle).req_index);
-  vec_free (req->headers);
-  vec_free (req->target);
-  http_buffer_free (&req->tx_buf);
   stream->http_req_index = SESSION_INVALID_INDEX;
   if (req->req_flags & HTTP_REQ_F_IS_PARENT)
     {
       hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
       hc->hc_parent_req_index = SESSION_INVALID_INDEX;
     }
-  http_ctx_free (req);
+  http3_req_free (req);
 }
 
 static_always_inline void
@@ -90,7 +98,7 @@ http3_stream_free_req_w_index (u32 req_index, clib_thread_index_t thread_index, 
       hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
       hc->hc_parent_req_index = SESSION_INVALID_INDEX;
     }
-  http_ctx_free (req);
+  http3_req_free (req);
 }
 
 static_always_inline void
@@ -144,8 +152,13 @@ http3_stream_terminate (http_ctx_t *stream, http_ctx_t *req, http3_error_t err)
   ASSERT (stream->flags & HTTP_CONN_F_BIDIRECTIONAL_STREAM);
 
   http3_set_application_error_code (stream, err);
-  if (!(req->req_flags & HTTP_REQ_F_APP_CLOSED) || !(stream->flags & HTTP_CONN_F_NO_APP_SESSION))
-    session_transport_reset_notify (&req->connection);
+  if (!(stream->flags & HTTP_CONN_F_NO_APP_SESSION))
+    {
+      if (!(req->req_flags & HTTP_REQ_F_APP_CLOSED))
+	session_transport_reset_notify (&req->connection);
+      else
+	session_transport_closed_notify (&req->connection);
+    }
   http_reset_transport_stream (stream);
 }
 
@@ -158,9 +171,13 @@ http3_conn_terminate (http_ctx_t *hc, http3_error_t err)
   if (hc->hc_parent_req_index != SESSION_INVALID_INDEX)
     {
       parent_req = http_ctx_get_w_thread (hc->hc_parent_req_index, hc->c_thread_index);
-      if (!(parent_req->req_flags & HTTP_REQ_F_APP_CLOSED) ||
-	  !(parent_req->req_flags & HTTP_CONN_F_NO_APP_SESSION))
-	session_transport_reset_notify (&parent_req->connection);
+      if (!(parent_req->req_flags & HTTP_CONN_F_NO_APP_SESSION))
+	{
+	  if (!(parent_req->req_flags & HTTP_REQ_F_APP_CLOSED))
+	    session_transport_reset_notify (&parent_req->connection);
+	  else
+	    session_transport_closed_notify (&parent_req->connection);
+	}
     }
   http_disconnect_transport (hc);
 }
@@ -207,6 +224,8 @@ http3_stream_ctx_reset (http_ctx_t *old_stream, http_ctx_t *req)
       /* not much to do here, just notify app */
       if (!(req->req_flags & HTTP_REQ_F_APP_CLOSED))
 	session_transport_reset_notify (&req->connection);
+      else
+	session_transport_closed_notify (&req->connection);
       return;
     }
   new_stream->http_req_index = req_index;
@@ -218,9 +237,10 @@ http3_conn_init (u32 parent_index, clib_thread_index_t thread_index, http_ctx_t 
 {
   http_main_t *hm = &http_main;
   http_ctx_t *ctrl_stream;
-  u8 *buf, *p;
+  u8 *p;
+  u32 hc_index = hc->hc_hc_index;
 
-  /*open control stream */
+  /* open control stream */
   if (http_connect_transport_stream (parent_index, thread_index, 1,
 				     &ctrl_stream))
     {
@@ -229,16 +249,25 @@ http3_conn_init (u32 parent_index, clib_thread_index_t thread_index, http_ctx_t 
       return -1;
     }
   ctrl_stream->http_req_index = SESSION_INVALID_INDEX;
+  /* pool grow, regrab connection */
+  hc = http_ctx_get_w_thread (hc_index, thread_index);
   hc->our_ctrl_stream_index = ctrl_stream->hc_hc_index;
+  hc->settings = hm->h3_settings;
+  /* adjust settings according to app rx_fifo size */
+  hc->settings.max_field_section_size =
+    clib_min (hc->settings.max_field_section_size, hc->hc_app_rx_fifo_size - sizeof (http_msg_t));
   http_stats_ctrl_streams_opened_inc (thread_index);
 
-  buf = http_get_tx_buf (ctrl_stream);
-  /* write stream type first */
-  p = http_encode_varint (buf, HTTP3_STREAM_TYPE_CONTROL);
-  vec_set_len (buf, (p - buf));
+  vec_reset_length (http_tx_buf (ctrl_stream));
+  /* write stream type first; reserve the bytes via vec_add2() so the
+   * buffer is grown/unpoisoned before writing through the raw pointer */
+  vec_add2 (http_tx_buf (ctrl_stream), p, http_varint_len (HTTP3_STREAM_TYPE_CONTROL));
+  http_encode_varint (p, HTTP3_STREAM_TYPE_CONTROL);
   /* write settings frame */
-  http3_frame_settings_write (&hm->h3_settings, &buf);
-  http_io_ts_write (ctrl_stream, buf, vec_len (buf), 0);
+  http3_frame_settings_write (&hm->h3_settings, &http_tx_buf (ctrl_stream));
+  /* this should not fail, it's fresh fifo with 4kB chunk */
+  http_io_ts_write (ctrl_stream, http_tx_buf (ctrl_stream), vec_len (http_tx_buf (ctrl_stream)), 0,
+		    0);
   http_io_ts_after_write (ctrl_stream, 1);
   return 0;
 }
@@ -247,15 +276,16 @@ static_always_inline void
 http3_send_goaway (http_ctx_t *hc)
 {
   http_ctx_t *ctrl_stream;
-  u8 *buf;
   /* for client set to 0 since we don't support push for server use max stream id */
   u64 stream_or_push_id = hc->flags & HTTP_CONN_F_IS_SERVER ? HTTP3_SERVER_MAX_STREAM_ID : 0;
 
   ctrl_stream = http_ctx_get_w_thread (hc->our_ctrl_stream_index, hc->c_thread_index);
-  buf = http_get_tx_buf (ctrl_stream);
-  http3_frame_goaway_write (stream_or_push_id, &buf);
-  http_io_ts_write (ctrl_stream, buf, vec_len (buf), 0);
-  http_io_ts_after_write (ctrl_stream, 1);
+  vec_reset_length (http_tx_buf (ctrl_stream));
+  http3_frame_goaway_write (stream_or_push_id, &http_tx_buf (ctrl_stream));
+  /* we can ommit this one, worst case we just close quic connection */
+  if (PREDICT_TRUE (!http_io_ts_write (ctrl_stream, http_tx_buf (ctrl_stream),
+				       vec_len (http_tx_buf (ctrl_stream)), 0, 1)))
+    http_io_ts_after_write (ctrl_stream, 1);
 }
 
 static void
@@ -272,6 +302,11 @@ http3_stream_app_close (http_ctx_t *req, http_ctx_t *stream, u8 is_shutdown)
   HTTP_DBG (1, "nothing more to send, confirm close");
   session_transport_closed_notify (&req->connection);
   http_stats_app_streams_closed_inc (stream->c_thread_index);
+  if (!is_shutdown && stream->http_req_index != SESSION_INVALID_INDEX)
+    {
+      HTTP_DBG (1, "closing stream");
+      http_close_transport_stream (stream);
+    }
 }
 
 static void
@@ -310,7 +345,7 @@ http3_stream_app_close_tunnel (http_ctx_t *req, http_ctx_t *stream, u8 is_shutdo
   /* Wait for all data to be written to ts */
   if (http_io_as_max_read (req))
     {
-      HTTP_DBG (1, "wait for all data to be written to ts");
+      HTTP_DBG (1, "wait for all data to be written to ts, %U", format_http_conn_state, stream);
       stream->state = HTTP_CONN_STATE_APP_CLOSED;
       return;
     }
@@ -320,7 +355,7 @@ http3_stream_app_close_tunnel (http_ctx_t *req, http_ctx_t *stream, u8 is_shutdo
     case HTTP_CONN_STATE_ESTABLISHED:
     case HTTP_CONN_STATE_APP_CLOSED: /* postponed cleanup */
       HTTP_DBG (1, "app want to close tunnel");
-      if (!is_shutdown && http_io_ts_max_read (stream))
+      if (!(req->req_flags & HTTP_REQ_F_SHUTDOWN_TUNNEL) && http_io_ts_max_read (stream))
 	{
 	  if (req->req_flags & HTTP_REQ_F_IS_PARENT)
 	    {
@@ -334,7 +369,13 @@ http3_stream_app_close_tunnel (http_ctx_t *req, http_ctx_t *stream, u8 is_shutdo
 	  return;
 	}
       HTTP_DBG (1, "nothing more to send, closing tunnel");
-      http_half_close_transport_stream (stream);
+      if (stream->flags & HTTP_CONN_F_TUNNEL_RX_CLOSED)
+	{
+	  http_stats_app_streams_closed_inc (stream->c_thread_index);
+	  http_close_transport_stream (stream);
+	}
+      else
+	http_half_close_transport_stream (stream);
       break;
     case HTTP_CONN_STATE_TRANSPORT_CLOSED:
       HTTP_DBG (1, "app confirmed tunnel close");
@@ -347,35 +388,40 @@ http3_stream_app_close_tunnel (http_ctx_t *req, http_ctx_t *stream, u8 is_shutdo
     }
 }
 
-static_always_inline void
-http3_stream_update_conn_timer (http_ctx_t *stream)
-{
-  ASSERT (http_hc_is_valid (stream->hc_http_conn_index, stream->c_thread_index));
-  http_ctx_t *hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
-  http_conn_timer_update (hc);
-}
-
 /*************************************/
 /* request state machine handlers TX */
 /*************************************/
 
 static http_sm_result_t
 http3_req_state_wait_app_reply (http_ctx_t *stream, http_ctx_t *req, transport_send_params_t *sp,
-				http3_error_t *error, u32 *n_deq)
+				http3_error_t *error, u32 *n_sent)
 {
   http_msg_t msg;
   hpack_response_control_data_t control_data;
-  u8 *response, *date, *app_headers = 0;
+  u8 *date, *app_headers = 0;
   u32 headers_len, n_written;
   u8 fh_buf[HTTP3_FRAME_HEADER_MAX_LEN];
   u8 fh_len;
   http_sm_result_t rv = HTTP_SM_STOP;
   http_req_state_t new_state;
 
-  http_get_app_msg (req, &msg);
+  http_get_app_msg (req, &msg, 1);
   ASSERT (msg.type == HTTP_MSG_REPLY);
 
-  response = http_get_tx_buf (stream);
+  /* make sure ts tx fifo can actually buffer response message, this should be overestimated since
+   * strings are huffman encoded, cap it up to fifo size */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (
+	stream, clib_min (HTTP3_HEADERS_OVERHEAD + msg.data.headers_len,
+			  http_io_ts_fifo_size (stream, 0)))))
+    {
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (stream->c_thread_index);
+      return HTTP_SM_STOP;
+    }
+
+  http_io_as_drain (req, sizeof (msg));
+
+  vec_reset_length (http_tx_buf (stream));
   date = format (0, "%U", format_http_time_now, stream);
 
   control_data.content_len = msg.data.body_len;
@@ -418,15 +464,18 @@ http3_req_state_wait_app_reply (http_ctx_t *stream, http_ctx_t *req, transport_s
     app_headers = http_get_app_header_list (req, &msg);
 
   qpack_serialize_response (app_headers, msg.data.headers_len, &control_data,
-			    &response);
+			    &http_tx_buf (stream));
   vec_free (date);
-  headers_len = vec_len (response);
+  headers_len = vec_len (http_tx_buf (stream));
 
   fh_len =
     http3_frame_header_write (HTTP3_FRAME_TYPE_HEADERS, headers_len, fh_buf);
 
-  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { response, headers_len } };
-  n_written = http_io_ts_write_segs (stream, segs, 2, 0);
+  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { http_tx_buf (stream), headers_len } };
+  /* if this assert adjust formula in the beginning where we try to provision ts fifo chunks */
+  ASSERT ((HTTP3_HEADERS_OVERHEAD + msg.data.headers_len) > headers_len);
+  n_written = http_io_ts_write_segs (stream, segs, 2, 0, 0);
+  *n_sent += n_written;
   ASSERT (n_written == (fh_len + headers_len));
 
   if (msg.data.body_len)
@@ -443,7 +492,6 @@ http3_req_state_wait_app_reply (http_ctx_t *stream, http_ctx_t *req, transport_s
 	http3_stream_close (stream, req);
     }
 
-  http_io_ts_after_write (stream, 0);
   http_stats_responses_sent_inc (stream->c_thread_index);
 
   return rv;
@@ -451,20 +499,33 @@ http3_req_state_wait_app_reply (http_ctx_t *stream, http_ctx_t *req, transport_s
 
 static http_sm_result_t
 http3_req_state_wait_app_method (http_ctx_t *stream, http_ctx_t *req, transport_send_params_t *sp,
-				 http3_error_t *error, u32 *n_deq)
+				 http3_error_t *error, u32 *n_sent)
 {
   http_msg_t msg;
   hpack_request_control_data_t control_data;
-  u8 *request, *app_headers = 0;
+  u8 *app_headers = 0;
   u32 headers_len, n_written;
   u8 fh_buf[HTTP3_FRAME_HEADER_MAX_LEN];
   u8 fh_len;
   http_req_state_t new_state = HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY;
 
-  http_get_app_msg (req, &msg);
+  http_get_app_msg (req, &msg, 1);
   ASSERT (msg.type == HTTP_MSG_REQUEST);
 
-  request = http_get_tx_buf (stream);
+  /* make sure ts tx fifo can actually buffer request message, this should be overestimated since
+   * strings are huffman encoded, cap it up to fifo size */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (
+	stream, clib_min (HTTP3_HEADERS_OVERHEAD + msg.data.headers_len + msg.data.target_path_len,
+			  http_io_ts_fifo_size (stream, 0)))))
+    {
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (stream->c_thread_index);
+      return HTTP_SM_STOP;
+    }
+
+  http_io_as_drain (req, sizeof (msg));
+
+  vec_reset_length (http_tx_buf (stream));
 
   control_data.method = msg.method_type;
   control_data.parsed_bitmap = HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
@@ -530,16 +591,17 @@ http3_req_state_wait_app_method (http_ctx_t *stream, http_ctx_t *req, transport_
   if (msg.data.headers_len)
     app_headers = http_get_app_header_list (req, &msg);
 
-  qpack_serialize_request (app_headers, msg.data.headers_len, &control_data,
-			   &request);
+  qpack_serialize_request (app_headers, msg.data.headers_len, &control_data, &http_tx_buf (stream));
 
-  headers_len = vec_len (request);
+  headers_len = vec_len (http_tx_buf (stream));
 
   fh_len =
     http3_frame_header_write (HTTP3_FRAME_TYPE_HEADERS, headers_len, fh_buf);
 
-  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { request, headers_len } };
-  n_written = http_io_ts_write_segs (stream, segs, 2, 0);
+  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { http_tx_buf (stream), headers_len } };
+  /* if this assert adjust formula in the beginning where we try to provision ts fifo chunks */
+  ASSERT ((HTTP3_HEADERS_OVERHEAD + msg.data.headers_len + msg.data.target_path_len) > headers_len);
+  n_written = http_io_ts_write_segs (stream, segs, 2, 0, 0);
   ASSERT (n_written == (fh_len + headers_len));
 
   if (msg.data.body_len)
@@ -554,16 +616,16 @@ http3_req_state_wait_app_method (http_ctx_t *stream, http_ctx_t *req, transport_
       http_half_close_transport_stream (stream);
     }
 
-  http_io_ts_after_write (stream, 0);
+  *n_sent += n_written;
   http_req_state_change (req, new_state);
   http_stats_requests_sent_inc (stream->c_thread_index);
 
-  return HTTP_SM_STOP;
+  return new_state == HTTP_REQ_STATE_APP_IO_MORE_DATA ? HTTP_SM_CONTINUE : HTTP_SM_STOP;
 }
 
 static http_sm_result_t
 http3_req_state_app_io_more_data (http_ctx_t *stream, http_ctx_t *req, transport_send_params_t *sp,
-				  http3_error_t *error, u32 *n_deq)
+				  http3_error_t *error, u32 *n_sent)
 {
   http_buffer_t *hb = &req->tx_buf;
   u32 max_write, n_read, n_segs, n_written;
@@ -577,6 +639,7 @@ http3_req_state_app_io_more_data (http_ctx_t *stream, http_ctx_t *req, transport
   if (max_write <= HTTP3_FRAME_HEADER_MAX_LEN)
     {
       HTTP_DBG (1, "ts tx fifo full");
+      http_stats_ts_fifo_efull_inc (stream->c_thread_index);
       http_req_deschedule (req, sp);
       http_io_ts_add_want_deq_ntf (stream);
       return HTTP_SM_STOP;
@@ -592,12 +655,21 @@ http3_req_state_app_io_more_data (http_ctx_t *stream, http_ctx_t *req, transport
 
   ASSERT (n_read);
 
+  /* make sure ts tx fifo can actually buffer frame */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (stream, n_read + HTTP3_FRAME_HEADER_MAX_LEN)))
+    {
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (stream->c_thread_index);
+      return HTTP_SM_STOP;
+    }
+
   fh_len = http3_frame_header_write (HTTP3_FRAME_TYPE_DATA, n_read, fh_buf);
   vec_validate (segs, 0);
   segs[0].len = fh_len;
   segs[0].data = fh_buf;
   vec_append (segs, app_segs);
-  n_written = http_io_ts_write_segs (stream, segs, n_segs + 1, sp);
+  n_written = http_io_ts_write_segs (stream, segs, n_segs + 1, sp, 0);
+  *n_sent += n_written;
   n_written -= fh_len;
   ASSERT (n_written == n_read);
   vec_free (segs);
@@ -618,14 +690,13 @@ http3_req_state_app_io_more_data (http_ctx_t *stream, http_ctx_t *req, transport
 	  http_req_state_change (req, HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY);
 	}
     }
-  http_io_ts_after_write (stream, finished);
 
   return HTTP_SM_STOP;
 }
 
 static http_sm_result_t
 http3_req_state_tunnel_tx (http_ctx_t *stream, http_ctx_t *req, transport_send_params_t *sp,
-			   http3_error_t *error, u32 *n_deq)
+			   http3_error_t *error, u32 *n_sent)
 {
   u32 max_write, max_read, n_read, n_segs = 2, n_written;
   svm_fifo_seg_t segs[n_segs + 1];
@@ -642,6 +713,7 @@ http3_req_state_tunnel_tx (http_ctx_t *stream, http_ctx_t *req, transport_send_p
   if (max_write <= HTTP3_FRAME_HEADER_MAX_LEN)
     {
       HTTP_DBG (1, "ts tx fifo full");
+      http_stats_ts_fifo_efull_inc (stream->c_thread_index);
       http_req_deschedule (req, sp);
       http_io_ts_add_want_deq_ntf (stream);
       return HTTP_SM_STOP;
@@ -651,23 +723,31 @@ http3_req_state_tunnel_tx (http_ctx_t *stream, http_ctx_t *req, transport_send_p
 
   n_read = http_io_as_read_segs (req, segs + 1, &n_segs, max_read);
 
+  /* make sure ts tx fifo can actually buffer frame */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (stream, n_read + HTTP3_FRAME_HEADER_MAX_LEN)))
+    {
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (stream->c_thread_index);
+      return HTTP_SM_STOP;
+    }
+
   fh_len = http3_frame_header_write (HTTP3_FRAME_TYPE_DATA, n_read, fh_buf);
   segs[0].len = fh_len;
   segs[0].data = fh_buf;
-  n_written = http_io_ts_write_segs (stream, segs, n_segs + 1, sp);
+  n_written = http_io_ts_write_segs (stream, segs, n_segs + 1, sp, 0);
+  *n_sent += n_written;
   n_written -= fh_len;
   HTTP_DBG (1, "written %lu", n_written);
   ASSERT (n_written == n_read);
   http_io_as_drain (req, n_written);
-  http_io_ts_after_write (stream, 0);
 
   return HTTP_SM_STOP;
 }
 
 static_always_inline http_sm_result_t
 http3_req_state_udp_tunnel_tx_inline (http_ctx_t *stream, http_ctx_t *req,
-				      transport_send_params_t *sp, http3_error_t *error, u32 *n_deq,
-				      u8 is_draft03)
+				      transport_send_params_t *sp, http3_error_t *error,
+				      u32 *n_sent, u8 is_draft03)
 {
   u32 max_read, max_write, n_written, dgram_size, capsule_size, n_segs = 2;
   session_dgram_hdr_t hdr;
@@ -700,10 +780,22 @@ http3_req_state_udp_tunnel_tx_inline (http_ctx_t *stream, http_ctx_t *req,
 				  HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD)))
     {
       HTTP_DBG (1, "ts tx fifo full");
+      http_stats_ts_fifo_efull_inc (stream->c_thread_index);
       http_req_deschedule (req, sp);
       http_io_ts_add_want_deq_ntf (stream);
       return HTTP_SM_STOP;
     }
+
+  /* make sure ts tx fifo can actually buffer frame */
+  if (PREDICT_FALSE (
+	http_io_ts_provision_chunks (stream, hdr.data_length + HTTP3_FRAME_HEADER_MAX_LEN +
+					       HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD)))
+    {
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (stream->c_thread_index);
+      return HTTP_SM_STOP;
+    }
+
   http_io_as_drain (req, sizeof (hdr));
   /* create capsule header */
   payload = http_encap_udp_payload_datagram (capsule_header, hdr.data_length, is_draft03);
@@ -717,27 +809,27 @@ http3_req_state_udp_tunnel_tx_inline (http_ctx_t *stream, http_ctx_t *req,
   segs[0].data = fh_buf;
   segs[1].len = capsule_header_len;
   segs[1].data = capsule_header;
-  n_written = http_io_ts_write_segs (stream, segs, n_segs + 2, 0);
+  n_written = http_io_ts_write_segs (stream, segs, n_segs + 2, 0, 0);
+  *n_sent += n_written;
   ASSERT (n_written == (fh_len + capsule_size));
   http_io_as_drain (req, hdr.data_length);
-  http_io_ts_after_write (stream, 0);
   HTTP_DBG (1, "capsule payload len %lu", hdr.data_length);
   return (max_read - dgram_size) ? HTTP_SM_CONTINUE : HTTP_SM_STOP;
 }
 
 static http_sm_result_t
 http3_req_state_udp_tunnel_tx (http_ctx_t *stream, http_ctx_t *req, transport_send_params_t *sp,
-			       http3_error_t *error, u32 *n_deq)
+			       http3_error_t *error, u32 *n_sent)
 {
-  return http3_req_state_udp_tunnel_tx_inline (stream, req, sp, error, n_deq, 0);
+  return http3_req_state_udp_tunnel_tx_inline (stream, req, sp, error, n_sent, 0);
 }
 
 static http_sm_result_t
 http3_req_state_udp_tunnel_draft03_tx (http_ctx_t *stream, http_ctx_t *req,
 				       transport_send_params_t *sp, http3_error_t *error,
-				       u32 *n_deq)
+				       u32 *n_sent)
 {
-  return http3_req_state_udp_tunnel_tx_inline (stream, req, sp, error, n_deq, 1);
+  return http3_req_state_udp_tunnel_tx_inline (stream, req, sp, error, n_sent, 1);
 }
 
 static_always_inline void
@@ -746,7 +838,6 @@ http3_stream_resp_not_implemented (http_ctx_t *stream, http_ctx_t *req)
   u8 fh_buf[HTTP3_FRAME_HEADER_MAX_LEN];
   u8 fh_len;
   u32 headers_len, n_written;
-  u8 *response = http_get_tx_buf (stream);
   u8 *date = format (0, "%U", format_http_time_now, stream);
   hpack_response_control_data_t control_data = {
     .content_len = 0,
@@ -757,12 +848,14 @@ http3_stream_resp_not_implemented (http_ctx_t *stream, http_ctx_t *req)
     .sc = HTTP_STATUS_NOT_IMPLEMENTED,
   };
 
-  qpack_serialize_response (0, 0, &control_data, &response);
+  vec_reset_length (http_tx_buf (stream));
+  qpack_serialize_response (0, 0, &control_data, &http_tx_buf (stream));
   vec_free (date);
-  headers_len = vec_len (response);
+  headers_len = vec_len (http_tx_buf (stream));
   fh_len = http3_frame_header_write (HTTP3_FRAME_TYPE_HEADERS, headers_len, fh_buf);
-  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { response, headers_len } };
-  n_written = http_io_ts_write_segs (stream, segs, 2, 0);
+  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { http_tx_buf (stream), headers_len } };
+  /* this should not fail, it's fresh fifo with 4kB chunk and we are sending small response */
+  n_written = http_io_ts_write_segs (stream, segs, 2, 0, 0);
   ASSERT (n_written == (fh_len + headers_len));
   http3_stream_close (stream, req);
   http_io_ts_after_write (stream, 0);
@@ -795,6 +888,43 @@ http3_stream_resp_not_implemented (http_ctx_t *stream, http_ctx_t *req)
     }                                                                                              \
   while (0);
 
+static void
+http3_send_431 (http_ctx_t *stream, http_ctx_t *req)
+{
+  hpack_response_control_data_t control_data;
+  u8 *date;
+  u8 fh_buf[HTTP3_FRAME_HEADER_MAX_LEN];
+  u8 fh_len;
+  u32 headers_len;
+
+  ASSERT (stream->flags & HTTP_CONN_F_IS_SERVER);
+  vec_reset_length (http_tx_buf (stream));
+  date = format (0, "%U", format_http_time_now, stream);
+  control_data.content_len = HPACK_ENCODER_SKIP_CONTENT_LEN;
+  control_data.server_name = stream->app_name;
+  control_data.server_name_len = vec_len (stream->app_name);
+  control_data.date = date;
+  control_data.date_len = vec_len (date);
+  control_data.sc = HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
+  qpack_serialize_response (0, 0, &control_data, &http_tx_buf (stream));
+  vec_free (date);
+  headers_len = vec_len (http_tx_buf (stream));
+  fh_len = http3_frame_header_write (HTTP3_FRAME_TYPE_HEADERS, headers_len, fh_buf);
+  svm_fifo_seg_t segs[2] = { { fh_buf, fh_len }, { http_tx_buf (stream), headers_len } };
+  /* this should not fail, it's fresh fifo with 4kB chunk and we are sending small response */
+  http_io_ts_write_segs (stream, segs, 2, 0, 0);
+  http_io_ts_after_write (stream, 0);
+  http_stats_responses_sent_inc (stream->c_thread_index);
+  /* notify app that nothing will happen */
+  if (!(req->req_flags & HTTP_REQ_F_APP_CLOSED))
+    session_transport_reset_notify (&req->connection);
+  else
+    session_transport_closed_notify (&req->connection);
+  http_close_transport_stream (stream);
+  http_io_ts_after_write (stream, 0);
+  http_stats_responses_sent_inc (stream->c_thread_index);
+}
+
 static http_sm_result_t
 http3_req_state_wait_transport_method (http_ctx_t *stream, http_ctx_t *req,
 				       transport_send_params_t *sp, http3_error_t *error,
@@ -808,6 +938,14 @@ http3_req_state_wait_transport_method (http_ctx_t *stream, http_ctx_t *req,
   u8 *rx_buf, *p;
   http_sm_result_t res = HTTP_SM_STOP;
 
+  if (req->fh.length == 0)
+    {
+      HTTP_DBG (1, "empty headers frame");
+      *n_deq = 0;
+      http3_stream_terminate (stream, req, HTTP3_ERROR_MESSAGE_ERROR);
+      return HTTP_SM_STOP;
+    }
+
   if (http_io_ts_max_read (stream) < req->fh.length)
     {
       HTTP_DBG (1, "headers frame incomplete");
@@ -819,24 +957,32 @@ http3_req_state_wait_transport_method (http_ctx_t *stream, http_ctx_t *req,
 
   http_stats_requests_received_inc (stream->c_thread_index);
 
-  rx_buf = http_get_rx_buf (stream);
-  vec_validate (rx_buf, req->fh.length - 1);
+  rx_buf = http_get_rx_buf_len (stream, req->fh.length);
   http_io_ts_read (stream, rx_buf, req->fh.length, 0);
   *n_deq = req->fh.length;
 
   hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
-  *error =
-    qpack_parse_request (rx_buf, req->fh.length, wrk->header_list, vec_len (wrk->header_list),
-			 &control_data, &req->headers, &hc->qpack_decoder_ctx);
+  *error = qpack_parse_request (rx_buf, req->fh.length, wrk->header_list,
+				hc->settings.max_field_section_size, &control_data, &req->headers,
+				&hc->qpack_decoder_ctx);
   if (*error != HTTP3_ERROR_NO_ERROR)
     {
       HTTP_DBG (1, "qpack_parse_request failed: %U", format_http3_error, *error);
-      /* message error is only stream error, otherwise it's connection error */
+      /* message error is only stream error */
       if (*error == HTTP3_ERROR_MESSAGE_ERROR)
 	{
 	  http3_stream_terminate (stream, req, HTTP3_ERROR_MESSAGE_ERROR);
 	  return HTTP_SM_STOP;
 	}
+      /* internal error is returned only when uncompressed headers exceeded maximum value, in this
+       * case we should response with 431 (Request Header Fields Too Large) status code */
+      else if (*error == HTTP3_ERROR_INTERNAL_ERROR)
+	{
+	  HTTP_DBG (1, "MAX_FIELD_SECTION_SIZE exceeded");
+	  http3_send_431 (stream, req);
+	  return HTTP_SM_STOP;
+	}
+      /* otherwise it's connection error */
       return HTTP_SM_ERROR;
     }
 
@@ -1021,6 +1167,14 @@ http3_req_state_wait_transport_reply (http_ctx_t *stream, http_ctx_t *req,
   u8 *rx_buf;
   http_sm_result_t res = HTTP_SM_STOP;
 
+  if (req->fh.length == 0)
+    {
+      HTTP_DBG (1, "empty headers frame");
+      *n_deq = 0;
+      http3_stream_terminate (stream, req, HTTP3_ERROR_MESSAGE_ERROR);
+      return HTTP_SM_STOP;
+    }
+
   if (http_io_ts_max_read (stream) < req->fh.length)
     {
       HTTP_DBG (1, "headers frame incomplete");
@@ -1031,17 +1185,16 @@ http3_req_state_wait_transport_reply (http_ctx_t *stream, http_ctx_t *req,
 
   http_stats_responses_received_inc (stream->c_thread_index);
 
-  rx_buf = http_get_rx_buf (stream);
-  vec_validate (rx_buf, req->fh.length - 1);
+  rx_buf = http_get_rx_buf_len (stream, req->fh.length);
   http_io_ts_read (stream, rx_buf, req->fh.length, 0);
   *n_deq = req->fh.length;
 
   hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
 
   vec_reset_length (req->headers);
-  *error =
-    qpack_parse_response (rx_buf, req->fh.length, wrk->header_list, vec_len (wrk->header_list),
-			  &control_data, &req->headers, &hc->qpack_decoder_ctx);
+  *error = qpack_parse_response (rx_buf, req->fh.length, wrk->header_list,
+				 hc->settings.max_field_section_size, &control_data, &req->headers,
+				 &hc->qpack_decoder_ctx);
   if (*error != HTTP3_ERROR_NO_ERROR)
     {
       HTTP_DBG (1, "qpack_parse_response failed");
@@ -1153,6 +1306,7 @@ http3_req_state_transport_io_more_data (http_ctx_t *stream, http_ctx_t *req,
   if (max_enq == 0)
     {
       HTTP_DBG (1, "app's rx fifo full");
+      http_stats_as_fifo_efull_inc (stream->c_thread_index);
       http_io_as_add_want_deq_ntf (req);
       *n_deq = 0;
       return HTTP_SM_STOP;
@@ -1232,6 +1386,7 @@ http3_req_state_tunnel_rx (http_ctx_t *stream, http_ctx_t *req, transport_send_p
   if (max_enq == 0)
     {
       HTTP_DBG (1, "app's rx fifo full");
+      http_stats_as_fifo_efull_inc (stream->c_thread_index);
       http_io_as_add_want_deq_ntf (req);
       *n_deq = 0;
       return HTTP_SM_STOP;
@@ -1260,6 +1415,14 @@ http3_req_state_udp_tunnel_rx_inline (http_ctx_t *stream, http_ctx_t *req,
   u32 dgram_size;
   session_dgram_hdr_t hdr;
 
+  if (req->fh.length == 0)
+    {
+      HTTP_DBG (1, "empty data frame");
+      *n_deq = 0;
+      http3_stream_terminate (stream, req, HTTP3_ERROR_MESSAGE_ERROR);
+      return HTTP_SM_STOP;
+    }
+
   if (http_io_ts_max_read (stream) < req->fh.length)
     {
       HTTP_DBG (1, "data frame incomplete");
@@ -1268,8 +1431,7 @@ http3_req_state_udp_tunnel_rx_inline (http_ctx_t *stream, http_ctx_t *req,
       return HTTP_SM_ERROR;
     }
 
-  rx_buf = http_get_rx_buf (stream);
-  vec_validate (rx_buf, req->fh.length - 1);
+  rx_buf = http_get_rx_buf_len (stream, req->fh.length);
   http_io_ts_read (stream, rx_buf, req->fh.length, 1);
   rv = http_decap_udp_payload_datagram (rx_buf, req->fh.length, &payload_offset, &payload_len,
 					is_draft03);
@@ -1307,6 +1469,7 @@ http3_req_state_udp_tunnel_rx_inline (http_ctx_t *stream, http_ctx_t *req,
   if (http_io_as_max_write (req) < dgram_size)
     {
       HTTP_DBG (1, "app's rx fifo full");
+      http_stats_as_fifo_efull_inc (stream->c_thread_index);
       http_io_as_add_want_deq_ntf (req);
       *n_deq = 0;
       return HTTP_SM_STOP;
@@ -1390,10 +1553,11 @@ http3_req_run_tx_state_machine (http_ctx_t *stream, http_ctx_t *req, transport_s
 {
   http_sm_result_t res;
   http3_error_t error;
+  u32 n_sent = 0;
 
   do
     {
-      res = tx_state_funcs[req->req_state](stream, req, sp, &error, 0);
+      res = tx_state_funcs[req->req_state](stream, req, sp, &error, &n_sent);
       if (res == HTTP_SM_ERROR)
 	{
 	  HTTP_DBG (1, "protocol error %U", format_http3_error, error);
@@ -1401,6 +1565,9 @@ http3_req_run_tx_state_machine (http_ctx_t *stream, http_ctx_t *req, transport_s
 	}
     }
   while (res == HTTP_SM_CONTINUE);
+
+  if (n_sent)
+    http_io_ts_after_write (stream, 0);
 
   return HTTP3_ERROR_NO_ERROR;
 }
@@ -1526,6 +1693,7 @@ http3_stream_read_goaway (http_ctx_t *req, http_ctx_t *stream, u32 *to_deq,
       return -1;
     }
   hc = http_ctx_get_w_thread (stream->hc_http_conn_index, stream->c_thread_index);
+  http_stats_goaway_received_inc (hc->c_thread_index);
   /* graceful shutdown (no new streams for client) */
   if (!(stream->flags & HTTP_CONN_F_IS_SERVER) && hc->hc_parent_req_index != SESSION_INVALID_INDEX)
     {
@@ -1721,7 +1889,14 @@ http3_stream_transport_rx_req (http_ctx_t *req, http_ctx_t *stream, http_req_sta
   if (res == HTTP_SM_ERROR)
     {
     error:
-      if (err != HTTP3_ERROR_INCOMPLETE)
+      if (err == HTTP3_ERROR_INCOMPLETE)
+	{
+	  /* this should prevent quic stream to stuck if we can't read all data in fifo, quic want
+	   * notification on transition from full or to empty */
+	  http_io_ts_force_rx_evt (stream);
+	  return 0;
+	}
+      else
 	http3_stream_error_terminate_conn (stream, req, err);
     }
 
@@ -1948,9 +2123,6 @@ http3_app_tx_callback (http_ctx_t *stream, u32 req_index, transport_send_params_
       http3_stream_error_terminate_conn (stream, req, err);
       return;
     }
-
-  /* reset http connection expiration timer */
-  http3_stream_update_conn_timer (stream);
 }
 
 static void
@@ -1966,9 +2138,6 @@ http3_app_rx_evt_callback (http_ctx_t *stream, u32 req_index, clib_thread_index_
   req = http_ctx_get_w_thread (req_index, thread_index);
   n_deq = req->transport_rx_cb (req, stream);
   http_io_ts_program_rx_evt (stream, n_deq);
-
-  /* reset http connection expiration timer */
-  http3_stream_update_conn_timer (stream);
 }
 
 static void
@@ -2090,9 +2259,6 @@ http3_transport_rx_callback (http_ctx_t *stream)
   /* pool might grow, regrab stream */
   stream = http_ctx_get_w_thread (stream_index, thread_index);
   http_io_ts_program_rx_evt (stream, n_deq);
-
-  /* reset http connection expiration timer */
-  http3_stream_update_conn_timer (stream);
 }
 
 static void
@@ -2228,6 +2394,11 @@ http3_transport_stream_close_callback (http_ctx_t *stream)
 	  /* for tunnel peer can initiate or confirm tunnel close */
 	  if (req->req_flags & HTTP_REQ_F_IS_TUNNEL)
 	    {
+	      if (http_io_ts_max_read (stream))
+		{
+		  HTTP_DBG (1, "unread data");
+		  return;
+		}
 	      if (req->req_flags & HTTP_REQ_F_APP_CLOSED)
 		{
 		  HTTP_DBG (1, "peer closed tunnel");
@@ -2238,6 +2409,7 @@ http3_transport_stream_close_callback (http_ctx_t *stream)
 	      else
 		{
 		  HTTP_DBG (1, "peer want to close tunnel");
+		  stream->flags |= HTTP_CONN_F_TUNNEL_RX_CLOSED;
 		  session_transport_closing_notify (&req->connection);
 		}
 	      return;
@@ -2269,9 +2441,18 @@ static void
 http3_transport_stream_reset_callback (http_ctx_t *stream)
 {
   http_ctx_t *req;
+  int error_code;
 
+  error_code = http3_get_application_error_code (stream);
   HTTP_DBG (1, "stream [%u]%x req %x, error code: %U", stream->c_thread_index, stream->hc_hc_index,
-	    stream->http_req_index, format_http3_error, http3_get_application_error_code (stream));
+	    stream->http_req_index, format_http3_error, error_code);
+  /* client may have moved its request to new stream before reset notification is delivered */
+  if ((stream->flags & HTTP_CONN_F_BIDIRECTIONAL_STREAM) &&
+      stream->http_req_index == SESSION_INVALID_INDEX)
+    {
+      HTTP_DBG (1, "request moved to another stream, ignoring reset");
+      return;
+    }
   req = http_ctx_get_w_thread (stream->http_req_index, stream->c_thread_index);
   if (stream->flags & HTTP_CONN_F_UNIDIRECTIONAL_STREAM)
     {
@@ -2281,9 +2462,19 @@ http3_transport_stream_reset_callback (http_ctx_t *stream)
     }
   else
     {
+      /* this might happen when client is doing multiplexing because we open quic stream for
+       * next request in advance */
+      if (req->req_state == HTTP_REQ_STATE_WAIT_APP_METHOD &&
+	  (error_code == HTTP3_ERROR_NO_ERROR || error_code == HTTP3_ERROR_REQUEST_REJECTED))
+	{
+	  http_stats_app_streams_closed_inc (stream->c_thread_index);
+	  return;
+	}
       http_stats_stream_reset_by_peer_inc (stream->c_thread_index);
       if (!(req->req_flags & HTTP_REQ_F_APP_CLOSED))
 	session_transport_reset_notify (&req->connection);
+      else
+	session_transport_closed_notify (&req->connection);
     }
 }
 

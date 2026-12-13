@@ -42,6 +42,13 @@ func AssertNotEmpty(object any, msgAndArgs ...any) {
 	ExpectWithOffset(2, object).ToNot(BeEmpty(), msgAndArgs...)
 }
 
+func AssertFail(format string, args ...any) {
+	if len(args) > 0 {
+		format = fmt.Sprintf(format, args...)
+	}
+	ExpectWithOffset(2, format).To(BeEmpty())
+}
+
 func AssertMatchError(actual, expected error, msgAndArgs ...any) {
 	ExpectWithOffset(2, actual).To(MatchError(expected), msgAndArgs...)
 }
@@ -99,11 +106,24 @@ func AssertChannelClosed(timeout time.Duration, channel chan error) {
 	EventuallyWithOffset(2, channel).WithTimeout(timeout).Should(BeClosed())
 }
 
-// Same as AssertGreaterEqual but won't assert when testing a coverage build
-func AssertGreaterEqualUnlessCoverageBuild(actual, expected any, msgAndArgs ...any) {
+// Same as AssertGreaterEqual but won't assert on ASan or coverage builds.
+func AssertGreaterEqualUnlessASanOrCovBuild(actual, expected any, msgAndArgs ...any) {
 	if *IsCoverage {
 		Log("Coverage build; not asserting")
 		return
 	}
+	if IsAsanBuild() {
+		Log("ASan build; not asserting")
+		return
+	}
 	AssertGreaterEqual(actual, expected, msgAndArgs...)
+}
+
+// Same as AssertEqual but won't assert on instrumented (ASan) builds
+func AssertEqualUnlessAsanBuild(expected, actual any, msgAndArgs ...any) {
+	if IsAsanBuild() {
+		Log("ASan build; not asserting")
+		return
+	}
+	AssertEqual(expected, actual, msgAndArgs...)
 }

@@ -138,10 +138,12 @@ hcc_ts_connected_callback (u32 app_index, u32 hc_index, session_t *as,
       return -1;
     }
 
-  hs = hcc_session_get (hc_index, 0);
   wrk = hcc_worker_get (as->thread_index);
   new_hs = hcc_session_alloc (wrk);
   new_hs_index = new_hs->session_index;
+  /* Refetch hs after the alloc: hcc_session_alloc() may have grown and
+   * reallocated the same pool that hs points into, invalidating it. */
+  hs = hcc_session_get (hc_index, 0);
   clib_memcpy_fast (new_hs, hs, sizeof (*hs));
   new_hs->session_index = new_hs_index;
   new_hs->thread_index = as->thread_index;
@@ -265,8 +267,12 @@ hcc_ts_rx_callback (session_t *ts)
     goto done;
 
   u32 n_deq = clib_min (hs->to_recv, max_deq);
-  u64 curr = vec_len (hcm->http_response);
-  rv = svm_fifo_dequeue (ts->rx_fifo, n_deq, hcm->http_response + curr);
+  u32 curr = vec_len (hcm->http_response);
+  u8 *data = hcm->http_response + curr;
+  /* vec_reset_length poisons the reserved capacity under ASAN; unpoison
+   * the destination bytes before dequeuing through the raw pointer */
+  clib_mem_unpoison (data, n_deq);
+  rv = svm_fifo_dequeue (ts->rx_fifo, n_deq, data);
   if (rv < 0)
     {
       clib_warning ("app dequeue(n=%d) failed; rv = %d", n_deq, rv);
@@ -398,12 +404,17 @@ hcc_attach ()
 static int
 hcc_connect_rpc (void *rpc_args)
 {
+  hcc_main_t *hcm = &hcc_main;
   vnet_connect_args_t *a = rpc_args;
   int rv;
 
   rv = vnet_connect (a);
   if (rv)
-    clib_warning ("connect returned: %U", format_session_error, rv);
+    {
+      clib_warning ("connect returned: %U", format_session_error, rv);
+      hcc_ho_session_free (a->api_context);
+      vlib_process_signal_event_mt (hcm->vlib_main, hcm->cli_node_index, HCC_CONNECT_FAILED, 0);
+    }
 
   session_endpoint_free_ext_cfgs (&a->sep_ext);
   vec_free (a);
@@ -529,6 +540,7 @@ hcc_detach ()
   rv = vnet_application_detach (da);
   hcm->test_client_attached = 0;
   hcm->app_index = ~0;
+  vnet_app_del_cert_key_pair (hcm->ckpair_index);
 
   return rv;
 }

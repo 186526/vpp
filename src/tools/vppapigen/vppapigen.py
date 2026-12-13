@@ -470,6 +470,14 @@ class Array(Processable):
         self.fieldtype = fieldtype
         self.fieldname = name
         self.modern_vla = modern_vla
+        if length is None and fieldtype == "string":
+            length = 0
+        elif length is None:
+            raise ValueError(
+                "Field {!r} has no length, which is only allowed for string types".format(
+                    name
+                )
+            )
         if type(length) is str:
             self.lengthfield = length
             self.length = 0
@@ -916,7 +924,7 @@ class VPPAPIParser:
 
     def p_declaration_array_vla(self, p):
         """declaration : type_specifier variable_name '[' ']' ';'"""
-        p[0] = Array(p[1], p[2], 0, modern_vla=True)
+        p[0] = Array(p[1], p[2], None, modern_vla=True)
 
     def p_declaration_array(self, p):
         """declaration : type_specifier variable_name '[' NUM ']' ';'
@@ -955,7 +963,9 @@ class VPPAPIParser:
         """assignee : NUM
         | TRUE
         | FALSE
-        | STRING_LITERAL"""
+        | STRING_LITERAL
+        | ID
+        | TYPE"""
         p[0] = p[1]
 
     def p_type_specifier(self, p):
@@ -1042,6 +1052,75 @@ class VPPAPI:
             except FileNotFoundError:
                 print("File not found: {}".format(filename), file=sys.stderr)
                 sys.exit(2)
+
+    def _validate_tagged_unions(self, container):
+        """Validate fields that opt into discriminated-union dispatch via
+        [discriminator=<sibling>] / [case=<enum_value>] options.
+
+        For each field with a 'discriminator' option:
+          - The named sibling must precede the field and be enum-typed.
+          - The field's type must be a Union.
+          - Every arm of that union must carry [case=<enum_value>].
+          - Each case value must belong to the discriminator's enum.
+          - Cases must be unique within the union.
+        """
+        block = getattr(container, "block", None)
+        if not block:
+            return
+        seen = {}
+        for f in block:
+            if getattr(f, "type", None) == "Field":
+                seen[f.fieldname] = f
+            limit = getattr(f, "limit", None)
+            if not limit or "discriminator" not in limit:
+                continue
+            disc_name = limit["discriminator"]
+            if disc_name not in seen:
+                raise ValueError(
+                    "{}.{}: discriminator '{}' must be a preceding "
+                    "sibling field".format(container.name, f.fieldname, disc_name)
+                )
+            disc_field = seen[disc_name]
+            disc_enum = global_types.get(disc_field.fieldtype)
+            if disc_enum is None or disc_enum.__class__.__name__ not in (
+                "Enum",
+                "EnumFlag",
+            ):
+                raise ValueError(
+                    "{}.{}: discriminator '{}' must be of enum type "
+                    "(got {})".format(
+                        container.name, f.fieldname, disc_name, disc_field.fieldtype
+                    )
+                )
+            union = global_types.get(f.fieldtype)
+            if union is None or union.__class__.__name__ != "Union":
+                raise ValueError(
+                    "{}.{}: [discriminator=...] only valid on union-typed "
+                    "fields (got {})".format(container.name, f.fieldname, f.fieldtype)
+                )
+            enum_values = {entry[0] for entry in disc_enum.block}
+            seen_cases = set()
+            for arm in union.block:
+                arm_limit = getattr(arm, "limit", None) or {}
+                case = arm_limit.get("case")
+                if case is None:
+                    raise ValueError(
+                        "union {} arm '{}' missing [case=<enum_value>]".format(
+                            union.name, arm.fieldname
+                        )
+                    )
+                if case not in enum_values:
+                    raise ValueError(
+                        "union {} arm '{}': case '{}' not a member of "
+                        "enum {}".format(
+                            union.name, arm.fieldname, case, disc_field.fieldtype
+                        )
+                    )
+                if case in seen_cases:
+                    raise ValueError(
+                        "union {}: duplicate case '{}'".format(union.name, case)
+                    )
+                seen_cases.add(case)
 
     def process(self, objs):
         s = {}
@@ -1138,6 +1217,13 @@ class VPPAPI:
                     )
                 )
 
+        # Validate discriminated-union annotations on every typedef and message.
+        for t in s["types"]:
+            if t.__class__.__name__ in ("Typedef", "Union"):
+                self._validate_tagged_unions(t)
+        for d in s["Define"]:
+            self._validate_tagged_unions(d)
+
         return s
 
     def process_imports(self, objs, in_import, result):  # -> List
@@ -1192,8 +1278,8 @@ def foldup_crcs(s):
         f.crc = foldup_blocks(f.block, binascii.crc32(f.crc) & 0xFFFFFFFF)
 
 
-def write_dependencies(output_file, dependency_file, imports):
-    r = []
+def write_dependencies(output_file, dependency_file, input_file, imports):
+    r = [os.path.abspath(input_file)]
     for i in imports:
         for d in dirlist:
             f = os.path.abspath(os.path.join(d, i.filename))
@@ -1203,8 +1289,7 @@ def write_dependencies(output_file, dependency_file, imports):
         print(f"{output_file}: \\", file=f)
         for i in r[:-1]:
             print(f" {i} \\", file=f)
-        if imports:
-            print(f" {r[-1]}", file=f)
+        print(f" {r[-1]}", file=f)
 
 
 def run_vppapigen(
@@ -1299,7 +1384,7 @@ def run_vppapigen(
         s["imported"] = parser.process(imports)
 
     if dependency_file and isinstance(output, TextIOWrapper):
-        write_dependencies(output.name, dependency_file[0], s["Import"])
+        write_dependencies(output.name, dependency_file[0], input_file, s["Import"])
 
     # Add msg_id field
     s["Define"] = add_msg_id(s["Define"])

@@ -125,11 +125,11 @@ quic_eng_stream_tx (quic_ctx_t *ctx, session_t *stream_session)
   return (quic_engine_vfts[qm->engine_type].stream_tx (ctx, stream_session));
 }
 
-static_always_inline int
+static_always_inline void
 quic_eng_send_packets (void *conn)
 {
   quic_main_t *qm = &quic_main;
-  return (quic_engine_vfts[qm->engine_type].send_packets (conn));
+  quic_engine_vfts[qm->engine_type].send_packets (conn);
 }
 
 static_always_inline u8 *
@@ -182,6 +182,13 @@ quic_eng_ctx_attribute (quic_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *attr
   if (!quic_engine_vfts[qm->engine_type].ctx_attribute)
     return -1;
   return quic_engine_vfts[qm->engine_type].ctx_attribute (ctx, is_get, attr);
+}
+
+static_always_inline void
+quic_eng_connection_tx_timer_expired (u32 conn_index, clib_thread_index_t thread_index)
+{
+  quic_main_t *qm = &quic_main;
+  quic_engine_vfts[qm->engine_type].conn_tx_timer_expired (conn_index, thread_index);
 }
 
 #endif /* __included_quic_eng_inline_h__ */

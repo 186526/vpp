@@ -50,9 +50,11 @@ from vpp_ip_route import (
     VppMplsRoute,
     VppMplsTable,
     VppIpTable,
+    FibPathFlags,
     FibPathType,
     FibPathProto,
     VppIpInterfaceAddress,
+    VppIpInterfaceBind,
     find_route_in_dump,
     find_mroute_in_dump,
     VppIp6LinkLocalAddress,
@@ -487,26 +489,30 @@ class TestIPv6(TestIPv6ND):
         #
         # An NS whose target address is one the router does not own
         #
-        nsma = in6_getnsma(inet_pton(AF_INET6, self.pg0.local_ip6))
-        d = inet_ntop(AF_INET6, nsma)
+        self.pg0.generate_remote_hosts(4)
+        source = self.pg0.remote_hosts[1]
+        unknown_target = "fd::ffff"
+        unknown_nsma = in6_getnsma(inet_pton(AF_INET6, unknown_target))
+        unknown_dst = inet_ntop(AF_INET6, unknown_nsma)
 
         p = (
-            Ether(dst=in6_getnsmac(nsma))
-            / IPv6(dst=d, src=self.pg0.remote_ip6)
-            / ICMPv6ND_NS(tgt="fd::ffff")
-            / ICMPv6NDOptSrcLLAddr(lladdr=self.pg0.remote_mac)
+            Ether(dst=in6_getnsmac(unknown_nsma), src=source.mac)
+            / IPv6(dst=unknown_dst, src=source.ip6)
+            / ICMPv6ND_NS(tgt=unknown_target)
+            / ICMPv6NDOptSrcLLAddr(lladdr=source.mac)
         )
         pkts = [p]
 
         self.send_and_assert_no_replies(
             self.pg0, pkts, "No response to NS for unknown target"
         )
+        self.assertFalse(find_nbr(self, self.pg0.sw_if_index, source.ip6))
+        self.assertFalse(find_route(self, source.ip6, 128))
         self.assert_equal(self.get_ip6_nd_rx_requests(self.pg0), n_rx_req_pg0 + 2)
 
         #
         # A neighbor entry that has no associated FIB-entry
         #
-        self.pg0.generate_remote_hosts(4)
         nd_entry = VppNeighbor(
             self,
             self.pg0.sw_if_index,
@@ -592,6 +598,90 @@ class TestIPv6(TestIPv6ND):
             find_nbr(self, self.pg0.sw_if_index, self.pg0._remote_hosts[3].ip6_ll)
         )
         self.assertFalse(find_route(self, self.pg0._remote_hosts[3].ip6_ll, 128))
+
+    def test_na_for_own_address(self):
+        """IPv6 NA for one of our own addresses is not learned
+
+        Test scenario:
+           - Send an NA whose target is the router's own link-local, as
+             if the router's own NA were looped back to it
+           - Send an NA whose target is the router's own global address
+           - Neither may be learned as a neighbour
+           - The router must still answer an NS for its link-local
+        """
+        err = "/err/ip6-icmp-input/neighbor_advertisement_target_local"
+        n_err = self.statistics.get_err_counter(err)
+
+        for tgt in (self.pg0.local_ip6_ll, self.pg0.local_ip6):
+            na = (
+                Ether(dst="33:33:00:00:00:01", src=self.pg0.local_mac)
+                / IPv6(dst="ff02::1", src=self.pg0.local_ip6_ll, hlim=255)
+                / ICMPv6ND_NA(tgt=tgt, R=1, S=0, O=1)
+                / ICMPv6NDOptDstLLAddr(lladdr=self.pg0.local_mac)
+            )
+            self.send_and_assert_no_replies(self.pg0, [na], "NA for own address")
+            self.assertFalse(find_nbr(self, self.pg0.sw_if_index, tgt))
+
+        self.assertEqual(self.statistics.get_err_counter(err), n_err + 2)
+
+        #
+        # the router still answers an NS for its own link-local
+        #
+        nsma = in6_getnsma(inet_pton(AF_INET6, self.pg0.local_ip6_ll))
+        d = inet_ntop(AF_INET6, nsma)
+        self.pg0.generate_remote_hosts(2)
+        ns = (
+            Ether(dst=in6_getnsmac(nsma), src=self.pg0.remote_mac)
+            / IPv6(dst=d, src=self.pg0._remote_hosts[1].ip6_ll)
+            / ICMPv6ND_NS(tgt=self.pg0.local_ip6_ll)
+            / ICMPv6NDOptSrcLLAddr(lladdr=self.pg0.remote_mac)
+        )
+        self.send_and_expect_na(
+            self.pg0,
+            ns,
+            "NS for own link-local after NA for own link-local",
+            dst_ip=self.pg0._remote_hosts[1].ip6_ll,
+            tgt_ip=self.pg0.local_ip6_ll,
+        )
+
+    def test_ns_for_own_address(self):
+        """An NS cannot learn our own link-local source address."""
+        nsma = in6_getnsma(inet_pton(AF_INET6, self.pg0.local_ip6))
+        for mac in (self.pg0.local_mac, self.pg0.remote_mac):
+            ns = (
+                Ether(dst=in6_getnsmac(nsma), src=mac)
+                / IPv6(
+                    src=self.pg0.local_ip6_ll,
+                    dst=inet_ntop(AF_INET6, nsma),
+                    hlim=255,
+                )
+                / ICMPv6ND_NS(tgt=self.pg0.local_ip6)
+                / ICMPv6NDOptSrcLLAddr(lladdr=mac)
+            )
+            reply = self.send_and_expect(self.pg0, ns, self.pg0)[0]
+            self.assertEqual(reply[Ether].dst, mac)
+            self.assertEqual(reply[IPv6].dst, self.pg0.local_ip6_ll)
+            self.assertEqual(reply[ICMPv6ND_NA].tgt, self.pg0.local_ip6)
+            self.assertFalse(
+                find_nbr(self, self.pg0.sw_if_index, self.pg0.local_ip6_ll)
+            )
+
+        # The local receive entry still resolves ordinary peer solicitations.
+        nsma = in6_getnsma(inet_pton(AF_INET6, self.pg0.local_ip6_ll))
+        ns = (
+            Ether(dst=in6_getnsmac(nsma), src=self.pg0.remote_mac)
+            / IPv6(src=self.pg0.remote_ip6_ll, dst=inet_ntop(AF_INET6, nsma), hlim=255)
+            / ICMPv6ND_NS(tgt=self.pg0.local_ip6_ll)
+            / ICMPv6NDOptSrcLLAddr(lladdr=self.pg0.remote_mac)
+        )
+        self.send_and_expect_na(
+            self.pg0,
+            ns,
+            "NS for own link-local after NS from own link-local",
+            dst_ip=self.pg0.remote_ip6_ll,
+            tgt_ip=self.pg0.local_ip6_ll,
+        )
+        self.assertTrue(find_nbr(self, self.pg0.sw_if_index, self.pg0.remote_ip6_ll))
 
     def test_nd_incomplete(self):
         """IP6-ND Incomplete"""
@@ -1379,6 +1469,89 @@ class TestIPv6(TestIPv6ND):
         )
 
 
+class TestIPv6NALocalTarget(VppTestCase):
+    """IPv6 NA target ownership is scoped to the receiving link and VRF."""
+
+    def setUp(self):
+        super().setUp()
+        self.create_pg_interfaces(range(3))
+        VppIpTable(self, 10, is_ip6=1).add_vpp_config()
+        self.pg2.set_table_ip6(10)
+        for interface in self.pg_interfaces:
+            interface.admin_up()
+            interface.config_ip6()
+
+    def tearDown(self):
+        for interface in reversed(self.pg_interfaces):
+            interface.unconfig_ip6()
+            interface.admin_down()
+        self.pg2.set_table_ip6(0)
+        super().tearDown()
+
+    def send_na(self, interface, target, solicited=False):
+        packet = (
+            Ether(
+                dst=interface.local_mac if solicited else "33:33:00:00:00:01",
+                src=interface.remote_mac,
+            )
+            / IPv6(
+                src=interface.remote_ip6_ll,
+                dst=interface.local_ip6_ll if solicited else "ff02::1",
+                hlim=255,
+            )
+            / ICMPv6ND_NA(tgt=target, R=0, S=int(solicited), O=1)
+            / ICMPv6NDOptDstLLAddr(lladdr=interface.remote_mac)
+        )
+        self.send_and_assert_no_replies(interface, [packet], "NA target ownership")
+
+    def test_global_target_vrf_scope(self):
+        """An address local in one VRF can still be learned in another."""
+        # A local target on another interface in the same VRF is rejected.
+        self.send_na(self.pg1, self.pg0.local_ip6)
+        self.assertFalse(find_nbr(self, self.pg1.sw_if_index, self.pg0.local_ip6))
+
+        # The same target is a valid neighbor in a different VRF.
+        self.send_na(self.pg2, self.pg0.local_ip6)
+        self.assertTrue(find_nbr(self, self.pg2.sw_if_index, self.pg0.local_ip6))
+        self.send_na(self.pg2, self.pg2.local_ip6)
+        self.assertFalse(find_nbr(self, self.pg2.sw_if_index, self.pg2.local_ip6))
+
+    def test_link_local_target_interface_scope(self):
+        """A link-local address on another link remains learnable here."""
+        self.assertNotEqual(self.pg0.local_ip6_ll, self.pg1.local_ip6_ll)
+        self.send_na(self.pg1, self.pg0.local_ip6_ll)
+        self.assertTrue(find_nbr(self, self.pg1.sw_if_index, self.pg0.local_ip6_ll))
+        self.assertFalse(find_nbr(self, self.pg0.sw_if_index, self.pg0.local_ip6_ll))
+        self.send_na(self.pg1, self.pg1.local_ip6_ll)
+        self.assertFalse(find_nbr(self, self.pg1.sw_if_index, self.pg1.local_ip6_ll))
+
+    def test_link_local_ns_source_interface_scope(self):
+        """An NS source local to another link is still learned here."""
+        self.assertNotEqual(self.pg0.local_ip6_ll, self.pg1.local_ip6_ll)
+        nsma = in6_getnsma(inet_pton(AF_INET6, self.pg1.local_ip6))
+        ns = (
+            Ether(dst=in6_getnsmac(nsma), src=self.pg1.remote_mac)
+            / IPv6(src=self.pg0.local_ip6_ll, dst=inet_ntop(AF_INET6, nsma), hlim=255)
+            / ICMPv6ND_NS(tgt=self.pg1.local_ip6)
+            / ICMPv6NDOptSrcLLAddr(lladdr=self.pg1.remote_mac)
+        )
+        reply = self.send_and_expect(self.pg1, ns, self.pg1)[0]
+        self.assertEqual(reply[ICMPv6ND_NA].tgt, self.pg1.local_ip6)
+        self.assertEqual(reply[IPv6].dst, self.pg0.local_ip6_ll)
+        self.assertTrue(find_nbr(self, self.pg1.sw_if_index, self.pg0.local_ip6_ll))
+        self.assertFalse(find_nbr(self, self.pg0.sw_if_index, self.pg0.local_ip6_ll))
+
+    def test_foreign_mac_for_own_target_is_not_learned(self):
+        """Solicited and unsolicited NAs cannot learn a local target."""
+        counter = "/err/ip6-icmp-input/neighbor_advertisement_target_local"
+        before = self.statistics.get_err_counter(counter)
+        for solicited in (False, True):
+            for target in (self.pg0.local_ip6, self.pg0.local_ip6_ll):
+                self.send_na(self.pg0, target, solicited)
+                self.assertFalse(find_nbr(self, self.pg0.sw_if_index, target))
+        self.assertEqual(self.statistics.get_err_counter(counter), before + 4)
+
+
 class TestIPv6RouteLookup(VppTestCase):
     """IPv6 Route Lookup Test Case"""
 
@@ -1453,6 +1626,71 @@ class TestIPv6RouteLookup(VppTestCase):
         assert lpm_prefix == str(result.route.prefix)
 
         # Can't seem to delete the default route so no negative LPM test.
+
+    def test_recursive_route_flags_readback(self):
+        """Read back configured IPv6 recursive route flags"""
+        table = VppIpTable(self, 201, is_ip6=True).add_vpp_config()
+        self.create_pg_interfaces(range(1))
+        self.pg0.admin_up()
+        self.addCleanup(self.pg0.admin_down)
+        bind = VppIpInterfaceBind(self, self.pg0, table).add_vpp_config()
+        VppIpInterfaceAddress(
+            self, self.pg0, "2001:db8:1::1", 64, bind
+        ).add_vpp_config()
+        VppNeighbor(
+            self, self.pg0.sw_if_index, self.pg0.remote_mac, "2001:db8:1::2"
+        ).add_vpp_config()
+
+        cases = (
+            (
+                "2001:db8:2::1",
+                "2001:db8:1::2",
+                FibPathFlags.FIB_PATH_FLAG_RESOLVE_VIA_HOST,
+            ),
+            (
+                "2001:db8:2::2",
+                "2001:db8:1::3",
+                FibPathFlags.FIB_PATH_FLAG_RESOLVE_VIA_ATTACHED,
+            ),
+            ("2001:db8:2::3", "2001:db8:1::3", FibPathFlags.FIB_PATH_FLAG_NONE),
+        )
+        routes = [
+            VppIpRoute(
+                self,
+                destination,
+                128,
+                [
+                    VppRoutePath(
+                        next_hop, 0xFFFFFFFF, nh_table_id=table.table_id, flags=flags
+                    )
+                ],
+                table_id=table.table_id,
+            ).add_vpp_config()
+            for destination, next_hop, flags in cases
+        ]
+        dump = {
+            str(entry.route.prefix): entry.route
+            for entry in self.vapi.ip_route_dump(table.table_id, is_ip6=True)
+        }
+        for route, (_, next_hop, flags) in zip(routes, cases):
+            with self.subTest(prefix=route.prefix):
+                entry = dump[str(route.prefix)]
+                self.assertEqual(entry.table_id, table.table_id)
+                self.assertEqual(len(entry.paths), 1)
+                path = entry.paths[0]
+                self.assertEqual(path.flags, flags)
+                self.assertEqual(path.sw_if_index, 0xFFFFFFFF)
+                self.assertEqual(path.table_id, table.table_id)
+                self.assertEqual(str(path.nh.address.ip6), next_hop)
+
+        for route in routes:
+            route.remove_vpp_config()
+        remaining = {
+            str(entry.route.prefix)
+            for entry in self.vapi.ip_route_dump(table.table_id, is_ip6=True)
+        }
+        for route in routes:
+            self.assertNotIn(str(route.prefix), remaining)
 
 
 class TestIPv6IfAddrRoute(VppTestCase):
@@ -2247,6 +2485,89 @@ class TestIP6Null(VppTestCase):
 
         # 1 = "Communication with destination administratively prohibited"
         self.assertEqual(icmp.code, 1)
+
+    def test_ip_null_icmp_error_bitmap(self):
+        """IP6 NULL route ICMP errors index every bit of the rate limit map"""
+
+        #
+        # A null route for a whole prefix, so that every destination below it
+        # reaches the same null DPO and the hash of the packet picks a slot of
+        # the rate limit map. The null DPO folds the first two words of the
+        # destination into the hash, and every address below this prefix holds
+        # the same first word, so the second word is what varies here.
+        #
+        ip_unreach = VppIpRoute(
+            self,
+            "3001::",
+            32,
+            [
+                VppRoutePath(
+                    "::", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_ICMP_UNREACH
+                )
+            ],
+        )
+        ip_unreach.add_vpp_config()
+
+        #
+        # 127 destinations, each sent twice back to back. Distinct
+        # destinations collide on a slot as well, so the number of slots these
+        # packets reach is not fixed, but it never exceeds the number of
+        # destinations.
+        #
+        pkts = [
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IPv6(src=self.pg0.remote_ip6, dst="3001:0:%x::" % i)
+            / inet6.UDP(sport=1234, dport=1234)
+            / Raw(b"\xa5" * 100)
+            for i in range(1, 128)
+            for _ in range(2)
+        ]
+
+        #
+        # Every packet the rate limiter admits enters ip6-icmp-error, which
+        # either answers it or drops it once its own throttle is full, so the
+        # two counters of that node count the admitted packets.
+        #
+        sent_counter = ("ip6-icmp-error", "dest_unreach_sent")
+        drop_counter = ("ip6-icmp-error", "drop")
+        sent_before = self.get_node_counter(*sent_counter)
+        drop_before = self.get_node_counter(*drop_counter)
+
+        #
+        # The rate limiter clears its slots once per seed interval. Let the
+        # interval expire so that the burst is measured against a cleared map.
+        #
+        self.sleep(0.2)
+
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        rx = self.pg0._get_capture() or []
+
+        admitted = self.get_node_counter(*sent_counter) - sent_before
+        admitted += self.get_node_counter(*drop_counter) - drop_before
+
+        #
+        # A map that divides the hash before selecting the bit only ever sets
+        # four slots on a 64-bit word, eight on a 32-bit one, so it answers at
+        # most that many of these packets.
+        #
+        self.assertGreater(admitted, 32)
+
+        #
+        # A map that marks every bit answers at most one of the two copies of
+        # a destination, so it answers at most one packet per destination. A
+        # mask that holds only 32 bits cannot set a bit of the upper half of a
+        # word: those packets are answered and never mark their slot, so both
+        # copies of the destinations that hash there are answered.
+        #
+        self.assertLessEqual(admitted, 127)
+
+        for pkt in rx:
+            icmp = pkt[ICMPv6DestUnreach]
+            # 0 = "No route to destination"
+            self.assertEqual(icmp.code, 0)
 
 
 class TestIP6Disabled(VppTestCase):
@@ -4411,6 +4732,145 @@ class TestIP6InterfaceRx(VppTestCase):
         route_in_dst.add_vpp_config()
 
         self.send_and_expect(self.pg0, pkts_dst, self.pg2)
+
+
+@unittest.skipIf(
+    "ping" in config.excluded_plugins, "Exclude tests requiring Ping plugin"
+)
+class TestIPv6ReceiveDPOCrossTable(VppTestCase):
+    """IPv6 receive DPO limited to its own table"""
+
+    TABLE_ID = 101
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestIPv6ReceiveDPOCrossTable, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(TestIPv6ReceiveDPOCrossTable, cls).tearDownClass()
+
+    def setUp(self):
+        super(TestIPv6ReceiveDPOCrossTable, self).setUp()
+
+        self.create_pg_interfaces(range(3))
+
+        VppIpTable(self, self.TABLE_ID, is_ip6=1).add_vpp_config()
+
+        # pg0 and pg2 stay in the default table, pg1 lives in TABLE_ID
+        self.pg1.set_table_ip6(self.TABLE_ID)
+
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip6()
+            i.resolve_ndp(link_layer=True)
+            i.resolve_ndp()
+
+        # An attached route in TABLE_ID covers pg0's prefix, so attached
+        # export imports pg0's local /128 into TABLE_ID as a receive DPO
+        # that still names pg0.
+        self.importer = VppIpRoute(
+            self,
+            self.pg0.local_ip6,
+            64,
+            [VppRoutePath("::", self.pg0.sw_if_index)],
+            table_id=self.TABLE_ID,
+        ).add_vpp_config()
+
+    def tearDown(self):
+        for i in self.pg_interfaces:
+            i.unconfig_ip6()
+            i.admin_down()
+            i.set_table_ip6(0)
+
+        super(TestIPv6ReceiveDPOCrossTable, self).tearDown()
+
+    def _echo_request(self, src_if, dst_addr, src_addr=None):
+        if src_addr is None:
+            src_addr = src_if.remote_ip6
+        return (
+            Ether(src=src_if.remote_mac, dst=src_if.local_mac)
+            / IPv6(src=src_addr, dst=dst_addr)
+            / ICMPv6EchoRequest(id=0xB, seq=5, data=b"\x0a" * 18)
+        )
+
+    def test_cross_table_receive_dpo_does_not_terminate(self):
+        """Receive DPO exported to another table does not terminate there
+
+        Test scenario:
+
+            - Confirm the imported local prefix exists in TABLE_ID as a
+              dpo-receive bound to pg0, whose own table is the default one
+            - Send an ICMPv6 echo request into TABLE_ID addressed to it
+            - Check the packet is dropped as a destination lookup miss and
+              that nothing is delivered or replied
+        """
+        self.assertTrue(find_route(self, self.pg0.local_ip6, 128))
+        self.assertTrue(
+            find_route(self, self.pg0.local_ip6, 128, table_id=self.TABLE_ID)
+        )
+        detail = self.vapi.cli(
+            f"show ip6 fib table {self.TABLE_ID} {self.pg0.local_ip6}/128 detail"
+        )
+        self.assertIn("attached_export", detail)
+        self.assertIn(f"dpo-receive: {self.pg0.local_ip6}", detail)
+        self.assertIn(self.pg0.name, detail)
+
+        misses_before = self.get_node_counter("ip6-input", "dst_lookup_miss")
+
+        p = self._echo_request(self.pg1, self.pg0.local_ip6)
+        self.send_and_assert_no_replies(self.pg1, [p] * 5, "cross table receive")
+
+        self.assertEqual(
+            self.get_node_counter("ip6-input", "dst_lookup_miss"),
+            misses_before + 5,
+            "cross table receive must miss the destination lookup",
+        )
+
+    def test_same_table_receive_dpo_still_terminates(self):
+        """A receive DPO whose interface is in the packet's table terminates
+
+        Test scenario:
+
+            - Send an ICMPv6 echo request from another interface of the same
+              table to pg0's address
+            - Check the echo reply is delivered back to the sender
+            - Send the same request from the interface that owns the address
+            - Check it is delivered as well
+            - Send an echo request to pg0's link-local address, whose receive
+              entry lives in the per-interface link-local table
+            - Check the link-local reply is delivered as well
+        """
+        misses_before = self.get_node_counter("ip6-input", "dst_lookup_miss")
+
+        # pg2 and pg0 share the default table, so the receive DPO names an
+        # interface other than the one the packet arrived on, in the same
+        # table, and must still terminate locally.
+        p = self._echo_request(self.pg2, self.pg0.local_ip6)
+        rx = self.send_and_expect(self.pg2, [p] * 5, self.pg2)
+        for packet in rx:
+            self.assertEqual(in6_ptop(packet[IPv6].src), self.pg0.local_ip6)
+            self.assertEqual(in6_ptop(packet[IPv6].dst), self.pg2.remote_ip6)
+            self.assertEqual(icmp6types[packet[ICMPv6EchoReply].type], "Echo Reply")
+
+        p = self._echo_request(self.pg0, self.pg0.local_ip6)
+        rx = self.send_and_expect(self.pg0, [p] * 5, self.pg0)
+        for packet in rx:
+            self.assertEqual(icmp6types[packet[ICMPv6EchoReply].type], "Echo Reply")
+
+        # A link-local destination is looked up in the per-interface
+        # link-local table, which is the table its receive DPO belongs to.
+        p = self._echo_request(self.pg0, self.pg0.local_ip6_ll)
+        rx = self.send_and_expect(self.pg0, [p] * 5, self.pg0)
+        for packet in rx:
+            self.assertEqual(icmp6types[packet[ICMPv6EchoReply].type], "Echo Reply")
+            self.assertEqual(in6_ptop(packet[IPv6].src), self.pg0.local_ip6_ll)
+
+        self.assertEqual(
+            self.get_node_counter("ip6-input", "dst_lookup_miss"),
+            misses_before,
+            "same table receive must not miss the destination lookup",
+        )
 
 
 if __name__ == "__main__":

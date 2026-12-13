@@ -21,9 +21,11 @@ from vpp_ip_route import (
     VppMplsIpBind,
     VppMplsTable,
     VppIpTable,
+    FibPathFlags,
     FibPathType,
     find_route,
     VppIpInterfaceAddress,
+    VppIpInterfaceBind,
     find_route_in_dump,
     find_mroute_in_dump,
 )
@@ -358,6 +360,64 @@ class TestIPv4RouteLookup(VppTestCase):
 
         # Can't seem to delete the default route so no negative LPM test.
 
+    def test_recursive_route_flags_readback(self):
+        """Read back configured IPv4 recursive route flags"""
+        table = VppIpTable(self, 201).add_vpp_config()
+        self.create_pg_interfaces(range(1))
+        self.pg0.admin_up()
+        self.addCleanup(self.pg0.admin_down)
+        bind = VppIpInterfaceBind(self, self.pg0, table).add_vpp_config()
+        VppIpInterfaceAddress(self, self.pg0, "192.0.2.1", 24, bind).add_vpp_config()
+        VppNeighbor(
+            self, self.pg0.sw_if_index, self.pg0.remote_mac, "192.0.2.2"
+        ).add_vpp_config()
+
+        cases = (
+            ("198.51.100.1", "192.0.2.2", FibPathFlags.FIB_PATH_FLAG_RESOLVE_VIA_HOST),
+            (
+                "198.51.100.2",
+                "192.0.2.3",
+                FibPathFlags.FIB_PATH_FLAG_RESOLVE_VIA_ATTACHED,
+            ),
+            ("198.51.100.3", "192.0.2.3", FibPathFlags.FIB_PATH_FLAG_NONE),
+        )
+        routes = [
+            VppIpRoute(
+                self,
+                destination,
+                32,
+                [
+                    VppRoutePath(
+                        next_hop, 0xFFFFFFFF, nh_table_id=table.table_id, flags=flags
+                    )
+                ],
+                table_id=table.table_id,
+            ).add_vpp_config()
+            for destination, next_hop, flags in cases
+        ]
+        dump = {
+            str(entry.route.prefix): entry.route
+            for entry in self.vapi.ip_route_dump(table.table_id)
+        }
+        for route, (_, next_hop, flags) in zip(routes, cases):
+            with self.subTest(prefix=route.prefix):
+                entry = dump[str(route.prefix)]
+                self.assertEqual(entry.table_id, table.table_id)
+                self.assertEqual(len(entry.paths), 1)
+                path = entry.paths[0]
+                self.assertEqual(path.flags, flags)
+                self.assertEqual(path.sw_if_index, 0xFFFFFFFF)
+                self.assertEqual(path.table_id, table.table_id)
+                self.assertEqual(str(path.nh.address.ip4), next_hop)
+
+        for route in routes:
+            route.remove_vpp_config()
+        remaining = {
+            str(entry.route.prefix) for entry in self.vapi.ip_route_dump(table.table_id)
+        }
+        for route in routes:
+            self.assertNotIn(str(route.prefix), remaining)
+
 
 class TestIPv4IfAddrRoute(VppTestCase):
     """IPv4 Interface Addr Route Test Case"""
@@ -436,6 +496,91 @@ class TestIPv4IfAddrRoute(VppTestCase):
         self.assertFalse(find_route(self, "10.10.10.20", 32))
         self.assertFalse(find_route(self, "10.10.10.255", 32))
         self.assertFalse(find_route(self, "10.10.10.0", 32))
+
+    def _fib_pool_counts(self):
+        counts = {}
+        for line in self.vapi.cli("show fib memory").splitlines():
+            fields = line.split()
+            if fields and fields[0] in ("Entry", "Path", "Path-list"):
+                if fields[0] == "Entry" and not fields[1].isdigit():
+                    continue
+                counts[fields[0]] = int(fields[2])
+        self.assertEqual(set(counts), {"Entry", "Path", "Path-list"})
+        return counts
+
+    def _assert_local_export(self, address):
+        self.assertTrue(find_route(self, address.addr, 32, table_id=11))
+        detail = self.vapi.cli(f"show ip fib table 11 {address.addr}/32 detail")
+        self.assertIn("attached_export", detail)
+        self.assertIn("receive", detail)
+
+    def _test_ipv4_local_export_withdraw(self, remove_index):
+        original_prefixes = {
+            str(entry.route.prefix) for entry in self.vapi.ip_route_dump(0)
+        }
+        original_pools = self._fib_pool_counts()
+        table = VppIpTable(self, 11).add_vpp_config()
+        table_prefixes = {str(entry.route.prefix) for entry in table.dump()}
+        addresses = [
+            VppIpInterfaceAddress(self, self.pg0, "10.10.10.1", 24),
+            VppIpInterfaceAddress(self, self.pg0, "10.10.10.2", 24),
+        ]
+        for address in addresses:
+            address.add_vpp_config()
+        importer = VppIpRoute(
+            self,
+            "10.10.10.0",
+            24,
+            [VppRoutePath("0.0.0.0", self.pg0.sw_if_index)],
+            table_id=11,
+        ).add_vpp_config()
+        for address in addresses:
+            self._assert_local_export(address)
+        configured_pools = self._fib_pool_counts()
+        removed = addresses[remove_index]
+        retained = addresses[1 - remove_index]
+
+        for _ in range(2):
+            removed.remove_vpp_config()
+            self.assertFalse(removed.query_vpp_config())
+            self.assertFalse(find_route(self, removed.addr, 32))
+            self.assertFalse(find_route(self, removed.addr, 32, table_id=11))
+            self.assertTrue(retained.query_vpp_config())
+            self._assert_local_export(retained)
+            self.assertTrue(find_route(self, "10.10.10.0", 24))
+            self.assertTrue(importer.query_vpp_config())
+
+            removed.add_vpp_config()
+            self.assertTrue(removed.query_vpp_config())
+            for address in addresses:
+                self._assert_local_export(address)
+            self.assertEqual(self._fib_pool_counts(), configured_pools)
+
+        for address in addresses:
+            address.remove_vpp_config()
+            self.assertFalse(find_route(self, address.addr, 32))
+            self.assertFalse(find_route(self, address.addr, 32, table_id=11))
+        self.assertFalse(find_route(self, "10.10.10.0", 24))
+        self.assertTrue(importer.query_vpp_config())
+        importer.remove_vpp_config()
+        self.assertEqual(
+            {str(entry.route.prefix) for entry in table.dump()}, table_prefixes
+        )
+        table.remove_vpp_config()
+        self.assertFalse(table.query_vpp_config())
+        self.assertEqual(
+            {str(entry.route.prefix) for entry in self.vapi.ip_route_dump(0)},
+            original_prefixes,
+        )
+        self.assertEqual(self._fib_pool_counts(), original_pools)
+
+    def test_ipv4_local_export_withdraw_glean(self):
+        """Withdraw an imported local route providing the connected glean"""
+        self._test_ipv4_local_export_withdraw(0)
+
+    def test_ipv4_local_export_withdraw_non_glean(self):
+        """Withdraw an imported local route not providing the connected glean"""
+        self._test_ipv4_local_export_withdraw(1)
 
     def test_ipv4_ifaddr_route(self):
         """IPv4 Interface Address Route test
@@ -937,6 +1082,87 @@ class TestIPNull(VppTestCase):
         self.assertEqual(icmpcodes[icmp.type][icmp.code], "host-prohibited")
         self.assertEqual(icmp.src, self.pg0.remote_ip4)
         self.assertEqual(icmp.dst, "10.0.0.2")
+
+    def test_ip_null_icmp_error_bitmap(self):
+        """IP NULL route ICMP errors index every bit of the rate limit map"""
+
+        #
+        # A null route for a whole prefix, so that every destination below it
+        # reaches the same null DPO and the hash of the packet picks a slot of
+        # the rate limit map.
+        #
+        ip_unreach = VppIpRoute(
+            self,
+            "10.1.0.0",
+            24,
+            [
+                VppRoutePath(
+                    "0.0.0.0", 0xFFFFFFFF, type=FibPathType.FIB_PATH_TYPE_ICMP_UNREACH
+                )
+            ],
+        )
+        ip_unreach.add_vpp_config()
+
+        #
+        # 127 destinations, each sent twice back to back. Distinct
+        # destinations collide on a slot as well, so the number of slots these
+        # packets reach is not fixed, but it never exceeds the number of
+        # destinations.
+        #
+        pkts = [
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IP(src=self.pg0.remote_ip4, dst="10.1.0.%d" % i)
+            / UDP(sport=1234, dport=1234)
+            / Raw(b"\xa5" * 100)
+            for i in range(1, 128)
+            for _ in range(2)
+        ]
+
+        #
+        # Every packet the rate limiter admits enters ip4-icmp-error, which
+        # either answers it or drops it once its own throttle is full, so the
+        # two counters of that node count the admitted packets.
+        #
+        sent_counter = ("ip4-icmp-error", "dest_unreach_sent")
+        drop_counter = ("ip4-icmp-error", "drop")
+        sent_before = self.get_node_counter(*sent_counter)
+        drop_before = self.get_node_counter(*drop_counter)
+
+        #
+        # The rate limiter clears its slots once per seed interval. Let the
+        # interval expire so that the burst is measured against a cleared map.
+        #
+        self.sleep(0.2)
+
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        rx = self.pg0._get_capture() or []
+
+        admitted = self.get_node_counter(*sent_counter) - sent_before
+        admitted += self.get_node_counter(*drop_counter) - drop_before
+
+        #
+        # A map that divides the hash before selecting the bit only ever sets
+        # four slots on a 64-bit word, eight on a 32-bit one, so it answers at
+        # most that many of these packets.
+        #
+        self.assertGreater(admitted, 32)
+
+        #
+        # A map that marks every bit answers at most one of the two copies of
+        # a destination, so it answers at most one packet per destination. A
+        # mask that holds only 32 bits cannot set a bit of the upper half of a
+        # word: those packets are answered and never mark their slot, so both
+        # copies of the destinations that hash there are answered.
+        #
+        self.assertLessEqual(admitted, 127)
+
+        for pkt in rx:
+            icmp = pkt[ICMP]
+            self.assertEqual(icmptypes[icmp.type], "dest-unreach")
+            self.assertEqual(icmpcodes[icmp.type][icmp.code], "host-unreachable")
 
     def test_ip_null_remove(self):
         """IP NULL route remove from non-default table"""
@@ -2609,7 +2835,7 @@ class TestIPDirectedBroadcast(VppTestCase):
         # test packet is L2 broadcast
         #
         rx = self.send_and_expect(self.pg1, p0 * NUM_PKTS, self.pg0)
-        self.assertTrue(rx[0][Ether].dst, "ff:ff:ff:ff:ff:ff")
+        self.assertEqual(rx[0][Ether].dst, "ff:ff:ff:ff:ff:ff")
 
         self.send_and_assert_no_replies(
             self.pg0, p1 * NUM_PKTS, "directed broadcast disabled"
@@ -2693,7 +2919,6 @@ class TestIPLPM(VppTestCase):
         rx = self.send_and_expect(self.pg0, p_24 * NUM_PKTS, self.pg1)
 
 
-@tag_fixme_vpp_workers
 class TestIPv4Frag(VppTestCase):
     """IPv4 fragmentation"""
 
@@ -3679,6 +3904,129 @@ class TestIP4InterfaceRx(VppTestCase):
         route_in_dst.add_vpp_config()
 
         self.send_and_expect(self.pg0, pkts_dst, self.pg2)
+
+
+class TestIPv4ReceiveDPOCrossTable(VppTestCase):
+    """IPv4 receive DPO limited to its own table"""
+
+    TABLE_ID = 101
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestIPv4ReceiveDPOCrossTable, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(TestIPv4ReceiveDPOCrossTable, cls).tearDownClass()
+
+    def setUp(self):
+        super(TestIPv4ReceiveDPOCrossTable, self).setUp()
+
+        self.create_pg_interfaces(range(3))
+
+        VppIpTable(self, self.TABLE_ID).add_vpp_config()
+
+        # pg0 and pg2 stay in the default table, pg1 lives in TABLE_ID
+        self.pg1.set_table_ip4(self.TABLE_ID)
+
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+            i.resolve_arp()
+
+        # An attached route in TABLE_ID covers pg0's prefix, so attached
+        # export imports pg0's local /32 into TABLE_ID as a receive DPO
+        # that still names pg0.
+        self.importer = VppIpRoute(
+            self,
+            self.pg0.local_ip4,
+            24,
+            [VppRoutePath("0.0.0.0", self.pg0.sw_if_index)],
+            table_id=self.TABLE_ID,
+        ).add_vpp_config()
+
+    def tearDown(self):
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+            i.admin_down()
+            i.set_table_ip4(0)
+
+        super(TestIPv4ReceiveDPOCrossTable, self).tearDown()
+
+    def _echo_request(self, src_if, dst_addr):
+        return (
+            Ether(src=src_if.remote_mac, dst=src_if.local_mac)
+            / IP(src=src_if.remote_ip4, dst=dst_addr)
+            / ICMP(id=0xB, seq=5)
+            / Raw(load=b"\x0a" * 18)
+        )
+
+    def test_cross_table_receive_dpo_does_not_terminate(self):
+        """Receive DPO exported to another table does not terminate there
+
+        Test scenario:
+
+            - Confirm the imported local prefix exists in TABLE_ID as a
+              dpo-receive bound to pg0, whose own table is the default one
+            - Send an ICMP echo request into TABLE_ID addressed to it
+            - Check the packet is dropped as a destination lookup miss and
+              that nothing is delivered or replied
+        """
+        self.assertTrue(find_route(self, self.pg0.local_ip4, 32))
+        self.assertTrue(
+            find_route(self, self.pg0.local_ip4, 32, table_id=self.TABLE_ID)
+        )
+        detail = self.vapi.cli(
+            f"show ip fib table {self.TABLE_ID} {self.pg0.local_ip4}/32 detail"
+        )
+        self.assertIn("attached_export", detail)
+        self.assertIn(f"dpo-receive: {self.pg0.local_ip4}", detail)
+        self.assertIn(self.pg0.name, detail)
+
+        misses_before = self.get_node_counter("ip4-local", "dst_lookup_miss")
+
+        p = self._echo_request(self.pg1, self.pg0.local_ip4)
+        self.send_and_assert_no_replies(self.pg1, [p] * 5, "cross table receive")
+
+        self.assertEqual(
+            self.get_node_counter("ip4-local", "dst_lookup_miss"),
+            misses_before + 5,
+            "cross table receive must miss the destination lookup",
+        )
+
+    def test_same_table_receive_dpo_still_terminates(self):
+        """A receive DPO whose interface is in the packet's table terminates
+
+        Test scenario:
+
+            - Send an ICMP echo request from another interface of the same
+              table to pg0's address
+            - Check the echo reply is delivered back to the sender
+            - Send the same request from the interface that owns the address
+            - Check it is delivered as well
+        """
+        misses_before = self.get_node_counter("ip4-local", "dst_lookup_miss")
+
+        # pg2 and pg0 share the default table, so the receive DPO names an
+        # interface other than the one the packet arrived on, in the same
+        # table, and must still terminate locally.
+        p = self._echo_request(self.pg2, self.pg0.local_ip4)
+        rx = self.send_and_expect(self.pg2, [p] * 5, self.pg2)
+        for packet in rx:
+            self.assertEqual(packet[IP].src, self.pg0.local_ip4)
+            self.assertEqual(packet[IP].dst, self.pg2.remote_ip4)
+            self.assertEqual(icmptypes[packet[ICMP].type], "echo-reply")
+
+        p = self._echo_request(self.pg0, self.pg0.local_ip4)
+        rx = self.send_and_expect(self.pg0, [p] * 5, self.pg0)
+        for packet in rx:
+            self.assertEqual(icmptypes[packet[ICMP].type], "echo-reply")
+
+        self.assertEqual(
+            self.get_node_counter("ip4-local", "dst_lookup_miss"),
+            misses_before,
+            "same table receive must not miss the destination lookup",
+        )
 
 
 if __name__ == "__main__":

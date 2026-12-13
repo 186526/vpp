@@ -86,7 +86,7 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
   svm_msg_q_t *mq = app_wrk->event_queue;
   u8 ring_index, mq_is_cong;
   session_state_t old_state;
-  session_event_t *evt;
+  session_event_t _evt, *evt = &_evt;
   u32 n_evts = 128, i;
   session_t *s;
   int rv;
@@ -105,7 +105,8 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 
   for (i = 0; i < n_evts; i++)
     {
-      evt = clib_fifo_head (app_wrk->wrk_evts[thread_index]);
+      /* Copy: callbacks can add events and grow the fifo, and some cases reread evt after them */
+      *evt = *clib_fifo_head (app_wrk->wrk_evts[thread_index]);
       if (!is_builtin)
 	{
 	  ring_index = mq_event_ring_index (evt->event_type);
@@ -207,6 +208,8 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	    evt->as_u64[1] & 0xffffffff);
 	  if (!s)
 	    break;
+	  /* regrab session as application might have grown the pool */
+	  s = session_get (evt->session_index, thread_index);
 	  if (rv)
 	    {
 	      session_detach_app (s);
@@ -257,8 +260,12 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  transport_cleanup (session_get_transport_proto (s),
 			     s->connection_index, s->thread_index);
 	  session_free (s);
-	  /* Notify app that it has data on the new session */
-	  session_program_rx_io_evt (evt->as_u64[1]);
+	  /* External apps accept after migrated evt has been queued. */
+	  if (!is_builtin)
+	    {
+	      s = session_get_from_handle (evt->as_u64[1]);
+	      session_migrate_accept (s);
+	    }
 	  break;
 	case SESSION_CTRL_EVT_TRANSPORT_CLOSED:
 	  s = session_get (evt->session_index, thread_index);

@@ -176,7 +176,8 @@ fib_entry_import_add (fib_ae_import_t *import,
             fib_table_entry_special_dpo_add(import->faei_import_fib,
                                             &prefix,
                                             FIB_SOURCE_AE,
-                                            (fib_entry_get_flags(entry_index) |
+                                            ((fib_entry_get_flags(entry_index) &
+                                              ~FIB_ENTRY_FLAG_INTERPOSE) |
                                              FIB_ENTRY_FLAG_EXCLUSIVE),
                                             load_balance_get_bucket(dpo->dpoi_index, 0));
 
@@ -234,6 +235,16 @@ fib_attached_export_import (fib_entry_t *fib_entry,
     fib_node_index_t fei;
 
     /*
+     * The exporter FIB index is derived from a route's resolving interface.
+     * Interfaces that are not bound to a table, and interfaces that have
+     * been deleted, yield ~0.  fib_table_get() would then index the FIB pool
+     * out of range and fib_table_lookup_exact_match() would dereference the
+     * result.  Nothing to export to, so do nothing.
+     */
+    if (FIB_NODE_INDEX_INVALID == export_fib)
+	return;
+
+    /*
      * save index for later post-realloc retrieval
      */
     fei = fib_entry_get_index(fib_entry);
@@ -281,6 +292,16 @@ fib_attached_export_import (fib_entry_t *fib_entry,
 	    vec_add1(export->faee_importers, (import - fib_ae_import_pool));
 	    fib_ae_export_import_add(export, import);
 	}
+    }
+
+    if (FIB_NODE_INDEX_INVALID == import->faei_export_entry)
+    {
+	/*
+	 * no entry covers the prefix in the export table. nothing to
+	 * track and nothing to import.
+	 */
+	pool_put(fib_ae_import_pool, import);
+	return;
     }
 
     /*

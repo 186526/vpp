@@ -2,6 +2,9 @@
 
 import unittest
 import os
+import re
+
+from ipaddress import ip_address
 
 from config import config
 from framework import VppTestCase
@@ -12,13 +15,15 @@ from vpp_ip_route import (
     VppRoutePath,
     find_route,
     VppIpTable,
+    find_mroute,
     DpoProto,
     FibPathType,
     VppIpInterfaceAddress,
 )
 from vpp_papi import VppEnum, MACAddress
 from vpp_ip import VppIpPuntRedirect
-from vpp_sub_interface import VppDot1ADSubint
+from vpp_lo_interface import VppLoInterface
+from vpp_sub_interface import VppDot1ADSubint, VppDot1QSubint
 
 from scapy.packet import Raw
 from scapy.layers.l2 import Ether, ARP, Dot1Q
@@ -35,6 +40,9 @@ arp_opts = {"who-has": 1, "is-at": 2}
 
 class ARPTestCase(VppTestCase):
     """ARP Test Case"""
+
+    # src/vnet/error.h: VNET_API_ERROR_ENTRY_ALREADY_EXISTS
+    VNET_API_ERROR_ENTRY_ALREADY_EXISTS = -116
 
     @classmethod
     def setUpClass(cls):
@@ -153,7 +161,7 @@ class ARPTestCase(VppTestCase):
         self.assertEqual(ether.type, 0x8847)
 
         mpls = rx[MPLS]
-        self.assertTrue(mpls.label, label)
+        self.assertEqual(mpls.label, label)
 
         ip = rx[IP]
         self.assertEqual(ip.src, sip)
@@ -179,9 +187,249 @@ class ARPTestCase(VppTestCase):
         """Get ARP RX grat stats for and interface"""
         return self.statistics["/net/arp/rx/gratuitous"][:, itf.sw_if_index].sum()
 
+    def get_refused_learns(self, itf):
+        """Learns the data plane made against a static entry that refused them"""
+        return self.statistics["/net/ip-neighbor/refused-learn"][
+            :, itf.sw_if_index
+        ].sum()
+
+    def nbr_cli_flags(self, itf, nbr_addr):
+        """Flag letters 'show ip neighbors' prints for this entry
+
+        The refused flag is not part of the binary API, so the only place to
+        read it is the Flags column of the CLI, which prints one letter per
+        flag set. A real row is age, ip, flags, mac, interface; an entry with
+        no flag set prints an empty column, and split() then yields four
+        tokens. Anything else means the parse itself is wrong, so it raises
+        rather than reporting the entry as unflagged.
+        """
+        addr = ip_address(str(nbr_addr))
+
+        for line in self.vapi.cli("show ip neighbors %s" % itf.name).splitlines():
+            tokens = line.split()
+            if len(tokens) not in (4, 5):
+                continue
+            try:
+                if ip_address(tokens[1]) != addr:
+                    continue
+            except ValueError:
+                continue
+
+            mac_index = len(tokens) - 2
+            if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", tokens[mac_index]):
+                raise AssertionError(
+                    "cannot read the flags of %s from %r" % (nbr_addr, line)
+                )
+            return "".join(tokens[2:mac_index])
+
+        raise AssertionError("no neighbour %s to read the flags from" % nbr_addr)
+
+    def nbr_is_refused(self, itf, nbr_addr):
+        """Whether the neighbour carries the flag a refused learn leaves"""
+        return "R" in self.nbr_cli_flags(itf, nbr_addr)
+
     def get_arp_tx_garp(self, itf):
         """Get ARP RX grat stats for and interface"""
         return self.statistics["/net/arp/tx/gratuitous"][:, itf.sw_if_index].sum()
+
+    def test_arp_adj_fib_unbind(self):
+        """deleting a table takes the adj-fibs it holds with it
+
+        The neighbour is static, so removing the interface address leaves it
+        alone, and it is the binding walk that carries this neighbour's adj-fib
+        from table 0 to table 100. Table 0 is not left empty by the move: it
+        keeps the adj-fibs of the neighbours on every other interface, which
+        is why the checks below are scoped to this one. That is what makes the
+        case worth testing: this adj-fib is in the table the interface names
+        now, and the neighbour's FIB_SOURCE_ADJ lock is what keeps that table
+        alive once the API gives up its own lock.
+
+        The table is then deleted while the interface is still bound to it, in
+        both the unicast FIB and the multicast one. The table has to go from
+        both, the neighbour with it, and the interface has to come off the
+        binding it held rather than stay pointed at a slot that is free for
+        the next table.
+        """
+        self.pg1.generate_remote_hosts(1)
+
+        #
+        # the neighbour's address is deliberately outside the interface's own
+        # prefix. Removing an address destroys every neighbour that address
+        # covers, static entries included, so a neighbour inside
+        # 172.16.N.0/24 would be destroyed by the unconfig_ip4 below and the
+        # case would never reach the binding walk. Outside the prefix it
+        # survives the address going away and is carried into table 100.
+        #
+        nbr_addr = "192.0.2.1"
+        table = VppIpTable(self, 100).add_vpp_config()
+
+        nbr = VppNeighbor(
+            self,
+            self.pg1.sw_if_index,
+            self.pg1.remote_hosts[0].mac,
+            nbr_addr,
+            is_static=True,
+        )
+        nbr.add_vpp_config()
+        self.assertTrue(find_nbr(self, self.pg1.sw_if_index, nbr_addr, is_static=1))
+
+        #
+        # the neighbour follows the interface into table 100: it moves, it is
+        # not flushed, so its adj-fib is in table 100 and not in table 0
+        #
+        self.pg1.unconfig_ip4()
+        self.pg1.set_table_ip4(100)
+
+        self.assertTrue(find_nbr(self, self.pg1.sw_if_index, nbr_addr, is_static=1))
+        self.assertEqual(
+            self.get_adj_sourced_routes(table, self.pg1.sw_if_index), [nbr_addr]
+        )
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg1.sw_if_index
+            ),
+            [],
+        )
+
+        #
+        # the table goes while the interface is still in it. The neighbour's
+        # lock and the interface's binding are both on it, and neither may
+        # outlive the delete, in the multicast table any more than in the
+        # unicast one
+        #
+        table.remove_vpp_config()
+
+        self.assertNotIn(100, self.ip_table_ids())
+        self.assertFalse(find_mroute(self, "224.0.0.0", "0.0.0.0", 4, table_id=100))
+        self.assertFalse(find_nbr(self, self.pg1.sw_if_index, nbr_addr, is_static=1))
+        self.assertEqual(self.get_adj_sourced_routes(table, self.pg1.sw_if_index), [])
+
+        #
+        # the interface was moved off the deleted table as part of deleting
+        # it, and it still forwards: given the address back in the default
+        # table, it resolves the neighbour through a route there, which it
+        # only can if the table the neighbour's adj-fib was in is gone from
+        # both the unicast and the multicast side
+        #
+        self.assertEqual(
+            self.vapi.sw_interface_get_table(self.pg1.sw_if_index).vrf_id, 0
+        )
+        self.pg1.config_ip4()
+
+        #
+        # a dynamic entry for the neighbour, learned at the address the
+        # interface has been given back. It comes before the route so the
+        # route resolves through it rather than probing for an address no
+        # host answers for, and it is dynamic because what the case checks
+        # after the table is gone is a neighbour resolved through the table
+        # the interface was moved back to.
+        #
+        VppNeighbor(
+            self,
+            self.pg1.sw_if_index,
+            self.pg1.remote_hosts[0].mac,
+            nbr_addr,
+        ).add_vpp_config()
+
+        #
+        # the adj-fib is asked about before the API route goes in, because a
+        # route dump filtered by source reports an entry under its best
+        # source, and the adjacency source is lower priority than API on
+        # purpose: once both sit on 192.0.2.1/32 there, the dump attributes
+        # the entry to the API route and this check would read as empty
+        #
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg1.sw_if_index
+            ),
+            [nbr_addr],
+        )
+
+        VppIpRoute(
+            self,
+            nbr_addr,
+            32,
+            [VppRoutePath(nbr_addr, self.pg1.sw_if_index)],
+            table_id=0,
+        ).add_vpp_config()
+
+        # asked of the FIB rather than of the path list, which reports what
+        # was configured whether or not the route made it into the table
+        self.assertTrue(find_route(self, nbr_addr, 32, table_id=0))
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg1.sw_if_index,
+                nbr_addr,
+                is_static=0,
+                mac=self.pg1.remote_hosts[0].mac,
+            )
+        )
+
+    def test_nd_link_local_no_fib_entry(self):
+        """A static link-local neighbor can withdraw and restore its route"""
+        nbr_addr = "fe80::1234"
+        prefix = f"{nbr_addr}/128"
+        nbr = VppNeighbor(
+            self,
+            self.pg1.sw_if_index,
+            self.pg1.remote_mac,
+            nbr_addr,
+            is_static=True,
+        ).add_vpp_config()
+        self.assertIn(prefix, self.vapi.cli("show ip6-ll").split())
+
+        flags = VppEnum.vl_api_ip_neighbor_flags_t
+        self.vapi.ip_neighbor_add_del(
+            nbr.sw_if_index,
+            nbr.mac_addr,
+            nbr_addr,
+            flags=flags.IP_API_NEIGHBOR_FLAG_STATIC
+            | flags.IP_API_NEIGHBOR_FLAG_NO_FIB_ENTRY,
+        )
+        self.assertTrue(nbr.query_vpp_config())
+        self.assertNotIn(prefix, self.vapi.cli("show ip6-ll").split())
+
+        nbr.add_vpp_config()
+        self.assertIn(prefix, self.vapi.cli("show ip6-ll").split())
+
+        nbr.remove_vpp_config()
+        self.assertFalse(nbr.query_vpp_config())
+        self.assertNotIn(prefix, self.vapi.cli("show ip6-ll").split())
+
+    def ip_table_ids(self):
+        """The IPv4 table ids the FIB has a table for"""
+        return [
+            t.table.table_id for t in self.vapi.ip_table_dump() if not t.table.is_ip6
+        ]
+
+    def get_adj_sourced_routes(self, table, sw_if_index):
+        """The addresses table has an adjacency-sourced route for
+
+        An adjacency-sourced route names the interface its path resolves
+        through, which for a neighbour is the neighbour's own interface, so
+        the answer is scoped to that interface: the default table also holds
+        the neighbour setUp learns on pg0, and a table-wide answer could not
+        be checked against a fixed list.
+
+        The route dump reports each entry under its best source, so this
+        answers for entries the adjacency source still wins. A control-plane
+        route for the same prefix is higher priority and takes the entry
+        over, dropping it from this answer.
+        """
+        adj_source = None
+        for source in self.vapi.fib_source_dump():
+            if source.src.name == "adjacency":
+                adj_source = source.src
+
+        if adj_source is None:
+            raise AssertionError("the FIB has no adjacency source to look up")
+
+        return [
+            str(route.route.prefix.network_address)
+            for route in self.vapi.ip_route_v2_dump(table.table_id, src=adj_source.id)
+            if any(path.sw_if_index == sw_if_index for path in route.route.paths)
+        ]
 
     def test_arp(self):
         """ARP"""
@@ -1249,6 +1497,60 @@ class ARPTestCase(VppTestCase):
         #
         self.pg2.unset_unnumbered(self.pg1.sw_if_index)
 
+    def test_proxy_arp_sub_if_recreate(self):
+        """Proxy ARP on a recreated sub-interface"""
+
+        self.vapi.proxy_arp_add_del(
+            proxy={"table_id": 0, "low": "10.10.10.2", "hi": "10.10.10.124"}, is_add=1
+        )
+
+        #
+        # Delete the sub-interface while it is still enabled for proxy ARP,
+        # then create it again so it reuses the same sw_if_index
+        #
+        sw_if_index = None
+        for _ in range(2):
+            sub_if = VppDot1QSubint(self, self.pg0, 100)
+            if sw_if_index is None:
+                sw_if_index = sub_if.sw_if_index
+            else:
+                self.assertEqual(sub_if.sw_if_index, sw_if_index)
+
+            sub_if.admin_up()
+            sub_if.config_ip4()
+            sub_if.set_proxy_arp()
+
+            arp_req = (
+                Ether(src=self.pg0.remote_mac, dst="ff:ff:ff:ff:ff:ff")
+                / Dot1Q(vlan=100)
+                / ARP(
+                    op="who-has",
+                    hwsrc=self.pg0.remote_mac,
+                    pdst="10.10.10.3",
+                    psrc=sub_if.remote_ip4,
+                )
+            )
+
+            self.pg0.add_stream(arp_req)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.pg_start()
+
+            rx = self.pg0.get_capture(1)
+            self.verify_arp_resp(
+                sub_if.remove_dot1_layer(rx[0]),
+                self.pg0.local_mac,
+                self.pg0.remote_mac,
+                "10.10.10.3",
+                sub_if.remote_ip4,
+            )
+
+            sub_if.unconfig_ip4()
+            sub_if.remove_vpp_config()
+
+        self.vapi.proxy_arp_add_del(
+            proxy={"table_id": 0, "low": "10.10.10.2", "hi": "10.10.10.124"}, is_add=0
+        )
+
     def test_mpls(self):
         """MPLS"""
 
@@ -1487,9 +1789,18 @@ class ARPTestCase(VppTestCase):
         self.assertTrue(find_route(self, self.pg2.remote_hosts[1].ip4, 32))
 
         #
-        # remove the connected
+        # remove the connected. A static neighbour covered by the address
+        # goes with it: nothing else would ever remove it, and its adj-fib
+        # /32 would keep pointing at this interface.
         #
         self.pg2.unconfig_ip4()
+
+        self.assertFalse(
+            find_nbr(
+                self, self.pg2.sw_if_index, self.pg2.remote_hosts[1].ip4, is_static=1
+            )
+        )
+        self.assertFalse(find_route(self, self.pg2.remote_hosts[1].ip4, 32))
 
         #
         # put the interface into table 1
@@ -1497,22 +1808,167 @@ class ARPTestCase(VppTestCase):
         self.pg2.set_table_ip4(1)
 
         #
-        # configure the same connected and expect to find the
-        # adj fib in the new table
+        # configure the same connected and re-add the static neighbour, then
+        # expect to find the adj fib in the new table
         #
         self.pg2.config_ip4()
+        static_arp.add_vpp_config()
         self.assertTrue(find_route(self, self.pg2.remote_hosts[1].ip4, 32, table_id=1))
 
         #
         # clean-up
         #
         self.pg2.unconfig_ip4()
-        static_arp.remove_vpp_config()
         self.pg2.set_table_ip4(0)
 
-    def test_arp_static_replace_dynamic_same_mac(self):
-        """ARP Static can replace Dynamic (same mac)"""
+    def test_arp_static_vs_learn(self):
+        """Dynamic learning against a static entry is reported"""
+        self.pg2.generate_remote_hosts(2)
+
+        static_arp = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            self.pg2.remote_hosts[0].mac,
+            self.pg2.remote_hosts[0].ip4,
+            is_static=1,
+        )
+        static_arp.add_vpp_config()
+
+        #
+        # A dynamic update for the same address with a different MAC must be
+        # refused, and the refusal must carry an error code that says what
+        # happened, not -2 (invalid sw_if_index). Before the fix this returned
+        # -2 and the caller could not tell a static conflict from a bad
+        # interface index.
+        #
+        with self.vapi.assert_known_api_retval(
+            retvals=[self.VNET_API_ERROR_ENTRY_ALREADY_EXISTS]
+        ):
+            self.vapi.ip_neighbor_add_del(
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[1].mac,
+                self.pg2.remote_hosts[0].ip4,
+                is_add=1,
+                flags=VppEnum.vl_api_ip_neighbor_flags_t.IP_API_NEIGHBOR_FLAG_NONE,
+            )
+
+        #
+        # the static entry keeps its MAC
+        #
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
+                mac=self.pg2.remote_hosts[0].mac,
+            )
+        )
+
+        self.logger.info(self.vapi.cli("show logging"))
+        logging = self.vapi.cli("show logging")
+        self.assertIn("not updated by learning", logging)
+
+        static_arp.remove_vpp_config()
+
+    def test_arp_same_ip_other_sw_if(self):
+        """Same IP on a second interface in the same table is reported"""
+        self.pg1.generate_remote_hosts(1)
         self.pg2.generate_remote_hosts(1)
+
+        #
+        # the same address is reachable through two interfaces of the same
+        # table. Both entries get an adj-fib /32 for that prefix, so only one
+        # can be intended; the conflict is logged for the operator.
+        #
+        nbr_pg1 = VppNeighbor(
+            self,
+            self.pg1.sw_if_index,
+            self.pg1.remote_hosts[0].mac,
+            self.pg1.remote_hosts[0].ip4,
+        )
+        nbr_pg1.add_vpp_config()
+
+        nbr_pg2 = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            self.pg2.remote_hosts[0].mac,
+            self.pg1.remote_hosts[0].ip4,
+        )
+        nbr_pg2.add_vpp_config()
+
+        self.logger.info(self.vapi.cli("show logging"))
+        logging = self.vapi.cli("show logging")
+        self.assertIn("adj-fibs compete for the same prefix", logging)
+
+        nbr_pg2.remove_vpp_config()
+        nbr_pg1.remove_vpp_config()
+
+    def test_arp_static_survives_sibling_address(self):
+        """Static neighbours outlive a sibling address of the same prefix"""
+        self.pg2.generate_remote_hosts(1)
+
+        #
+        # two addresses from one prefix on one interface. Deleting the first
+        # must not discard a static neighbour, because the second still makes
+        # the subnet connected. Before the fix the covered walk destroyed it
+        # unconditionally and nothing re-adds an operator-programmed entry.
+        #
+        sibling = VppIpInterfaceAddress(
+            self, self.pg2, "10.99.0.1", 24
+        ).add_vpp_config()
+        other = VppIpInterfaceAddress(self, self.pg2, "10.99.0.2", 24).add_vpp_config()
+
+        static_arp = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            "aa:bb:cc:dd:ee:ff",
+            "10.99.0.3",
+            is_static=1,
+        )
+        static_arp.add_vpp_config()
+        self.assertTrue(find_nbr(self, self.pg2.sw_if_index, "10.99.0.3", is_static=1))
+
+        #
+        # remove one of the two addresses. The prefix is still configured.
+        #
+        other.remove_vpp_config()
+        self.assertTrue(find_nbr(self, self.pg2.sw_if_index, "10.99.0.3", is_static=1))
+
+        #
+        # removing the last address covering the prefix takes the static
+        # neighbour and its adj-fib /32 with it
+        #
+        sibling.remove_vpp_config()
+        self.assertFalse(find_nbr(self, self.pg2.sw_if_index, "10.99.0.3", is_static=1))
+        self.assertFalse(find_route(self, "10.99.0.3", 32))
+
+    def test_arp_static_replace_dynamic(self):
+        """ARP Static can replace Dynamic
+
+        Pinning a learned entry to the MAC it already holds leaves the entry
+        and its rewrite where they are. Pinning it to another MAC moves the
+        entry and the adjacency rewrite to that one, which is what a control
+        plane does when an address moves to a device with a new MAC. Learning
+        against a static entry stays refused, which test_arp_static_vs_learn
+        covers.
+        """
+        self.pg2.generate_remote_hosts(2)
+
+        #
+        # the case forwards packets out of pg2, so the interface needs an
+        # address: without one it is in no table, has no connected route to
+        # the neighbour, and ip4-not-enabled drops the packet before lookup,
+        # whatever MAC the adjacency names
+        #
+        self.pg2.config_ip4()
+
+        p = (
+            Ether(dst=self.pg2.local_mac, src=self.pg2.remote_mac)
+            / IP(src=self.pg2.remote_ip4, dst=self.pg2.remote_hosts[0].ip4)
+            / UDP(sport=1234, dport=1234)
+            / Raw()
+        )
 
         dyn_arp = VppNeighbor(
             self,
@@ -1573,65 +2029,536 @@ class ARPTestCase(VppTestCase):
                 mac=self.pg2.remote_hosts[0].mac,
             )
         )
+        #
+        # the pinned entry forwards to the mac it holds
+        #
+        rx = self.send_and_expect(self.pg2, [p], self.pg2)
+        self.assertEqual(rx[0][Ether].dst, self.pg2.remote_hosts[0].mac)
 
         #
-        # clean-up
+        # pin the same entry to the mac the second host answers for
         #
-        static_arp.remove_vpp_config()
+        static_arp.mac_addr = self.pg2.remote_hosts[1].mac
+        static_arp.add_vpp_config()
 
-    def test_arp_static_replace_dynamic_diff_mac(self):
-        """ARP Static can replace Dynamic (diff mac)"""
-        self.pg2.generate_remote_hosts(2)
-
-        dyn_arp = VppNeighbor(
-            self,
-            self.pg2.sw_if_index,
-            self.pg2.remote_hosts[0].mac,
-            self.pg2.remote_hosts[0].ip4,
-        )
-        static_arp = VppNeighbor(
-            self,
-            self.pg2.sw_if_index,
-            self.pg2.remote_hosts[1].mac,
-            self.pg2.remote_hosts[0].ip4,
-            is_static=1,
-        )
-
-        #
-        # Add a dynamic ARP entry
-        #
-        dyn_arp.add_vpp_config()
-
-        #
-        # We should find the dynamic nbr
-        #
-        self.assertFalse(
-            find_nbr(
-                self, self.pg2.sw_if_index, self.pg2.remote_hosts[0].ip4, is_static=1
-            )
-        )
         self.assertTrue(
             find_nbr(
                 self,
                 self.pg2.sw_if_index,
                 self.pg2.remote_hosts[0].ip4,
-                is_static=0,
+                is_static=1,
+                mac=self.pg2.remote_hosts[1].mac,
+            )
+        )
+        rx = self.send_and_expect(self.pg2, [p], self.pg2)
+        self.assertEqual(rx[0][Ether].dst, self.pg2.remote_hosts[1].mac)
+
+        #
+        # the host route the neighbour installed keeps resolving through this
+        # interface after the move. It is the adj-fib, and its path names the
+        # next hop and interface rather than the MAC, so the MAC change is
+        # carried by the adjacency rewrite the packet above followed.
+        #
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+            [self.pg2.remote_hosts[0].ip4],
+        )
+
+        #
+        # clean-up
+        #
+        static_arp.remove_vpp_config()
+        self.pg2.unconfig_ip4()
+
+    def test_arp_relearn_moves_rewrite_and_adj_fib(self):
+        """A dynamic neighbour re-learned with another MAC follows it, adj-fib too
+
+        The operator's sequence is an address that used to be reachable
+        through one device and is now reachable through another. When the
+        data plane learns the address again with the new device's MAC, both
+        things that name the device have to move: the neighbour's MAC, which
+        'show ip neighbors' and the binary API report, and the adjacency
+        rewrite the packet is sent with. The adj-fib is not rebuilt for this
+        because its path names the next hop and the interface, not the MAC,
+        so what is checked of it here is that the re-learn leaves it in place
+        rather than dropping it.
+
+        The second half is the adj-fib that cannot be left to the age timer:
+        an entry the control plane programmed with no-fib-entry holds no
+        path, and a later add that omits the flag asks for one. Nothing else
+        re-runs that add, because the entry already exists, so without the
+        re-add reconciling the flag the neighbour would stay unreachable from
+        the FIB for the rest of its life.
+        """
+        self.pg2.generate_remote_hosts(2)
+        self.pg2.config_ip4()
+
+        nbr_addr = self.pg2.remote_hosts[0].ip4
+        old_mac = self.pg2.remote_hosts[0].mac
+        new_mac = self.pg2.remote_hosts[1].mac
+
+        e = VppEnum.vl_api_ip_neighbor_flags_t
+
+        #
+        # a dynamic entry that forwards to the first device
+        #
+        VppNeighbor(self, self.pg2.sw_if_index, old_mac, nbr_addr).add_vpp_config()
+
+        self.assertTrue(
+            find_nbr(self, self.pg2.sw_if_index, nbr_addr, is_static=0, mac=old_mac)
+        )
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+            [nbr_addr],
+        )
+
+        p = (
+            Ether(dst=self.pg2.local_mac, src=self.pg2.remote_mac)
+            / IP(src=self.pg2.remote_ip4, dst=nbr_addr)
+            / UDP(sport=1234, dport=1234)
+            / Raw()
+        )
+        rx = self.send_and_expect(self.pg2, [p], self.pg2)
+        self.assertEqual(rx[0][Ether].dst, old_mac)
+
+        #
+        # the device behind the address is replaced and the same address is
+        # learned on the same interface with the new MAC: both the table and
+        # the rewrite take it, and the adj-fib stays
+        #
+        VppNeighbor(self, self.pg2.sw_if_index, new_mac, nbr_addr).add_vpp_config()
+
+        self.assertTrue(
+            find_nbr(self, self.pg2.sw_if_index, nbr_addr, is_static=0, mac=new_mac)
+        )
+        rx = self.send_and_expect(self.pg2, [p], self.pg2)
+        self.assertEqual(rx[0][Ether].dst, new_mac)
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+            [nbr_addr],
+        )
+
+        #
+        # an address pinned without a FIB path, for a neighbour that is not
+        # covered by the interface's own prefix so nothing else installs one
+        #
+        no_fib_addr = "192.0.2.21"
+        VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            new_mac,
+            no_fib_addr,
+            is_static=True,
+            is_no_fib_entry=True,
+        ).add_vpp_config()
+
+        self.assertTrue(find_nbr(self, self.pg2.sw_if_index, no_fib_addr, is_static=1))
+        self.assertEqual(
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+            [nbr_addr],
+        )
+
+        #
+        # the same address is pinned again without the flag: the path the
+        # second add asks for has to appear, without waiting for anything
+        #
+        VppNeighbor(
+            self, self.pg2.sw_if_index, new_mac, no_fib_addr, is_static=True
+        ).add_vpp_config()
+
+        self.assertIn(
+            no_fib_addr,
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+        )
+
+        #
+        # and pinning it back with the flag takes the path away again, so the
+        # flag describes the entry rather than the first add that created it
+        #
+        self.vapi.ip_neighbor_add_del(
+            self.pg2.sw_if_index,
+            new_mac,
+            no_fib_addr,
+            is_add=1,
+            flags=e.IP_API_NEIGHBOR_FLAG_STATIC | e.IP_API_NEIGHBOR_FLAG_NO_FIB_ENTRY,
+        )
+
+        self.assertNotIn(
+            no_fib_addr,
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+        )
+
+        #
+        # a learn does not move the flag: the address the operator pinned as
+        # no-fib-entry keeps its entry and still gains no path
+        #
+        VppNeighbor(self, self.pg2.sw_if_index, new_mac, no_fib_addr).add_vpp_config()
+
+        self.assertNotIn(
+            no_fib_addr,
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+        )
+
+        #
+        # clean-up
+        #
+        self.vapi.ip_neighbor_add_del(
+            self.pg2.sw_if_index, new_mac, no_fib_addr, is_add=0
+        )
+
+        #
+        # the same flag on a dynamic entry, which is what the CLI and the API
+        # both produce when no 'static' is named: a later add that omits the
+        # flag must not install the path the operator withheld, or any host
+        # that speaks on the link could hand the address one. This is the
+        # case the static-only gating exists for, and it only reaches the gate
+        # because the entry is dynamic and skips the refusal above.
+        #
+        dyn_no_fib_addr = "192.0.2.22"
+        VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            new_mac,
+            dyn_no_fib_addr,
+            is_no_fib_entry=True,
+        ).add_vpp_config()
+
+        self.assertTrue(
+            find_nbr(self, self.pg2.sw_if_index, dyn_no_fib_addr, is_static=0)
+        )
+        self.assertNotIn(
+            dyn_no_fib_addr,
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+        )
+
+        VppNeighbor(
+            self, self.pg2.sw_if_index, new_mac, dyn_no_fib_addr
+        ).add_vpp_config()
+
+        self.assertNotIn(
+            dyn_no_fib_addr,
+            self.get_adj_sourced_routes(
+                VppIpTable(self, 0, register=False), self.pg2.sw_if_index
+            ),
+        )
+
+        self.vapi.ip_neighbor_add_del(
+            self.pg2.sw_if_index, new_mac, dyn_no_fib_addr, is_add=0
+        )
+
+        VppNeighbor(self, self.pg2.sw_if_index, new_mac, nbr_addr).remove_vpp_config()
+        self.pg2.unconfig_ip4()
+
+    def test_arp_static_device_replaced(self):
+        """A static neighbour whose device was replaced says so
+
+        This is the sequence the operator reports as a black hole. The address
+        stays on the interface, the device behind it is swapped for one that
+        answers with a different MAC, and the entry is static, so the data
+        plane may not write the MAC it learns over the one the control plane
+        programmed. The entry keeps the old MAC, and because a complete
+        adjacency never asks ARP for the address again, nothing else ever
+        reports that the device in front of the entry changed.
+
+        The entry has to become findable once that has happened: the new MAC
+        shows up as a refused-learn on the interface, and the entry itself
+        carries the refused flag, which 'show ip neighbors' prints as an R in
+        its Flags column. Without that, the entry in 'show ip neighbors' is
+        indistinguishable from one that resolves.
+        """
+        self.pg2.generate_remote_hosts(2)
+
+        #
+        # the learns that get refused arrive as ARP frames on pg2, and ARP is
+        # only processed on an interface that has an address: without one the
+        # frames are dropped at arp-disabled and nothing is ever refused. The
+        # address also installs the connected route that covers the static
+        # entry, which is what makes the gratuitous ARP match the entry's
+        # adj-fib and reach the learn.
+        #
+        self.pg2.config_ip4()
+
+        static_arp = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            self.pg2.remote_hosts[0].mac,
+            self.pg2.remote_hosts[0].ip4,
+            is_static=1,
+        )
+        static_arp.add_vpp_config()
+
+        refused_before = self.get_refused_learns(self.pg2)
+
+        #
+        # the device behind the address is replaced: a host on the same link
+        # announces the address the static entry covers, with its own MAC
+        #
+        p = Ether(dst="ff:ff:ff:ff:ff:ff", src=self.pg2.remote_hosts[1].mac) / ARP(
+            op="is-at",
+            hwdst=self.pg2.local_mac,
+            hwsrc=self.pg2.remote_hosts[1].mac,
+            pdst=self.pg2.remote_hosts[0].ip4,
+            psrc=self.pg2.remote_hosts[0].ip4,
+        )
+
+        self.pg2.add_stream(p)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        #
+        # the entry keeps the MAC the control plane gave it, and that is by
+        # design: a static entry is removed by the control plane, not by a
+        # packet
+        #
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
                 mac=self.pg2.remote_hosts[0].mac,
             )
         )
 
         #
-        # Add a static ARP entry with a changed mac
+        # ... and the refusal is counted, so it survives the log rate limit
         #
+        self.assertEqual(refused_before + 1, self.get_refused_learns(self.pg2))
+
+        #
+        # the entry is marked where a control plane reads it, so that a
+        # neighbour whose device was swapped is not reported like one that
+        # resolves
+        #
+        self.assertTrue(self.nbr_is_refused(self.pg2, self.pg2.remote_hosts[0].ip4))
+
+        #
+        # a learn that agrees with the entry is a confirmation: it clears the
+        # flag, because the device in front of the entry is the one the entry
+        # names again
+        #
+        p = Ether(dst="ff:ff:ff:ff:ff:ff", src=self.pg2.remote_hosts[0].mac) / ARP(
+            op="is-at",
+            hwdst=self.pg2.local_mac,
+            hwsrc=self.pg2.remote_hosts[0].mac,
+            pdst=self.pg2.remote_hosts[0].ip4,
+            psrc=self.pg2.remote_hosts[0].ip4,
+        )
+
+        self.pg2.add_stream(p)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
+                mac=self.pg2.remote_hosts[0].mac,
+            )
+        )
+        self.assertFalse(self.nbr_is_refused(self.pg2, self.pg2.remote_hosts[0].ip4))
+
+        #
+        # and the data plane still may not move the entry to the other MAC:
+        # clearing the flag is not permission to write it
+        #
+        p = Ether(dst="ff:ff:ff:ff:ff:ff", src=self.pg2.remote_hosts[1].mac) / ARP(
+            op="is-at",
+            hwdst=self.pg2.local_mac,
+            hwsrc=self.pg2.remote_hosts[1].mac,
+            pdst=self.pg2.remote_hosts[0].ip4,
+            psrc=self.pg2.remote_hosts[0].ip4,
+        )
+
+        self.pg2.add_stream(p)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
+                mac=self.pg2.remote_hosts[0].mac,
+            )
+        )
+        self.assertEqual(refused_before + 2, self.get_refused_learns(self.pg2))
+        self.assertTrue(self.nbr_is_refused(self.pg2, self.pg2.remote_hosts[0].ip4))
+
+        #
+        # the control plane rewriting the entry is what clears it: the entry
+        # moves to the new MAC, and the refusal goes with the old one
+        #
+        static_arp.mac_addr = self.pg2.remote_hosts[1].mac
+        static_arp.add_vpp_config()
+
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
+                mac=self.pg2.remote_hosts[1].mac,
+            )
+        )
+        self.assertFalse(self.nbr_is_refused(self.pg2, self.pg2.remote_hosts[0].ip4))
+
+        #
+        # clean-up
+        #
+        static_arp.remove_vpp_config()
+        self.pg2.unconfig_ip4()
+
+    def test_refused_learn_counter_reused_sw_if_index(self):
+        """An interface that reuses an sw_if_index starts at zero refused learns
+
+        The refused-learn counter is per sw_if_index, and sw_if_index values
+        are returned to the interface pool on delete and handed to the next
+        interface that is created. Validating the counter on creation only
+        grows the vector and zeroes the elements it adds, so without an
+        explicit zero the new interface inherits the previous one's count and
+        reports a refusal that never happened on it.
+
+        A refusal needs no packets: a static entry followed by a learn with a
+        different MAC and without the static flag takes the refusal branch.
+        """
+        e = VppEnum.vl_api_ip_neighbor_flags_t
+        addr = "10.99.99.1"
+
+        lo_first = VppLoInterface(self)
+        first_index = lo_first.sw_if_index
+
+        self.vapi.ip_neighbor_add_del(
+            first_index,
+            MACAddress("02:00:00:00:00:01"),
+            addr,
+            is_add=1,
+            flags=e.IP_API_NEIGHBOR_FLAG_STATIC,
+        )
+
+        #
+        # the learn differs from the static entry and does not carry the
+        # static flag, so it is refused and counted
+        #
+        with self.vapi.assert_known_api_retval(
+            retvals=[self.VNET_API_ERROR_ENTRY_ALREADY_EXISTS]
+        ):
+            reply = self.vapi.ip_neighbor_add_del(
+                first_index,
+                MACAddress("02:00:00:00:00:02"),
+                addr,
+                is_add=1,
+                flags=e.IP_API_NEIGHBOR_FLAG_NONE,
+            )
+        self.assertEqual(self.VNET_API_ERROR_ENTRY_ALREADY_EXISTS, reply.retval)
+        self.assertEqual(1, self.get_refused_learns(lo_first))
+
+        #
+        # the interface goes away and its index comes back with the next one
+        #
+        lo_first.remove_vpp_config()
+
+        lo_second = VppLoInterface(self)
+        try:
+            self.assertEqual(first_index, lo_second.sw_if_index)
+            self.assertEqual(0, self.get_refused_learns(lo_second))
+        finally:
+            lo_second.remove_vpp_config()
+
+        #
+        # the static entry went with the interface it was added on
+        #
+        self.assertFalse(
+            find_nbr(self, first_index, addr, is_static=1),
+        )
+
+    def test_arp_rebind_via_cli(self):
+        """A static re-add at the CLI moves the neighbour; a learn does not
+
+        'set ip neighbor static' is operator intent, so naming a new MAC for an
+        entry that already exists moves the neighbour and its rewrite to that
+        MAC and the command succeeds. The same request without 'static' is a
+        learn, which a static entry refuses, and the CLI must report that
+        refusal instead of returning success.
+        """
+        self.pg2.generate_remote_hosts(2)
+        self.pg2.config_ip4()
+
+        static_arp = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            self.pg2.remote_hosts[0].mac,
+            self.pg2.remote_hosts[0].ip4,
+            is_static=1,
+        )
         static_arp.add_vpp_config()
 
         #
-        # We should now find the static nbr with a changed mac
+        # pin the entry to the second host's MAC through the CLI and expect
+        # the command to report success, with the neighbour following it
         #
-        self.assertFalse(
-            find_nbr(
-                self, self.pg2.sw_if_index, self.pg2.remote_hosts[0].ip4, is_static=0
+        reply = self.vapi.cli_return_response(
+            "set ip neighbor static %s %s %s"
+            % (
+                self.pg2.name,
+                self.pg2.remote_hosts[0].ip4,
+                self.pg2.remote_hosts[1].mac,
             )
+        )
+        self.assertEqual(reply.retval, 0)
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                self.pg2.remote_hosts[0].ip4,
+                is_static=1,
+                mac=self.pg2.remote_hosts[1].mac,
+            )
+        )
+
+        #
+        # the same address with another MAC, not flagged static, is a learn
+        # and stays refused. The CLI reports the failure and names the error,
+        # which is what the operator needs to tell a refusal from a success.
+        # The dispatcher above the command function returns the generic -1 for
+        # any command failure, so the reason has to be in the reply text.
+        #
+        reply = self.vapi.cli_return_response(
+            "set ip neighbor %s %s %s"
+            % (
+                self.pg2.name,
+                self.pg2.remote_hosts[0].ip4,
+                self.pg2.remote_hosts[0].mac,
+            )
+        )
+        self.assertEqual(reply.retval, -1)
+        self.assertEqual(
+            reply.reply.strip(),
+            "set ip neighbor: %s with mac %s on %s: Entry already exists"
+            % (
+                self.pg2.remote_hosts[0].ip4,
+                self.pg2.remote_hosts[0].mac,
+                self.pg2.name,
+            ),
         )
         self.assertTrue(
             find_nbr(
@@ -1646,6 +2573,84 @@ class ARPTestCase(VppTestCase):
         #
         # clean-up
         #
+        static_arp.remove_vpp_config()
+        self.pg2.unconfig_ip4()
+
+    def test_arp_cli_count_reports_a_refusal(self):
+        """'count' keeps adding after a refusal and still reports it
+
+        The count loop adds a block of neighbours that differ in address and in
+        MAC. One entry of the block being refused must not stop the ones after
+        it, and the command must still fail so the operator sees the refusal.
+        """
+        #
+        # addresses on a prefix pg2 does not have a connected route for, so
+        # the case depends on no configuration of the generated hosts
+        #
+        first_ip = "10.77.0.2"
+        second_ip = "10.77.0.3"
+        first_mac = "aa:bb:cc:00:00:02"
+        second_mac = "aa:bb:cc:00:00:03"
+
+        #
+        # the first address of the block is a static entry with another MAC,
+        # so the learn for it is refused
+        #
+        static_arp = VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            "aa:bb:cc:00:00:01",
+            first_ip,
+            is_static=1,
+        )
+        static_arp.add_vpp_config()
+
+        #
+        # the block starts at that address and moves both the address and the
+        # MAC on by one for the second entry
+        #
+        reply = self.vapi.cli_return_response(
+            "set ip neighbor %s %s %s count 2" % (self.pg2.name, first_ip, first_mac)
+        )
+
+        self.assertEqual(reply.retval, -1)
+        self.assertEqual(
+            reply.reply.strip(),
+            "set ip neighbor: %s with mac %s on %s: Entry already exists"
+            % (first_ip, first_mac, self.pg2.name),
+        )
+
+        #
+        # the refused entry kept its MAC, and the entry after it was added
+        #
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                first_ip,
+                is_static=1,
+                mac="aa:bb:cc:00:00:01",
+            )
+        )
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg2.sw_if_index,
+                second_ip,
+                is_static=0,
+                mac=second_mac,
+            )
+        )
+
+        #
+        # clean-up
+        #
+        VppNeighbor(
+            self,
+            self.pg2.sw_if_index,
+            second_mac,
+            second_ip,
+        ).remove_vpp_config()
         static_arp.remove_vpp_config()
 
     def test_arp_incomplete(self):
@@ -2208,7 +3213,6 @@ class ARPTestCase(VppTestCase):
         conn2.remove_vpp_config()
 
 
-@tag_fixme_vpp_workers
 class NeighborStatsTestCase(VppTestCase):
     """ARP/ND Counters"""
 
@@ -2830,6 +3834,350 @@ class NeighborFlush(VppTestCase):
                 self.assertFalse(
                     find_nbr(self, self.pg1.sw_if_index, self.pg1.remote_hosts[n].ip6)
                 )
+
+
+class NeighborChurnTestCase(VppTestCase):
+    """Dynamic neighbour create/delete cycles"""
+
+    N_HOSTS = 32
+    N_CYCLES = 20
+    AGE = 2
+
+    @classmethod
+    def setUpClass(cls):
+        super(NeighborChurnTestCase, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(NeighborChurnTestCase, cls).tearDownClass()
+
+    def setUp(self):
+        super(NeighborChurnTestCase, self).setUp()
+
+        self.create_pg_interfaces(range(1))
+
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+
+        #
+        # the recycle case needs addresses the first batch did not use, so
+        # that each add is a new neighbour and the limit is what evicts the
+        # oldest one
+        #
+        self.pg0.generate_remote_hosts(self.N_HOSTS + self.N_CYCLES + 1)
+
+    def tearDown(self):
+        super(NeighborChurnTestCase, self).tearDown()
+
+        af = VppEnum.vl_api_address_family_t
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=50000, max_age=0, recycle=False
+        )
+
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+            i.admin_down()
+
+    def add_dynamic_neighbors(self, count=None, first=0):
+        for n in range(first, first + (count or self.N_HOSTS)):
+            VppNeighbor(
+                self,
+                self.pg0.sw_if_index,
+                self.pg0.remote_hosts[n].mac,
+                self.pg0.remote_hosts[n].ip4,
+            ).add_vpp_config()
+
+    def sorted_nbr_rows(self):
+        """Rows of the age-sorted list, excluding the always-printed header.
+
+        The header is emitted unconditionally by ip_neighbor_show_sorted_i,
+        so an empty age list prints exactly one line.
+        """
+        out = self.vapi.cli("show ip4 neighbor-sorted")
+        lines = out.strip().splitlines()
+        self.assertTrue(lines)
+        return lines[1:]
+
+    def assert_age_list_empty(self):
+        af = VppEnum.vl_api_address_family_t
+        self.assertFalse(
+            self.vapi.ip_neighbor_dump(sw_if_index=0xFFFFFFFF, af=af.ADDRESS_IP4)
+        )
+        self.assertEqual(self.sorted_nbr_rows(), [])
+
+    def test_churn(self):
+        """Dynamic neighbour create/delete cycles"""
+
+        af = VppEnum.vl_api_address_family_t
+
+        #
+        # each cycle links N_HOSTS elements into the age-sorted list and
+        # unlinks them again.  Before ip_neighbor_list_remove returned its
+        # element to the pool, every cycle left N_HOSTS stale elements
+        # linked, which the sorted walk prints as extra rows.
+        #
+        for _ in range(self.N_CYCLES):
+            self.add_dynamic_neighbors()
+            self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+
+            self.vapi.ip_neighbor_flush(af.ADDRESS_IP4, 0xFFFFFFFF)
+            self.assert_age_list_empty()
+
+        #
+        # the same cycle through the neighbour delete API, one entry at a time
+        #
+        for _ in range(self.N_CYCLES):
+            self.add_dynamic_neighbors()
+            for n in range(self.N_HOSTS):
+                self.vapi.ip_neighbor_add_del(
+                    self.pg0.sw_if_index,
+                    self.pg0.remote_hosts[n].mac,
+                    self.pg0.remote_hosts[n].ip4,
+                    is_add=0,
+                )
+            self.assert_age_list_empty()
+
+    def test_age(self):
+        """Dynamic neighbours age out of the sorted list"""
+
+        af = VppEnum.vl_api_address_family_t
+
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=50000, max_age=self.AGE, recycle=False
+        )
+
+        #
+        # the age loop destroys the oldest neighbour and restarts its walk
+        # from the head of the list; a destroyed element left linked would
+        # be printed as an extra row
+        #
+        for _ in range(self.N_CYCLES):
+            self.add_dynamic_neighbors()
+            self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+
+            # AGE seconds to expire, then 3 probes one second apart, then the
+            # destroy; two more seconds of slack for the loop's wakeups
+            self.virtual_sleep(self.AGE + 6)
+            self.assert_age_list_empty()
+
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=50000, max_age=0, recycle=False
+        )
+
+    def test_recycle(self):
+        """Recycling the oldest neighbour keeps the sorted list bounded"""
+
+        af = VppEnum.vl_api_address_family_t
+
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=self.N_HOSTS, max_age=0, recycle=True
+        )
+
+        self.add_dynamic_neighbors()
+        self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+
+        #
+        # ip_neighbor_force_reuse destroys the oldest neighbour to make room
+        # for each new one; the sorted list must stay at the limit rather
+        # than growing by one stale row per recycle.
+        #
+        # Each add names an address the first batch did not use. Re-adding one
+        # of those twenty would find the entry already there, update it, and
+        # never allocate, so nothing would be evicted and the case would pass
+        # or fail on the re-add rather than on recycling.
+        #
+        for n in range(1, self.N_CYCLES + 1):
+            VppNeighbor(
+                self,
+                self.pg0.sw_if_index,
+                self.pg0.remote_hosts[self.N_HOSTS + n].mac,
+                self.pg0.remote_hosts[self.N_HOSTS + n].ip4,
+            ).add_vpp_config()
+
+            self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+            self.assertFalse(
+                find_nbr(self, self.pg0.sw_if_index, self.pg0.remote_hosts[0].ip4)
+            )
+
+        self.vapi.ip_neighbor_flush(af.ADDRESS_IP4, 0xFFFFFFFF)
+        self.assert_age_list_empty()
+
+    def test_age_disabled_wake(self):
+        """Turning aging off with neighbours present destroys none of them
+
+        This is the production configuration: age 0, so no neighbour is ever
+        probed or expired. The age process arms its timer with the age in
+        force when it goes to sleep, so a wake can land after aging was turned
+        off. At that point every ttl is greater than 0, so a wake that walks
+        the list probes every entry and destroys them one by one, none of
+        which the operator asked for.
+
+        Turning aging off signals the process, which is what stops the armed
+        timer, so this does not reproduce the race. It pins the invariant the
+        guard in the timer path keeps: after aging is off and time has moved
+        past the age the timer was armed with, the table is untouched.
+        """
+
+        af = VppEnum.vl_api_address_family_t
+
+        #
+        # arm the timer while aging is on, then turn it off with the timer
+        # still pending
+        #
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=50000, max_age=self.AGE, recycle=False
+        )
+        self.add_dynamic_neighbors()
+        self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+
+        self.vapi.ip_neighbor_config(
+            af=af.ADDRESS_IP4, max_number=50000, max_age=0, recycle=False
+        )
+
+        #
+        # well past the age the timer was armed with, and past the three
+        # probe wake-ups that follow a first expiry: none of the neighbours
+        # may be gone
+        #
+        self.virtual_sleep(self.AGE + 6)
+
+        self.assertEqual(len(self.sorted_nbr_rows()), self.N_HOSTS)
+        self.assertTrue(
+            find_nbr(self, self.pg0.sw_if_index, self.pg0.remote_hosts[0].ip4)
+        )
+        self.assertTrue(
+            find_nbr(
+                self,
+                self.pg0.sw_if_index,
+                self.pg0.remote_hosts[self.N_HOSTS - 1].ip4,
+            )
+        )
+
+        self.vapi.ip_neighbor_flush(af.ADDRESS_IP4, 0xFFFFFFFF)
+        self.assert_age_list_empty()
+
+
+class NeighborCLITestCase(VppTestCase):
+    """Interface-scoped neighbor listings"""
+
+    def neighbor_listing(self, command):
+        lines = self.vapi.cli(command).splitlines()
+        return lines[:1] + [line[12:] for line in lines[1:]]
+
+    def test_interface_listings(self):
+        """Scoped listings preserve global row order and isolate interfaces"""
+        self.create_pg_interfaces(range(2))
+        target, other = self.pg_interfaces
+        families = ("ip", "ip4", "ip6")
+
+        def scoped(family, alias="neighbors", interface=target):
+            return self.neighbor_listing(f"show {family} {alias} {interface.name}")
+
+        for family in families:
+            self.assertEqual(scoped(family), [])
+
+        fixtures = (
+            ("192.0.2.31", "02:00:00:00:00:31", False, "DN"),
+            ("2001:db8::42", "02:00:00:00:00:42", True, "SN"),
+            ("192.0.2.13", "02:00:00:00:00:13", True, "SN"),
+            ("2001:db8::24", "02:00:00:00:00:24", False, "DN"),
+        )
+        neighbors = []
+        for address, mac, static, _ in fixtures:
+            neighbors.append(
+                VppNeighbor(
+                    self, target.sw_if_index, mac, address, static, is_no_fib_entry=True
+                ).add_vpp_config()
+            )
+            if len(neighbors) == 1:
+                single = scoped("ip4")
+                self.assertEqual(scoped("ip"), single)
+                self.assertEqual(scoped("ip6"), [])
+
+        reference = {}
+        for family in families:
+            with self.subTest(family=family):
+                reference[family] = self.neighbor_listing(f"show {family} neighbors")
+                self.assertEqual(
+                    reference[family][0].split(),
+                    ["Age", "IP", "Flags", "Ethernet", "Interface"],
+                )
+                self.assertCountEqual(
+                    [row.split() for row in reference[family][1:]],
+                    [
+                        [address, flags, mac, target.name]
+                        for address, mac, _, flags in fixtures
+                        if family in ("ip", f"ip{ip_address(address).version}")
+                    ],
+                )
+                for alias in ("neighbor", "neighbors"):
+                    self.assertEqual(scoped(family, alias), reference[family])
+
+        # Keep later pool slots live. The next allocation takes the freed slot
+        # from the pool's LIFO free list, even though it is for another family.
+        neighbors[0].remove_vpp_config()
+        surviving_rows = [
+            [address, flags, mac, target.name]
+            for address, mac, _, flags in fixtures[1:]
+        ]
+
+        def check_isolated_rows(rows):
+            for family in families:
+                with self.subTest(family=family):
+                    expected = [
+                        row
+                        for row in rows
+                        if family in ("ip", f"ip{ip_address(row[0]).version}")
+                    ]
+                    # Only target has entries, so the global sort receives the
+                    # same input as the original scoped pool walk.
+                    global_rows = self.neighbor_listing(f"show {family} neighbors")
+                    self.assertCountEqual(
+                        [row.split() for row in global_rows[1:]], expected
+                    )
+                    self.assertEqual(scoped(family), global_rows)
+                    self.assertEqual(scoped(family, interface=other), [])
+
+        check_isolated_rows(surviving_rows)
+        replacement = VppNeighbor(
+            self,
+            target.sw_if_index,
+            "02:00:00:00:00:53",
+            "2001:db8::53",
+            is_static=True,
+            is_no_fib_entry=True,
+        ).add_vpp_config()
+        check_isolated_rows(
+            surviving_rows
+            + [[replacement.nbr_addr, "SN", replacement.mac_addr, target.name]]
+        )
+        replacement.remove_vpp_config()
+        neighbors[0].add_vpp_config()
+
+        duplicate = VppNeighbor(
+            self,
+            other.sw_if_index,
+            "02:00:00:00:01:31",
+            fixtures[0][0],
+            is_static=True,
+            is_no_fib_entry=True,
+        ).add_vpp_config()
+        for family in families:
+            self.assertEqual(scoped(family), reference[family])
+        for neighbor in reversed(neighbors[1:]):
+            neighbor.remove_vpp_config()
+        self.assertEqual(scoped("ip"), single)
+        self.assertEqual(scoped("ip4"), single)
+        self.assertEqual(scoped("ip6"), [])
+
+        neighbors[0].remove_vpp_config()
+        for family in families:
+            self.assertEqual(scoped(family), [])
+        self.assertEqual(
+            [row.split() for row in scoped("ip4", interface=other)[1:]],
+            [[duplicate.nbr_addr, "SN", duplicate.mac_addr, other.name]],
+        )
 
 
 if __name__ == "__main__":

@@ -49,6 +49,239 @@ netlink to VPP also). This means that Linux will send packets with the
 peer's MAC address in the rewrite to VPP. The receiving TAP interface
 must therefore be in promiscuous mode.
 
+Netlink listener
+________________
+
+The ``linux_nl`` plugin mirrors kernel link, address, neighbor, and route
+state into VPP through netlink notifications. A notification socket
+receives messages into a queue that is processed in batches. Creating
+an interface pair opens the socket if necessary; deleting the last pair
+closes it. These callbacks do not cancel an active recovery loop.
+
+Recovery
+^^^^^^^^
+
+The following conditions request synchronization with the kernel:
+
+* the poller reports an error on the notification socket;
+* reading the notification socket fails with an error other than EAGAIN;
+* opening the notification socket fails when an interface pair is created.
+
+The polling error callback logs the notification socket descriptor and
+queries ``SO_ERROR``. A successful query logs the pending error text and
+code, including zero; a failed query logs the query's errno text and
+code. Reading ``SO_ERROR`` clears the pending error, so recovery is
+requested even if the query fails or returns zero. This diagnostic does
+not establish the cause of an earlier incident; in particular, a past
+receive-buffer overflow cannot be confirmed without a recorded error.
+
+Each existing recovery attempt performs these steps:
+
+1. Close the notification socket and discard queued notifications.
+2. Wait for the synchronization attempt delay (2 seconds by default).
+3. Open separate dump sockets for links, addresses, neighbors, and routes,
+   then reopen the notification socket. Failure to set nonblocking mode
+   or the initial notification socket buffers follows the socket-open
+   cleanup and retry path.
+4. Request and process the kernel dumps in batches while new notifications
+   are queued. A dump read failure, EOF, or notification error event
+   observed between batches abandons the attempt.
+5. Run the synchronization-end callbacks and resume queued notification
+   processing after all dumps complete.
+
+Failed attempts close the dump sockets and repeat the same loop with
+its fixed delay; there is no retry limit or increasing delay. The
+notification socket is opened before the dump requests to collect
+updates during synchronization. The diagnostics add no new recovery
+trigger and do not change this synchronization sequence. Updating the
+receive buffer size at runtime logs a failure to apply the new size to
+an open socket; it does not trigger synchronization.
+
+Diagnostics
+^^^^^^^^^^^
+
+``show lcp netlink`` reads listener state without starting recovery or
+changing configuration. For example::
+
+  State: notification
+  Socket: 7
+  Queued messages: 0
+  Synchronization attempts: 1
+  Synchronization completed: 1
+  Synchronization failed: 0
+
+``State`` is ``notification`` during normal notification processing,
+including before any socket has been opened, and ``synchronizing``
+during recovery and its retry delay. ``Socket`` is the notification
+socket descriptor, or -1 when that socket is closed. ``Queued messages``
+counts messages received by the plugin that have not yet been applied.
+
+The synchronization counters are cumulative for the lifetime of the
+process and have no reset command. An attempt is counted before its
+delay; completion is counted after all dump and synchronization-end
+callbacks finish, and failure is counted when an attempt is abandoned.
+An active attempt can make attempts exceed completed plus failed by one.
+The logger records each attempt's start and result. Associated error
+messages provide further details where available.
+
+Route ownership
+^^^^^^^^^^^^^^^
+
+Each mirrored unicast prefix and route source retains one router table
+reference. Replacing or replaying a route preserves that reference; a
+partial path deletion releases it only when the source loses its last
+path. MPLS end-of-stack and non-end-of-stack entries each retain one
+reference. Synchronization releases references for stale sources removed
+by the route sweep, including the last route in a table with no paired
+interface bound to it. Static, dynamic, and independent API route sources
+retain separate ownership.
+
+The permanent IPv4 limited-broadcast receive contribution uses the
+``lcp-rt-special`` source. It remains installed once for the router table's
+lifetime, independently of learned routes and synchronization sweeps.
+A learned static route at that prefix takes priority over the permanent
+contribution; the permanent contribution takes priority over learned
+dynamic routes. Withdrawing a learned route preserves the permanent
+receive contribution.
+
+Limits
+^^^^^^
+
+The queue count does not measure notifications dropped before delivery.
+The synchronization counters describe the recovery loop; they do not
+verify that all Linux and VPP forwarding information base (FIB) entries
+are consistent, or that every callback successfully applied each entry.
+A completed attempt can still have queued notifications to process.
+These diagnostics do not add periodic reconciliation or guarantee
+recovery from changes for which no error was detected.
+
+Route mirroring reports, once per path, a nexthop device that is bound
+to a different IPv4 or IPv6 FIB table than the mirrored route. Whether
+such a path forwards depends on the source address selected in the
+route's table being local in the nexthop's table, which mirroring does
+not evaluate, so the route is installed unchanged. Multicast and MPLS
+paths are not checked this way.
+
+Neighbour synchronization
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A neighbour record from the kernel is applied to VPP only when it says
+the kernel has confirmed the link layer address. The states
+``NUD_REACHABLE``, ``NUD_PERMANENT`` and ``NUD_NOARP`` carry a
+confirmed address and are synced. The states ``NUD_STALE``,
+``NUD_DELAY`` and ``NUD_PROBE`` say the kernel still holds the address
+but is revalidating it, and are not synced.
+
+The skip is deliberate. ``ip_neighbor_add()`` clears
+``IP_NEIGHBOR_FLAG_STALE`` and resets the probe count on every call, so
+a record the kernel is revalidating cannot arrive in VPP as anything
+but a just-confirmed entry. Syncing it would turn the kernel's pending
+revalidation into VPP's confirmation, which is how a device that has
+stopped answering keeps looking alive. The next confirmed record for
+the address is what updates VPP.
+
+During a synchronization, such a record keeps the dynamic entry VPP
+already holds, without marking that entry as confirmed.
+
+A record with no link layer address, and one whose state is none of the
+six above, is treated as a delete: VPP holds no usable address for it.
+This covers ``NUD_FAILED``, which the kernel sends for a host that
+stopped answering, and ``NUD_INCOMPLETE``.
+
+A static entry in VPP is changed only by the owner that installed it.
+Under linux-cp the kernel is that owner for the static neighbours the
+plugin installed from its own records, so the plugin remembers which
+address and interface pairs it wrote and with which link layer address.
+When the kernel later reports a different link layer address for one of
+them, the add is refused by the neighbour module, and the plugin makes
+the delete and add an operator would do by hand. The correction is
+counted as replaced. The correction is not made when the entry no
+longer carries the address the plugin wrote: an operator has
+reprogrammed it since, and it is that owner's to change.
+
+An operator re-adding the address with the no-fib-entry flag is one of
+those reprogrammings, even when the link layer address is unchanged.
+``ip_neighbor_add()`` toggles the flag and moves the adj-fib with it, so
+the entry no longer holds the configuration the plugin wrote. Such an
+entry is not the plugin's, and the plugin neither corrects nor removes
+it.
+
+The rule also covers the static entries the plugin never wrote, on the
+paths the neighbour module leaves open to the kernel. The module refuses
+a dynamic add on a static entry, but a static add rewrites the link
+layer address of an existing entry and moves its adj-fib in or out with
+the no-fib-entry flag, and a delete removes the entry it names whatever
+its kind. A record the kernel marks permanent or ``NUD_NOARP`` would
+therefore replace an operator's entry even when it names the address
+the entry already holds, and a kernel delete would remove it. Both are
+refused by the plugin without reaching the module, so a static entry an
+operator programmed survives every record the kernel reports for its
+address, and keeps the adj-fib its no-fib-entry flag describes. A
+refusal is counted the same way a rejection by the module is, except a
+static record that carries the address the entry already holds, which
+is not counted: a dump repeats it on every resynchronization, and
+counting it would add one refusal per pass for a record the plugin
+refuses without changing the entry. Deciding it takes one lookup: on a
+delete, and on a static add, which a dynamic add does not take.
+
+The kernel confirming an address never makes the plugin the owner of a
+static entry. A dynamic record on a static entry is answered by
+``ip_neighbor_add()``, which leaves the link layer address and the
+static flag as they are and clears only the stale and refused marks, so
+it says the kernel sees the address, not that the entry is the plugin's.
+The plugin keeps its ownership record when the entry still carries the
+address the record names and has not gained the no-fib-entry flag, and
+drops it otherwise: an operator has reprogrammed the entry since, and
+the record would otherwise let a later record or delete destroy the
+entry the operator wrote.
+
+An ownership record lives exactly as long as the entry it was made for.
+The neighbour module notifies its listeners as it destroys an entry, and
+the plugin drops the record for that entry then, so no record outlives
+the entry it describes. That covers every path that destroys one,
+including the paths no netlink message reports: an operator who deletes
+the entry in VPP, and an interface flush. An entry later installed at
+the same address and interface, whether by an operator or by the
+kernel, is a different entry, and the plugin treats it as one it never
+wrote until a record of its own installs it. Keying ownership on the
+address and interface alone would let the record of a removed entry
+apply to the entry that replaced it.
+
+A delete the kernel reports also ends the plugin's ownership whatever
+the module answers. ``ip_neighbor_del()`` removes the entry on success
+and reports ``VNET_API_ERROR_NO_SUCH_ENTRY`` when it is already gone,
+removed by an operator in VPP or by an interface flush, and either
+result proves the entry the record names no longer exists. Dropping the
+record for both answers keeps a static entry an operator later installs
+at the same address from being mistaken for one the plugin wrote.
+
+Refusals are counted, whether or not the plugin can correct them. Three
+cumulative counters are kept for the lifetime of the process, and
+``show lcp neighbors`` prints them::
+
+  Refused: 0
+  Replaced: 0
+  Stale skipped: 0
+
+``Refused`` counts neighbour adds the neighbour module rejected, and the
+adds and deletes the plugin turned away to preserve a static entry that
+is not its own. A static record that carries the address the entry
+already holds is turned away without being counted. A refusal is
+reported in the log at error level when it is a change the operator can
+act on and at debug level when a dump repeats it: the differing-address
+static add and a delete outside a synchronization are errors, while the
+same-address static add and a delete the dump synthesizes from a record
+with no usable address are not. ``Replaced`` counts static entries the
+plugin corrected with a delete and add.
+``Stale skipped`` counts records the kernel reported as revalidating,
+outside a synchronization; a dump repeats the state of every
+revalidating neighbour it holds, so those are not counted.
+
+The same three numbers are published in the statistics segment as
+``/lcp/neighbor/refused``, ``/lcp/neighbor/replaced`` and
+``/lcp/neighbor/stale-skipped``. Reading a path reads one directory
+entry and walks no counter set.
+
 Forwarding
 __________
 

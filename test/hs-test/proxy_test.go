@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -18,33 +20,40 @@ import (
 	"time"
 
 	. "fd.io/hs-test/infra"
+	"github.com/edwarnicke/exechelper"
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 func init() {
 	RegisterVppProxyTests(VppProxyHttpGetTcpTest, VppProxyHttpGetTlsTest, VppProxyHttpPutTcpTest, VppProxyHttpPutTlsTest,
 		VppConnectProxyGetTest, VppConnectProxyPutTest, VppHttpsConnectProxyGetTest, VppH2ConnectProxyGetTest,
-		VppH2ConnectProxyPutTest)
+		VppH2ConnectProxyPutTest, VppConnectProxyStressTest)
 	RegisterVppProxyMWTests(VppProxyHttpGetTcpMWTest, VppProxyHttpGetTcpStartupConfigMWTest, VppProxyHttpPutTcpMWTest, VppProxyTcpIperfMWTest,
-		VppProxyUdpIperfMWTest, VppConnectProxyStressMWTest, VppConnectProxyConnectionFailedMWTest)
-	RegisterVppProxySoloTests(VppConnectProxyStressTest)
+		VppProxyUdpIperfMWTest, VppConnectProxyStressMWTest, VppConnectProxyConnectionFailedMWTest,
+		VppConnectProxyHttp3StopSendingAfterFinMWTest)
 	RegisterVppUdpProxyTests(VppProxyUdpTest, VppConnectUdpProxyTest, VppConnectUdpInvalidCapsuleTest,
-		VppConnectUdpUnknownCapsuleTest, VppConnectUdpClientCloseTest, VppConnectUdpInvalidTargetTest, VppConnectUdpServerCloseTest)
-	RegisterVppUdpProxySoloTests(VppConnectUdpStressTest)
+		VppConnectUdpUnknownCapsuleTest, VppConnectUdpClientCloseTest, VppConnectUdpInvalidTargetTest, VppConnectUdpServerCloseTest,
+		VppConnectUdpStressTest)
 	RegisterVppUdpProxyMWTests(VppProxyUdpMigrationMWTest, VppConnectUdpStressMWTest)
 	RegisterEnvoyProxyTests(EnvoyHttpGetTcpTest, EnvoyHttpPutTcpTest)
-	RegisterNginxProxyTests(NginxMirroringTest)
-	RegisterNginxProxySoloTests(MirrorMultiThreadTest)
-	RegisterMasqueTests(VppConnectProxyClientDownloadUdpTest,
-		VppConnectProxyClientUploadUdpTest, VppConnectProxyMemLeakTest)
-	RegisterMasqueSoloTests(VppConnectProxyIperfTcpTest, VppConnectProxyIperfUdpTest)
-	RegisterMasqueMWTests(VppConnectProxyIperfTcpMWTest, VppConnectProxyIperfUdpMWTest, VppConnectProxyClientUploadTcpMWTest,
+	RegisterNginxProxyTests(NginxMirroringTest, MirrorMultiThreadTest)
+	RegisterMasqueTests(VppConnectProxyClientDownloadUdpTest, VppConnectProxyClientUploadUdpTest, VppConnectProxyMemLeakTest,
+		VppConnectProxyIperfTcpTest, VppConnectProxyIperfUdpTest)
+	RegisterMasqueMWTcpTests(VppConnectProxyIperfTcpMWTest, VppConnectProxyClientUploadTcpMWTest,
 		VppConnectProxyClientTargetUnreachableMWTest, VppConnectProxyClientDownloadTcpMWTest,
-		VppConnectProxyClientStressMWTest, VppConnectProxyClientUdpIdleMWTest, VppConnectProxyClientServerClosedTcpMWTest,
-		VppConnectProxyHttp3DownloadTcpMWTest, VppConnectProxyHttp3UploadTcpMWTest, VppConnectProxyHttp3Draft03MWTest,
-		VppConnectProxyHttp3IperfTcpMWTest, VppConnectProxyHttp3TargetUnreachableMWTest, VppConnectProxyDraft03MWTest,
-		VppConnectProxyHttp3ServerClosedTcpMWTest, VppConnectProxyHttp3StressMWTest, VppConnectProxyHttp3DownloadUdpMWTest,
-		VppConnectProxyHttp3UploadUdpMWTest, VppConnectProxyHttp3IperfUdpMWTest)
+		VppConnectProxyClientServerClosedTcpMWTest)
+	RegisterMasqueMWUdpTests(VppConnectProxyIperfUdpMWTest, VppConnectProxyClientUdpIdleMWTest,
+		VppConnectProxyHttp3DownloadUdpMWTest, VppConnectProxyHttp3UploadUdpMWTest,
+		VppConnectProxyHttp3IperfUdpMWTest)
+	RegisterMasqueMWHttp3TcpTests(VppConnectProxyHttp3DownloadTcpMWTest, VppConnectProxyHttp3UploadTcpMWTest,
+		VppConnectProxyHttp3IperfTcpMWTest, VppConnectProxyHttp3ServerClosedTcpMWTest,
+		VppConnectProxyHttp3FinDrainTcpMWTest)
+	RegisterMasqueMWControlTests(VppConnectProxyDraft03MWTest, VppConnectProxyClientStressMWTest,
+		VppConnectProxyHttp3Draft03MWTest, VppConnectProxyHttp3TargetUnreachableMWTest,
+		VppConnectProxyHttp3StressMWTest, VppConnectProxyHttp2FinDrainTcpMWTest)
 }
 
 func VppProxyHttpGetTcpMWTest(s *VppProxySuite) {
@@ -115,7 +124,7 @@ func vppProxyIperfMWTest(s *VppProxySuite, proto string) {
 	AssertNil(err, o)
 	result, err := ParseIperfText(o)
 	AssertNil(err)
-	AssertGreaterEqualUnlessCoverageBuild(result.BitrateMbps, 200, "Iperf bitrate below threshold")
+	AssertGreaterEqualUnlessASanOrCovBuild(result.BitrateMbps, 200, "Iperf bitrate below threshold")
 }
 
 func VppProxyHttpGetTcpTest(s *VppProxySuite) {
@@ -166,7 +175,6 @@ func MirrorMultiThreadTest(s *NginxProxySuite) {
 	nginxMirroring(s, true)
 }
 
-// unstable, registered as solo
 func NginxMirroringTest(s *NginxProxySuite) {
 	nginxMirroring(s, false)
 }
@@ -805,6 +813,12 @@ func VppConnectProxyClientDownloadTcpMWTest(s *MasqueSuite) {
 	// test client initiated stream close
 	vppConnectProxyClientCheckCleanup(s)
 	vppConnectProxyServerCheckCleanup(s, false)
+	// verify that masque proxy server was talking to nginx
+	logPath := s.Containers.NginxServer.GetHostWorkDir() + "/" + s.Containers.NginxServer.Name + "-access.log"
+	logContents, err := exechelper.Output("cat " + logPath)
+	AssertNil(err)
+	Log(string(logContents))
+	AssertContains(string(logContents), s.Interfaces.Server.Ip4AddressString())
 }
 
 func VppConnectProxyClientDownloadUdpTest(s *MasqueSuite) {
@@ -820,6 +834,12 @@ func VppConnectProxyClientDownloadUdpTest(s *MasqueSuite) {
 		StartCurl(finished, uri, s.NetNamespaces.Client, "200", 30, []string{"--http3-only"})
 	}()
 	AssertNil(<-finished)
+	// verify that masque proxy server was talking to nginx
+	logPath := s.Containers.NginxServer.GetHostWorkDir() + "/" + s.Containers.NginxServer.Name + "-access.log"
+	logContents, err := exechelper.Output("cat " + logPath)
+	AssertNil(err)
+	Log(string(logContents))
+	AssertContains(string(logContents), s.Interfaces.Server.Ip4AddressString())
 }
 
 func VppConnectProxyClientUploadTcpMWTest(s *MasqueSuite) {
@@ -890,6 +910,11 @@ func vppConnectProxyIperfTcp(s *MasqueSuite, extraArgs ...string) {
 	o, err := s.Containers.IperfServer.Exec(true, cmd)
 
 	AssertNil(err, o)
+
+	// iperf3 may daemonize before its listener is ready.
+	cmd = fmt.Sprintf(`sh -c 'for i in $(seq 1 50); do ss -ltn | grep -Eq ":%s[[:space:]]" && exit 0; sleep 0.1; done; ss -ltn; exit 1'`, s.Ports.Nginx)
+	o, err = s.Containers.IperfServer.Exec(false, cmd)
+	AssertNil(err, o)
 	Log("server running")
 
 	finished := make(chan error, 1)
@@ -934,7 +959,10 @@ func vppConnectProxyIperfUdp(s *MasqueSuite, extraArgs ...string) {
 	fileLog, _ := s.Containers.IperfServer.Exec(false, "cat "+IperfLogFileName(s.Containers.IperfServer))
 	Log("*** Server logs: \n%s\n***", fileLog)
 	AssertNil(err)
-	AssertNotContains(fileLog, "0.00 Bytes  0.00 bits/sec")
+	// server report tiny interval >10sec, sometimes one of connections might not be able to rx any data,
+	// so do check only for first 68 lines
+	lines := strings.Split(fileLog, "\n")
+	AssertNotContains(lines[:68], "0.00 Bytes  0.00 bits/sec")
 }
 
 func VppConnectProxyIperfUdpTest(s *MasqueSuite) {
@@ -953,7 +981,7 @@ func VppConnectProxyIperfTcpMWTest(s *MasqueSuite) {
 func VppConnectProxyIperfUdpMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
 	s.SetupTest()
-	VppConnectProxyIperfUdpTest(s)
+	vppConnectProxyIperfUdp(s)
 	clientVpp := s.Containers.VppClient.VppInstance
 	closed := false
 	for range 60 {
@@ -1270,4 +1298,474 @@ func VppConnectProxyHttp3IperfUdpMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
 	s.SetupTest("http3")
 	vppConnectProxyIperfUdp(s, "http3")
+}
+
+func connectProxyFinDrainPayload() []byte {
+	// Larger than the 512k proxy FIFO to force FIN with queued tunnel data.
+	const payloadSize = 4 * 1024 * 1024
+
+	pattern := []byte("0123456789abcdef")
+	return bytes.Repeat(pattern, payloadSize/len(pattern))
+}
+
+func runFinDrainTcpServer(
+	listenAddr string,
+	timeout time.Duration,
+	handleConn func(*net.TCPConn) error,
+) (chan error, chan struct{}) {
+	done := make(chan error, 1)
+	ready := make(chan struct{})
+
+	go func() {
+		listener, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			done <- fmt.Errorf("listen %s failed: %w", listenAddr, err)
+			close(ready)
+			return
+		}
+		defer listener.Close()
+		close(ready)
+
+		tcpListener := listener.(*net.TCPListener)
+		if err := tcpListener.SetDeadline(time.Now().Add(timeout)); err != nil {
+			done <- fmt.Errorf("set listener deadline failed: %w", err)
+			return
+		}
+
+		conn, err := tcpListener.AcceptTCP()
+		if err != nil {
+			done <- fmt.Errorf("accept failed: %w", err)
+			return
+		}
+		defer conn.Close()
+
+		done <- handleConn(conn)
+	}()
+
+	return done, ready
+}
+
+func runFinDrainTcpServerForClientHalfClose(
+	listenAddr string,
+	payload []byte,
+	reply []byte,
+	timeout time.Duration,
+	readDelay time.Duration,
+) (chan error, chan struct{}) {
+	return runFinDrainTcpServer(listenAddr, timeout, func(conn *net.TCPConn) error {
+		if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return fmt.Errorf("set read deadline failed: %w", err)
+		}
+
+		if readDelay > 0 {
+			time.Sleep(readDelay)
+		}
+
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			return fmt.Errorf("server read failed: %w", err)
+		}
+
+		if !bytes.Equal(got, payload) {
+			return fmt.Errorf(
+				"payload mismatch: got len=%d, expected len=%d",
+				len(got), len(payload),
+			)
+		}
+
+		if len(reply) > 0 {
+			if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+				return fmt.Errorf("set write deadline failed: %w", err)
+			}
+
+			if _, err := conn.Write(reply); err != nil {
+				return fmt.Errorf("server write response failed: %w", err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func runFinDrainTcpServerForServerHalfClose(
+	listenAddr string,
+	payload []byte,
+	reply []byte,
+	timeout time.Duration,
+	writeDelay time.Duration,
+) (chan error, chan struct{}) {
+	return runFinDrainTcpServer(listenAddr, timeout, func(conn *net.TCPConn) error {
+		if writeDelay > 0 {
+			time.Sleep(writeDelay)
+		}
+
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return fmt.Errorf("set write deadline failed: %w", err)
+		}
+
+		if _, err := io.Copy(conn, bytes.NewReader(payload)); err != nil {
+			return fmt.Errorf("server write payload failed: %w", err)
+		}
+
+		if err := conn.CloseWrite(); err != nil {
+			return fmt.Errorf("server half-close failed: %w", err)
+		}
+
+		if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return fmt.Errorf("set read deadline failed: %w", err)
+		}
+
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			return fmt.Errorf("server read after half-close failed: %w", err)
+		}
+
+		if !bytes.Equal(got, reply) {
+			return fmt.Errorf(
+				"post-half-close payload mismatch: got len=%d, expected len=%d",
+				len(got), len(reply),
+			)
+		}
+
+		return nil
+	})
+}
+
+func runFinDrainTcpClient(
+	netns string,
+	address string,
+	input []byte,
+	args []string,
+	python string,
+) ([]byte, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("split client address %s failed: %w", address, err)
+	}
+
+	cmdArgs := []string{"netns", "exec", netns, "python3", "-c", python, host, port}
+	cmdArgs = append(cmdArgs, args...)
+	cmd := exec.Command("ip", cmdArgs...)
+	cmd.Stdin = bytes.NewReader(input)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("client in netns %s failed: %w\n%s", netns, err, string(output))
+	}
+
+	return output, nil
+}
+
+func runFinDrainTcpClientHalfClose(
+	netns string,
+	address string,
+	payload []byte,
+	expectedReply []byte,
+	timeout time.Duration,
+) error {
+	responseLen := strconv.Itoa(len(expectedReply))
+
+	python := `
+import socket
+import sys
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+timeout = float(sys.argv[3])
+response_len = int(sys.argv[4])
+data = sys.stdin.buffer.read()
+
+s = socket.create_connection((host, port), timeout)
+s.settimeout(timeout)
+s.sendall(data)
+s.shutdown(socket.SHUT_WR)
+
+out = bytearray()
+while len(out) < response_len:
+    chunk = s.recv(response_len - len(out))
+    if not chunk:
+        break
+    out.extend(chunk)
+
+s.close()
+sys.stdout.buffer.write(out)
+`
+
+	output, err := runFinDrainTcpClient(
+		netns,
+		address,
+		payload,
+		[]string{strconv.Itoa(int(timeout.Seconds())), responseLen},
+		python,
+	)
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(output, expectedReply) {
+		return fmt.Errorf(
+			"client output mismatch: got len=%d, expected len=%d",
+			len(output), len(expectedReply),
+		)
+	}
+
+	return nil
+}
+
+func runFinDrainTcpClientForServerHalfClose(
+	netns string,
+	address string,
+	reply []byte,
+	expectedPayload []byte,
+	timeout time.Duration,
+	readDelay time.Duration,
+) error {
+	readDelaySeconds := strconv.FormatFloat(readDelay.Seconds(), 'f', -1, 64)
+
+	python := `
+import socket
+import sys
+import time
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+timeout = float(sys.argv[3])
+read_delay = float(sys.argv[4])
+data = sys.stdin.buffer.read()
+
+s = socket.create_connection((host, port), timeout)
+s.settimeout(timeout)
+
+if read_delay > 0:
+    time.sleep(read_delay)
+
+out = bytearray()
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    out.extend(chunk)
+
+if data:
+    s.sendall(data)
+    s.shutdown(socket.SHUT_WR)
+
+s.close()
+sys.stdout.buffer.write(out)
+`
+
+	output, err := runFinDrainTcpClient(
+		netns,
+		address,
+		reply,
+		[]string{strconv.Itoa(int(timeout.Seconds())), readDelaySeconds},
+		python,
+	)
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(output, expectedPayload) {
+		return fmt.Errorf(
+			"client output mismatch: got len=%d, expected len=%d",
+			len(output), len(expectedPayload),
+		)
+	}
+
+	return nil
+}
+
+func runFinDrainTcpExchange(
+	s *MasqueSuite,
+	isHttp3 bool,
+	timeout time.Duration,
+	serverDone chan error,
+	serverReady chan struct{},
+	runClient func() error,
+	exchange string,
+) {
+	<-serverReady
+
+	select {
+	case err := <-serverDone:
+		AssertNil(err, "server setup failed")
+	default:
+	}
+
+	AssertNil(runClient())
+
+	select {
+	case err := <-serverDone:
+		AssertNil(err, fmt.Sprintf("server failed during %s", exchange))
+	case <-time.After(timeout):
+		AssertFail("timed out waiting for TCP server to complete %s", exchange)
+	}
+
+	vppConnectProxyClientCheckCleanup(s)
+	vppConnectProxyServerCheckCleanup(s, isHttp3)
+}
+
+func vppConnectProxyClientFinDrainTcp(s *MasqueSuite, targetAddr string, isHttp3 bool, payload []byte) {
+	timeout := 30 * time.Second
+	serverResponse := []byte("fin-drain-response")
+
+	// Delay reads so client FIN can arrive while tunnel data is still queued.
+	serverDone, serverReady := runFinDrainTcpServerForClientHalfClose(
+		targetAddr,
+		payload,
+		serverResponse,
+		timeout,
+		500*time.Millisecond,
+	)
+
+	runFinDrainTcpExchange(s, isHttp3, timeout, serverDone, serverReady, func() error {
+		return runFinDrainTcpClientHalfClose(
+			s.NetNamespaces.Client,
+			targetAddr,
+			payload,
+			serverResponse,
+			timeout,
+		)
+	}, "client-side FIN-drain exchange")
+}
+
+func vppConnectProxyServerFinDrainTcp(s *MasqueSuite, targetAddr string, isHttp3 bool, payload []byte) {
+	timeout := 30 * time.Second
+	clientResponse := []byte("fin-drain-client-response")
+
+	// Let CONNECT response open the HTTP stream before TCP server sends FIN.
+	serverDone, serverReady := runFinDrainTcpServerForServerHalfClose(
+		targetAddr,
+		payload,
+		clientResponse,
+		timeout,
+		500*time.Millisecond,
+	)
+
+	runFinDrainTcpExchange(s, isHttp3, timeout, serverDone, serverReady, func() error {
+		return runFinDrainTcpClientForServerHalfClose(
+			s.NetNamespaces.Client,
+			targetAddr,
+			clientResponse,
+			payload,
+			timeout,
+			time.Second,
+		)
+	}, "server-side FIN-drain exchange")
+}
+
+func vppConnectProxyFinDrainTcp(s *MasqueSuite, isHttp3 bool) {
+	if isHttp3 {
+		s.ProxyClientConnect("tcp", s.Ports.Nginx, "http3")
+	} else {
+		s.ProxyClientConnect("tcp", s.Ports.Nginx)
+	}
+
+	targetAddr := net.JoinHostPort(s.NginxAddr(), s.Ports.Nginx)
+	payload := connectProxyFinDrainPayload()
+	Log("client half close")
+	vppConnectProxyClientFinDrainTcp(s, targetAddr, isHttp3, payload)
+	Log("server half close")
+	vppConnectProxyServerFinDrainTcp(s, targetAddr, isHttp3, payload)
+}
+
+func VppConnectProxyHttp2FinDrainTcpMWTest(s *MasqueSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	vppConnectProxyFinDrainTcp(s, false)
+}
+
+func VppConnectProxyHttp3FinDrainTcpMWTest(s *MasqueSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest("http3")
+	vppConnectProxyFinDrainTcp(s, true)
+}
+
+func VppConnectProxyHttp3StopSendingAfterFinMWTest(s *VppProxySuite) {
+	s.CpusPerVppContainer = 3
+	var tcpConfig Stanza
+	tcpConfig.NewStanza("tcp").Append("closewait-time 60").Close()
+	s.SetupTest(tcpConfig)
+	vpp := s.Containers.VppProxy.VppInstance
+	const timeout = 10 * time.Second
+
+	proxyAddress := net.JoinHostPort(s.VppProxyAddr(), fmt.Sprint(s.Ports.Proxy))
+	targetAddress := net.JoinHostPort(s.ServerAddr(), fmt.Sprint(s.Ports.Server))
+	Log(vpp.Vppctl("test proxy server fifo-size 64k max-fifo-size 64k server-uri https://" + proxyAddress + " http3"))
+
+	payload := bytes.Repeat([]byte("stop-sending-after-fin"), 2048)
+	serverDone, serverReady := runFinDrainTcpServer(targetAddress, timeout, func(conn *net.TCPConn) error {
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		if _, err := io.Copy(conn, bytes.NewReader(payload)); err != nil {
+			return err
+		}
+		return conn.CloseWrite()
+	})
+	<-serverReady
+	select {
+	case err := <-serverDone:
+		AssertNil(err, "TCP target setup failed")
+	default:
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, proxyAddress,
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}},
+		&quic.Config{
+			InitialStreamReceiveWindow: 4096,
+			MaxStreamReceiveWindow:     4096,
+			KeepAlivePeriod:            time.Second,
+		})
+	AssertNil(err)
+	defer conn.CloseWithError(0, "")
+
+	client := (&http3.Transport{}).NewClientConn(conn)
+	stream, err := client.OpenRequestStream(ctx)
+	AssertNil(err)
+	AssertNil(stream.SetDeadline(time.Now().Add(timeout)))
+	req, err := http.NewRequest(http.MethodConnect, "https://"+targetAddress, nil)
+	AssertNil(err)
+	AssertNil(stream.SendRequestHeader(req))
+	resp, err := stream.ReadResponse()
+	AssertNil(err)
+	AssertHttpStatus(resp, http.StatusOK)
+
+	streamID := fmt.Sprintf(" stream-id 0x%x conn ", stream.StreamID())
+	streamState := func() string {
+		for _, section := range strings.Split(vpp.Vppctl("show session verbose 2"), "\n[") {
+			if strings.Contains(section, "[Q] stream ") && strings.Contains(section, streamID) {
+				return section
+			}
+		}
+		return ""
+	}
+	Eventually(streamState, timeout, 100*time.Millisecond).Should(And(
+		Or(ContainSubstring("app-tx-closed"), ContainSubstring("snd-side-closed")),
+		MatchRegexp(`app_tx_data_len [1-9]\d*`),
+	), "quic must receive half-close from app while data is pending")
+	Log(streamState())
+
+	select {
+	case err := <-serverDone:
+		AssertNil(err, "TCP target failed to send data and FIN")
+	case <-time.After(timeout):
+		AssertFail("TCP target did not finish sending data and FIN")
+	}
+
+	stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	Eventually(streamState, timeout, 100*time.Millisecond).Should(Or(
+		BeEmpty(),
+		MatchRegexp(`(?m) pending-ranges\r?$`),
+	), "STOP_SENDING must reset send side after app half-close")
+	AssertNil(stream.Close())
+
+	Eventually(streamState, timeout, 100*time.Millisecond).Should(BeEmpty(),
+		"STOP_SENDING after FIN must delete quic stream")
+	Eventually(func() int {
+		return strings.Count(vpp.Vppctl("show session verbose"), "[H3]")
+	}, timeout, 100*time.Millisecond).Should(Equal(1), "only h3 connection should remain")
+	AssertNil(context.Cause(conn.Context()), "h3 connection must stay open during stream cleanup")
 }

@@ -192,7 +192,7 @@ class TestVlib(VppTestCase):
                 else:
                     self.logger.info(cmd + " FAIL retval " + str(r.retval))
 
-    def test_vlib_main_unittest(self):
+    def test_vlib_private_binary_api_segment(self):
         """Private Binary API Segment Test (takes 70 seconds)"""
 
         vat_path = config.vpp + "_api_test"
@@ -221,6 +221,54 @@ class TestVlib(VppTestCase):
                     self.logger.info(cmd + " FAIL reply " + r.reply)
                 else:
                     self.logger.info(cmd + " FAIL retval " + str(r.retval))
+
+
+class TestVlibTimingWheel(VppTestCase):
+    """VLIB timing-wheel unit test"""
+
+    def test_vlib_timer_wheel(self):
+        r = self.vapi.cli_return_response("test vlib timing-wheel")
+        self.assertEqual(r.retval, 0, getattr(r, "reply", ""))
+
+
+class TemplatePoolCacheWorkers(VppTestCase):
+    """VLIB Multi Workers Pool Test Cases"""
+
+    def test_multi_workers_pool(self):
+        r = self.vapi.cli_return_response("test pool-cache")
+        self.assertEqual(r.retval, 0, getattr(r, "reply", ""))
+
+
+class TestPoolCacheMainThread(TemplatePoolCacheWorkers):
+    """VLIB Main thread Pool Cache Test Cases"""
+
+    vpp_worker_count = 0
+
+    def test_pool_cache_perf_detects_main_thread_errors(self):
+        r = self.vapi.cli_return_response(
+            "test pool-cache-perf mode local rounds 1 batch-size 1 "
+            "warmup-rounds 0 samples 1"
+        )
+        self.assertNotEqual(r.retval, 0)
+        self.assertIn("pool-cache perf saw 1 main-thread errors", r.reply)
+
+
+class TestPoolCache2Workers(TemplatePoolCacheWorkers):
+    """VLIB 2 Workers Pool Cache Test Cases"""
+
+    vpp_worker_count = 2
+
+
+class TestPoolCache4Workers(TemplatePoolCacheWorkers):
+    """VLIB 4 Workers Pool Cache Test Cases"""
+
+    vpp_worker_count = 4
+
+
+class TestPoolCache8Workers(TemplatePoolCacheWorkers):
+    """VLIB 8 Workers Pool Cache Test Cases"""
+
+    vpp_worker_count = 8
 
 
 class TestVlibFrameLeak(VppTestCase):

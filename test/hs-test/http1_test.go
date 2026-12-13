@@ -21,23 +21,25 @@ import (
 )
 
 func init() {
-	RegisterVethTests(HttpCliTest, HttpCliConnectErrorTest, HttpCliTlsTest)
+	RegisterVethTests(HttpCliTest, HttpCliConnectErrorTest, HttpCliConnectNoRouteTest,
+		HttpCliListenTcpPortInUseTest, HttpCliTlsTest)
 	RegisterSoloVethTests(HttpClientGetMemLeakTest)
 	RegisterHttp1Tests(HeaderServerTest, HttpPersistentConnectionTest, HttpPipeliningTest,
 		HttpCliMethodNotAllowedTest, HttpAbsoluteFormUriTest, HttpCliBadRequestTest,
-		HttpInvalidRequestLineTest, HttpMethodNotImplementedTest, HttpInvalidHeadersTest,
+		HttpInvalidRequestLineTest, HttpMethodNotImplementedTest, HttpInvalidHeadersTest, HttpMissingHostHeaderTest,
 		HttpContentLengthTest, HttpVersionNotSupportedTest, HttpInvalidContentLengthTest, HttpInvalidTargetSyntaxTest, HttpUriDecodeTest,
 		HttpHeadersTest, HttpClientTest, HttpClientErrRespTest, HttpClientPostFormTest, HttpClientPostFormPtrTest,
 		HttpClientGet128kbResponseTest, HttpClientGetResponseBodyTest, HttpClientGetTlsNoRespBodyTest, HttpClientPostFileTest, HttpClientPostFilePtrTest,
 		HttpRequestLineTest, HttpClientGetTimeout, HttpConnTimeoutTest, HttpClientGetRepeatTest, HttpClientPostRepeatTest,
 		HttpIgnoreH2UpgradeTest, HttpInvalidAuthorityFormUriTest, HttpHeaderErrorConnectionDropTest,
 		HttpClientInvalidHeaderNameTest, HttpTimerSessionDisable, HttpClientBodySizeTest,
-		HttpClientNoPrintTest, HttpClientChunkedDownloadTest, HttpClientPostRejectedTest,
+		HttpCliSmallRxFifoReplyTest, HttpContentLengthLongerBodyTest,
+		HttpClientNoPrintTest, HttpClientChunkedDownloadTest, HttpClientPutStreamingTest, HttpClientPostRejectedTest,
 		HttpClientRedirect302Test, HttpClientRedirect308Test, HttpSendGetAndCloseTest, HttpClientRedirectLimitTest, HttpClientRedirectGetMemLeakTest,
 		HttpClientRedirectPostMemLeakTest, HttpGetTpsTest, HttpPostTpsTest, HttpGetTpsInterruptModeTest, HttpPostTpsInterruptModeTest,
-		HttpPostTpsTlsTest, HttpGetTpsTlsTest)
-	RegisterHttp1SoloTests(HttpClientPostMemLeakTest, HttpInvalidClientRequestMemLeakTest)
-	RegisterHttp1MWTests(HttpClientGetRepeatMWTest, HttpClientPtrGetRepeatMWTest)
+		HttpPostTpsTlsTest, HttpGetTpsTlsTest, HttpTpsTest)
+	RegisterHttp1SoloTests(HttpClientPostMemLeakTest, HttpInvalidClientRequestMemLeakTest, HttpTpsMemLeakTest)
+	RegisterHttp1MWTests(HttpClientGetRepeatMWTest, HttpClientPtrGetRepeatMWTest, HttpTsFifoMemPressureMWTest)
 	RegisterNoTopo6SoloTests(HttpClientGetResponseBody6Test, HttpClientGetTlsResponseBody6Test)
 }
 
@@ -305,6 +307,30 @@ func HttpCliConnectErrorTest(s *VethsSuite) {
 	AssertContains(o, "failed to connect")
 }
 
+func HttpCliConnectNoRouteTest(s *VethsSuite) {
+	uri := "http://198.51.100.1/no/route"
+
+	o := s.Containers.ClientVpp.VppInstance.Vppctl("http cli client uri " + uri)
+
+	Log(o)
+	AssertContains(o, "failed to connect")
+}
+
+func HttpCliListenTcpPortInUseTest(s *VethsSuite) {
+	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
+	conflictAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port2
+	serverVpp := s.Containers.ServerVpp.VppInstance
+
+	serverVpp.Vppctl("http cli server uri http://" + serverAddress)
+	serverVpp.Vppctl("vperf server uri tcp://" +
+		s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port2)
+
+	o := serverVpp.Vppctl("http cli server listener add uri http://" + conflictAddress)
+
+	Log(o)
+	AssertContains(o, "failed to start listening")
+}
+
 func HttpClientTest(s *Http1Suite) {
 	serverAddress := s.HostAddr() + ":" + s.Ports.Http
 	server := ghttp.NewUnstartedServer()
@@ -330,6 +356,31 @@ func HttpClientTest(s *Http1Suite) {
 	AssertContains(o, "</html>", "</html> not found in the result!")
 }
 
+func HttpCliSmallRxFifoReplyTest(s *Http1Suite) {
+	serverAddress := s.HostAddr() + ":" + s.Ports.Http
+	vpp := s.Containers.Vpp.VppInstance
+
+	server := ghttp.NewUnstartedServer()
+	l, err := net.Listen("tcp", serverAddress)
+	AssertNil(err, fmt.Sprint(err))
+	server.HTTPTestServer.Listener = l
+	server.AppendHandlers(
+		ghttp.CombineHandlers(
+			s.LogHttpReq(false),
+			ghttp.VerifyRequest("GET", "/test"),
+			ghttp.RespondWith(http.StatusOK, "ok",
+				http.Header{"X-Large-Header": {strings.Repeat("a", 6000)}}),
+		))
+	server.Start()
+	defer server.Close()
+
+	uri := "http://" + serverAddress + "/test"
+	o := vpp.Vppctl("http cli client fifo-size 1 uri " + uri)
+
+	Log(o)
+	AssertContains(o, "transport closed")
+}
+
 func HttpClientChunkedDownloadTest(s *Http1Suite) {
 	serverAddress := s.HostAddr() + ":" + s.Ports.Http
 	server := ghttp.NewUnstartedServer()
@@ -353,6 +404,42 @@ func HttpClientChunkedDownloadTest(s *Http1Suite) {
 	file_contents, err := vpp.Container.Exec(false, "cat /tmp/response.txt")
 	AssertNil(err)
 	AssertContains(file_contents, response)
+	AssertEqual(len(file_contents), len(response))
+}
+
+func HttpClientPutStreamingTest(s *Http1Suite) {
+	serverAddress := s.HostAddr() + ":" + s.Ports.Http
+	vpp := s.Containers.Vpp.VppInstance
+	fileName := "/tmp/test_put_streaming.txt"
+	body := strings.Repeat("0123456789abcdef", 8*1024)
+
+	AssertNil(vpp.Container.CreateFile(fileName, body))
+
+	server := ghttp.NewUnstartedServer()
+	l, err := net.Listen("tcp", serverAddress)
+	AssertNil(err, fmt.Sprint(err))
+	server.HTTPTestServer.Listener = l
+	server.AppendHandlers(
+		ghttp.CombineHandlers(
+			s.LogHttpReq(false),
+			ghttp.VerifyRequest("PUT", "/test"),
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				AssertEqual([]string{"chunked"}, r.TransferEncoding)
+				AssertEqual(int64(-1), r.ContentLength)
+				data, err := io.ReadAll(r.Body)
+				AssertNil(err, fmt.Sprint(err))
+				AssertEqual(body, string(data))
+				w.WriteHeader(http.StatusCreated)
+			}),
+		))
+	server.Start()
+	defer server.Close()
+
+	uri := "http://" + serverAddress + "/test"
+	o := vpp.Vppctl("http client put verbose fifo-size 32k uri " + uri + " file " + fileName)
+
+	Log(o)
+	AssertContains(o, "201 Created")
 }
 
 func HttpClientBodySizeTest(s *Http1Suite) {
@@ -531,14 +618,14 @@ func HttpClientGetTlsNoRespBodyTest(s *Http1Suite) {
 	httpClientGet(s, s.Containers.Vpp.VppInstance, response, 0, "https", s.Ports.Http)
 }
 
-// registered as a solo test and not using generated ports
+// not using generated ports
 func HttpClientGetResponseBody6Test(s *NoTopo6Suite) {
 	response := "<body>hello world</body>"
 	size := len(response)
 	httpClientGet(s, s.Containers.Vpp.VppInstance, response, size, "http", s.Ports.Http)
 }
 
-// registered as a solo test and not using generated ports
+// not using generated ports
 func HttpClientGetTlsResponseBody6Test(s *NoTopo6Suite) {
 	response := "<body>hello world</body>"
 	size := len(response)
@@ -603,6 +690,7 @@ func httpClientGet(s httpClientGetInterface, vpp *VppInstance, response string, 
 	file_contents, err := vpp.Container.Exec(false, "cat /tmp/response.txt")
 	AssertNil(err)
 	AssertContains(file_contents, response)
+	AssertEqual(len(file_contents), size)
 }
 
 func httpClientGetRedirect(s *Http1Suite, requestMethod string, response string, size int, proto string, httpResponseCode int,
@@ -693,6 +781,7 @@ func httpClientGetRedirect(s *Http1Suite, requestMethod string, response string,
 	file_contents, err := vpp.Container.Exec(false, "cat /tmp/response.txt")
 	AssertNil(err)
 	AssertContains(file_contents, response)
+	AssertEqual(len(file_contents), size)
 }
 
 func HttpClientRedirect302Test(s *Http1Suite) {
@@ -1377,6 +1466,49 @@ func HttpContentLengthTest(s *Http1Suite) {
 	validatePostInterfaceStats(s, resp)
 }
 
+func HttpContentLengthLongerBodyTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.VppAddr() + ":" + s.Ports.Http
+	Log(vpp.Vppctl("http static server uri tcp://" + serverAddress + " url-handlers debug max-body-size 12"))
+
+	conn, err := net.DialTimeout("tcp", serverAddress, time.Second*30)
+	AssertNil(err, fmt.Sprint(err))
+	defer conn.Close()
+	err = conn.SetDeadline(time.Now().Add(time.Second * 10))
+	AssertNil(err, fmt.Sprint(err))
+
+	request := "POST /interface_stats.json HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n"
+	_, err = conn.Write([]byte(request))
+	AssertNil(err, fmt.Sprint(err))
+
+	requestSeen := false
+	lastStats := ""
+	for i := 0; i < 30; i++ {
+		lastStats = vpp.Vppctl("show http stats")
+		if strings.Contains(lastStats, "1 requests received") {
+			requestSeen = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	AssertEqual(true, requestSeen, lastStats)
+
+	_, err = conn.Write([]byte(s.VppIfName() + strings.Repeat("x", 512)))
+	AssertNil(err, fmt.Sprint(err))
+
+	protocolError := false
+	for i := 0; i < 30; i++ {
+		lastStats = vpp.Vppctl("show http stats")
+		if strings.Contains(lastStats, "1 connections protocol error") {
+			Log(lastStats)
+			protocolError = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	AssertEqual(true, protocolError, lastStats)
+}
+
 func HttpHeaderErrorConnectionDropTest(s *Http1Suite) {
 	vpp := s.Containers.Vpp.VppInstance
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
@@ -1448,7 +1580,7 @@ func HttpAbsoluteFormUriTest(s *Http1Suite) {
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
 	vpp.Vppctl("http cli server uri http://" + serverAddress)
 
-	resp, err := TcpSendReceive(serverAddress, "GET http://"+serverAddress+"/show/version HTTP/1.1\r\n\r\n")
+	resp, err := TcpSendReceive(serverAddress, "GET http://"+serverAddress+"/show/version HTTP/1.1\r\nHost: "+serverAddress+"\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 200 OK")
 }
@@ -1458,35 +1590,35 @@ func HttpInvalidAuthorityFormUriTest(s *Http1Suite) {
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
 	vpp.Vppctl("test proxy server fifo-size 512k server-uri http://%s", serverAddress)
 
-	resp, err := TcpSendReceive(serverAddress, "CONNECT 1.2.3.4:80a HTTP/1.1\r\n\r\n")
+	resp, err := TcpSendReceive(serverAddress, "CONNECT 1.2.3.4:80a HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2.3.4:80000000 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2.3.4:80000000 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2a3.4:80 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2a3.4:80 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2.4:80 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT 1.2.4:80 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT [dead:beef::1234:443 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT [dead:beef::1234:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT [zyx:beef::1234]:443 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT [zyx:beef::1234]:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT dead:beef::1234:443 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT dead:beef::1234:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 
-	resp, err = TcpSendReceive(serverAddress, "CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "CONNECT example.org:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request", "name resolution not supported")
 }
@@ -1542,6 +1674,31 @@ func HttpHeadersTest(s *Http1Suite) {
 		}
 		time.Sleep(1 * time.Second)
 	}
+}
+
+func HttpMissingHostHeaderTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.VppAddr() + ":" + s.Ports.Http
+	vpp.Vppctl("http cli server uri http://" + serverAddress)
+
+	requestLines := []string{
+		"GET /show/version HTTP/1.1\r\n",
+		"GET http://" + serverAddress + "/show/version HTTP/1.1\r\n",
+		"CONNECT 1.2.3.4:443 HTTP/1.1\r\n",
+	}
+	for _, requestLine := range requestLines {
+		for _, headers := range []string{"", "User-Agent: hs-test\r\n"} {
+			request := requestLine + headers + "\r\n"
+			resp, err := TcpSendReceive(serverAddress, request)
+			AssertNil(err, fmt.Sprint(err))
+			AssertContains(resp, "HTTP/1.1 400 Bad Request", fmt.Sprintf("missing Host accepted: %q", request))
+		}
+	}
+
+	// Host field name is case-insensitive
+	resp, err := TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nhOsT: "+serverAddress+"\r\n\r\n")
+	AssertNil(err, fmt.Sprint(err))
+	AssertContains(resp, "HTTP/1.1 200 OK")
 }
 
 func HttpInvalidHeadersTest(s *Http1Suite) {
@@ -1674,4 +1831,150 @@ func HttpSendGetAndCloseTest(s *Http1Suite) {
 	o := vpp.Vppctl("show session verbose proto http")
 	Log(o)
 	AssertNotContains(o, "established")
+}
+
+func HttpTsFifoMemPressureMWTest(s *Http1Suite) {
+	var httpConfig Stanza
+	httpConfig.NewStanza("http").Append("first-segment-size 4m").Append("add-segment-size 4m").Close()
+	s.CpusPerVppContainer = 2
+
+	s.SetupTest(httpConfig)
+	vpp := s.Containers.Vpp.VppInstance
+	vpp.Container.Exec(false, "mkdir -p "+wwwRootPath)
+	serverAddress := "http://" + s.VppAddr() + ":" + s.Ports.Http
+	resourceName := "/test_file_10M"
+	url := serverAddress + resourceName
+
+	fileName := wwwRootPath + resourceName
+	Log(vpp.Container.Exec(false, "fallocate -l 10MB "+fileName))
+	Log(vpp.Container.Exec(false, "ls -la "+fileName))
+	Log(vpp.Vppctl("http static server cache-size 128m www-root " + wwwRootPath + " uri " + serverAddress))
+
+	s.Containers.Curl.ExtraRunningArgs = fmt.Sprintf("/usr/bin/slow_reader.sh %s 1M 15", url)
+	s.Containers.Curl.Run()
+	Log(vpp.Vppctl("show session"))
+	stdout, _ := s.Containers.Curl.GetOutput()
+	Log(stdout)
+}
+
+func HttpTpsTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	serverUri := "http://" + s.VppAddr() + ":" + s.Ports.Http
+	serverUriHttps := "https://" + s.VppAddr() + ":" + s.Ports.Https
+	url := serverUri + "/test_file_10M"
+
+	Log(vpp.Vppctl("http tps uri %s", serverUri))
+	o := vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 1")
+	o = vpp.Vppctl("show http tps listeners")
+	Log(o)
+	AssertContains(o, serverUri)
+	Log(vpp.Vppctl("http tps listener add uri %s", serverUriHttps))
+	o = vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 2")
+	o = vpp.Vppctl("show http tps listeners")
+	Log(o)
+	AssertContains(o, serverUriHttps)
+	Log(vpp.Vppctl("http tps listener add uri %s h3", serverUriHttps))
+	o = vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 3")
+	o = vpp.Vppctl("show http tps listeners")
+	Log(o)
+	AssertContains(o, serverUriHttps+"[h3]")
+	Log(vpp.Vppctl("http tps listener del uri %s h3", serverUriHttps))
+	o = vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 2")
+	o = vpp.Vppctl("show http tps listeners")
+	Log(o)
+	AssertNotContains(o, serverUriHttps+"[h3]")
+	AssertContains(o, serverUriHttps)
+	Log(vpp.Vppctl("http tps listener del uri %s", serverUriHttps))
+	o = vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 1")
+	o = vpp.Vppctl("show http tps listeners")
+	Log(o)
+	AssertContains(o, serverUri)
+	AssertNotContains(o, serverUriHttps)
+
+	client := NewHttpClient(defaultHttpTimeout, false)
+	req, err := http.NewRequest("GET", url, nil)
+	AssertNil(err, fmt.Sprint(err))
+	resp, err := client.Do(req)
+	AssertNil(err, fmt.Sprint(err))
+	defer resp.Body.Close()
+	Log(DumpHttpResp(resp, true))
+	AssertHttpStatus(resp, 200)
+	AssertHttpContentLength(resp, 10<<20)
+	AssertHttpHeaderWithValue(resp, "Content-Type", "application/octet-stream")
+	AssertHttpHeaderWithValue(resp, "Cache-Control", "no-store, no-cache, max-age=0, no-transform")
+	_, err = io.ReadAll(resp.Body)
+	AssertNil(err, fmt.Sprint(err))
+
+	Log(vpp.Vppctl("http tps disable"))
+	o = vpp.Vppctl("show app")
+	AssertNotContains(o, "http_tps")
+	o = vpp.Vppctl("show session")
+	Log(o)
+	AssertContains(o, "no sessions")
+
+	Log(vpp.Vppctl("http tps fifo-size 4M private-segment-size 256M"))
+	o = vpp.Vppctl("show http tps")
+	Log(o)
+	AssertContains(o, "listeners: 0")
+}
+
+func tpsReq(url string, timeout time.Duration) {
+	client := NewHttpClient(timeout, false)
+	req, err := http.NewRequest("GET", url, nil)
+	AssertNil(err, fmt.Sprint(err))
+	resp, err := client.Do(req)
+	AssertNil(err, fmt.Sprint(err))
+	defer resp.Body.Close()
+	AssertHttpStatus(resp, 200)
+	_, err = io.ReadAll(resp.Body)
+	AssertNil(err, fmt.Sprint(err))
+}
+
+func HttpTpsMemLeakTest(s *Http1Suite) {
+	s.SkipUnlessLeakCheck()
+
+	vpp := s.Containers.Vpp.VppInstance
+	serverUri := "http://" + s.VppAddr() + ":" + s.Ports.Http
+	url := serverUri + "/test_file_10M"
+
+	/* no goVPP less noise */
+	vpp.Disconnect()
+
+	Log(vpp.Vppctl("http tps uri %s", serverUri))
+
+	/* warmup requests (FIB, pool allocations) */
+	for range 5 {
+		time.Sleep(time.Second * 1)
+		tpsReq(url, defaultHttpTimeout)
+	}
+
+	/* let's give it some time to clean up sessions, so pool elements can be reused and we have less noise */
+	time.Sleep(time.Second * 12)
+
+	vpp.EnableMemoryTrace()
+	traces1, err := vpp.GetMemoryTrace()
+	AssertNil(err, fmt.Sprint(err))
+
+	/* do couple of requests */
+	for range 5 {
+		time.Sleep(time.Second * 1)
+		tpsReq(url, defaultHttpTimeout)
+	}
+
+	/* let's give it some time to clean up sessions */
+	time.Sleep(time.Second * 12)
+
+	traces2, err := vpp.GetMemoryTrace()
+	AssertNil(err, fmt.Sprint(err))
+	vpp.MemLeakCheck(traces1, traces2)
 }

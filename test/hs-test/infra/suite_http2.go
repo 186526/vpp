@@ -76,7 +76,7 @@ func (s *Http2Suite) SetupSuite() {
 	AssertNil(err)
 }
 
-func (s *Http2Suite) SetupTest() {
+func (s *Http2Suite) SetupTest(startupConf ...Stanza) {
 	s.HstSuite.SetupTest()
 
 	// Setup test conditions
@@ -85,7 +85,17 @@ func (s *Http2Suite) SetupTest() {
 	var memoryConfig Stanza
 	memoryConfig.NewStanza("memory").Append("main-heap-size 2G").Close()
 
-	vpp, _ := s.Containers.Vpp.newVppInstance(s.Containers.Vpp.AllocatedCpus, memoryConfig, sessionConfig)
+	var customStartupConf1 Stanza
+	var customStartupConf2 Stanza
+	if len(startupConf) > 0 {
+		customStartupConf1 = startupConf[0]
+		if len(startupConf) > 1 {
+			customStartupConf2 = startupConf[1]
+		}
+	}
+
+	vpp, _ := s.Containers.Vpp.newVppInstance(s.Containers.Vpp.AllocatedCpus, memoryConfig, sessionConfig,
+		customStartupConf1, customStartupConf2)
 
 	AssertNil(vpp.Start())
 	AssertNil(vpp.CreateTap(s.Interfaces.Tap, false, 1), "failed to create tap interface")
@@ -124,6 +134,7 @@ func (s *Http2Suite) CreateNginxServer() {
 		PortSsl   string
 		Http2     string
 		Timeout   int
+		ListenIp6 bool
 	}{
 		LogPrefix: s.Containers.NginxServer.Name,
 		Address:   s.Interfaces.Tap.Host.Ip4AddressString(),
@@ -131,6 +142,7 @@ func (s *Http2Suite) CreateNginxServer() {
 		PortSsl:   s.Ports.Port2,
 		Http2:     "on",
 		Timeout:   600,
+		ListenIp6: false,
 	}
 	s.Containers.NginxServer.CreateConfigFromTemplate(
 		"/nginx.conf",
@@ -197,7 +209,7 @@ var _ = Describe("Http2SoloSuite", Ordered, ContinueOnFailure, Serial, Label("HT
 	}
 })
 
-var _ = Describe("Http2MWSuite", Ordered, ContinueOnFailure, Serial, Label("HTTP", "HTTP2", "MW"), func() {
+var _ = DescribeMWSuite("Http2MWSuite", []string{"HTTP", "HTTP2", "MW"}, func() {
 	var s Http2Suite
 	BeforeAll(func() {
 		s.SetupSuite()
@@ -393,6 +405,7 @@ var extrasTests = []h2specTest{
 	{desc: "extras/1/1"},
 	{desc: "extras/1/2"},
 	{desc: "extras/4/1"},
+	{desc: "extras/5/1"},
 }
 
 const (

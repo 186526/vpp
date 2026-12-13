@@ -1301,6 +1301,15 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
   n_bytes_per_buf = vlib_buffer_get_default_data_size (vm);
   ctx->max_dequeue = svm_fifo_max_dequeue_cons (ctx->s->tx_fifo);
 
+  /* Buffers must leave room for the transport header budget on top of
+   * their data. Below it, the subtractions used to size the chain wrap
+   * to a huge value, so refuse to send rather than compute with it. */
+  if (PREDICT_FALSE (n_bytes_per_buf <= TRANSPORT_MAX_HDRS_LEN))
+    {
+      ctx->max_len_to_snd = 0;
+      return;
+    }
+
   if (peek_data)
     {
       /* Offset in rx fifo from where to peek data */
@@ -1361,7 +1370,7 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
 	      ctx->sp.snd_mss = clib_min (ctx->sp.snd_mss, len);
 	      offset = ctx->hdr.data_length + sizeof (session_dgram_hdr_t);
 	      first_dgram_len = len;
-	      max_offset = clib_min (ctx->max_dequeue, 16 << 10);
+	      max_offset = clib_min (ctx->max_dequeue, 32 << 10);
 
 	      while (offset < max_offset)
 		{
@@ -1400,14 +1409,13 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
     }
 
   /* Check if we're tx constrained by the node */
-  ctx->n_segs_per_evt = ceil ((f64) ctx->max_len_to_snd / ctx->sp.snd_mss);
+  ctx->n_segs_per_evt = (ctx->max_len_to_snd + ctx->sp.snd_mss - 1) / ctx->sp.snd_mss;
   if (ctx->n_segs_per_evt > max_segs)
     {
       ctx->n_segs_per_evt = max_segs;
       ctx->max_len_to_snd = max_segs * ctx->sp.snd_mss;
     }
 
-  ASSERT (n_bytes_per_buf > TRANSPORT_MAX_HDRS_LEN);
   if (ctx->n_segs_per_evt > 1)
     {
       u32 n_bytes_last_seg, n_bufs_last_seg;
@@ -1415,15 +1423,15 @@ session_tx_set_dequeue_params (vlib_main_t * vm, session_tx_context_t * ctx,
       n_bytes_per_seg = TRANSPORT_MAX_HDRS_LEN + ctx->sp.snd_mss;
       n_bytes_last_seg = TRANSPORT_MAX_HDRS_LEN + ctx->max_len_to_snd
 	- ((ctx->n_segs_per_evt - 1) * ctx->sp.snd_mss);
-      ctx->n_bufs_per_seg = ceil ((f64) n_bytes_per_seg / n_bytes_per_buf);
-      n_bufs_last_seg = ceil ((f64) n_bytes_last_seg / n_bytes_per_buf);
+      ctx->n_bufs_per_seg = (n_bytes_per_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
+      n_bufs_last_seg = (n_bytes_last_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
       ctx->n_bufs_needed = ((ctx->n_segs_per_evt - 1) * ctx->n_bufs_per_seg)
 	+ n_bufs_last_seg;
     }
   else
     {
       n_bytes_per_seg = TRANSPORT_MAX_HDRS_LEN + ctx->max_len_to_snd;
-      ctx->n_bufs_per_seg = ceil ((f64) n_bytes_per_seg / n_bytes_per_buf);
+      ctx->n_bufs_per_seg = (n_bytes_per_seg + n_bytes_per_buf - 1) / n_bytes_per_buf;
       ctx->n_bufs_needed = ctx->n_bufs_per_seg;
     }
 
@@ -1525,10 +1533,8 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
 	}
     }
 
-  /* Connection previously descheduled because it had no data to send.
-   * Clear descheduled flag and reset pacer if in use */
   if (transport_connection_is_descheduled (ctx->tc))
-    transport_connection_clear_descheduled (ctx->tc);
+    transport_connection_tx_reactivate (ctx->tc);
 
   transport_connection_snd_params (ctx->tc, &ctx->sp);
 
@@ -1645,8 +1651,8 @@ session_tx_fifo_read_and_snd_i (session_worker_t * wrk,
     }
 
   /* Ask transport to push headers */
-  ctx->transport_vft->push_header (ctx->tc, ctx->transport_pending_bufs,
-				   ctx->n_segs_per_evt);
+  ctx->transport_vft->push_header (ctx->tc, ctx->transport_pending_bufs, ctx->n_segs_per_evt,
+				   ctx->max_dequeue);
 
   if (PREDICT_FALSE (n_bufs))
     vlib_buffer_free (vm, ctx->tx_buffers, n_bufs);
@@ -1890,7 +1896,7 @@ session_event_dispatch_io (session_worker_t * wrk, vlib_node_runtime_t * node,
       break;
     case SESSION_IO_EVT_BUILTIN_RX:
       s = session_event_get_session (wrk, e);
-      if (PREDICT_FALSE (!s || s->session_state >= SESSION_STATE_CLOSING))
+      if (PREDICT_FALSE (!s || s->session_state >= SESSION_STATE_TRANSPORT_CLOSING))
 	break;
       svm_fifo_unset_event (s->rx_fifo);
       app_wrk = app_worker_get (s->app_wrk_index);

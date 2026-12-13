@@ -34,23 +34,22 @@ vnet_punt_get_server_pathname (void)
 }
 
 static void
-punt_client_l4_db_add (ip_address_family_t af, u16 port, u32 index)
+punt_client_l4_db_add (ip_address_family_t af, ip_protocol_t protocol, u16 port, u32 index)
 {
   punt_main_t *pm = &punt_main;
 
-  pm->db.clients_by_l4_port = hash_set (pm->db.clients_by_l4_port,
-					punt_client_l4_mk_key (af, port),
-					index);
+  pm->db.clients_by_l4_port =
+    hash_set (pm->db.clients_by_l4_port, punt_client_l4_mk_key (af, protocol, port), index);
 }
 
 static u32
-punt_client_l4_db_remove (ip_address_family_t af, u16 port)
+punt_client_l4_db_remove (ip_address_family_t af, ip_protocol_t protocol, u16 port)
 {
   punt_main_t *pm = &punt_main;
   u32 key, index = ~0;
   uword *p;
 
-  key = punt_client_l4_mk_key (af, port);
+  key = punt_client_l4_mk_key (af, protocol, port);
   p = hash_get (pm->db.clients_by_l4_port, key);
 
   if (p)
@@ -154,6 +153,12 @@ punt_socket_register_l4 (vlib_main_t * vm,
 	  0, "only UDP or ICMP6 protocol (%d, %d) is supported, got %d",
 	  IP_PROTOCOL_UDP, IP_PROTOCOL_ICMP6, protocol);
 
+      /* The ICMP6 type is a single byte on the wire and is used to index
+       * the icmp6 dispatch table, so reject any value that does not fit. */
+      if (port > CLIB_U8_MAX)
+	return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+				       "ICMP6 type %u out of range", port);
+
       node_index = icmp6_punt_socket_node.index;
       icmp6_register_type (vm, port, node_index);
       break;
@@ -163,12 +168,12 @@ punt_socket_register_l4 (vlib_main_t * vm,
 	IP_PROTOCOL_UDP, protocol);
     }
 
-  c = punt_client_l4_get (af, port);
+  c = punt_client_l4_get (af, protocol, port);
 
   if (NULL == c)
     {
       pool_get_zero (pm->punt_client_pool, c);
-      punt_client_l4_db_add (af, port, c - pm->punt_client_pool);
+      punt_client_l4_db_add (af, protocol, port, c - pm->punt_client_pool);
     }
 
   snprintf (c->caddr.sun_path, sizeof (c->caddr.sun_path), "%s",
@@ -247,9 +252,28 @@ punt_socket_unregister_l4 (ip_address_family_t af,
 {
   u32 pci;
 
-  udp_unregister_dst_port (vlib_get_main (), port, af == AF_IP4);
+  switch (protocol)
+    {
+    case IP_PROTOCOL_UDP:
+      udp_unregister_dst_port (vlib_get_main (), port, af == AF_IP4);
+      break;
+    case IP_PROTOCOL_ICMP6:
+      if (af != AF_IP6)
+	return clib_error_return (0, "only UDP or ICMP6 protocol (%d, %d) is supported, got %d",
+				  IP_PROTOCOL_UDP, IP_PROTOCOL_ICMP6, protocol);
 
-  pci = punt_client_l4_db_remove (af, port);
+      if (port > CLIB_U8_MAX)
+	return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+				       "ICMP6 type %u out of range", port);
+
+      icmp6_unregister_type (port);
+      break;
+    default:
+      return clib_error_return (0, "only UDP or ICMP6 protocol (%d) is supported, got %d",
+				IP_PROTOCOL_UDP, protocol);
+    }
+
+  pci = punt_client_l4_db_remove (af, protocol, port);
 
   if (~0 != pci)
     pool_put_index (punt_main.punt_client_pool, pci);
@@ -553,6 +577,7 @@ punt_socket_register_cmd (vlib_main_t * vm,
   unformat_input_t line_input, *input = &line_input;
   u8 *socket_name = 0;
   clib_error_t *error = NULL;
+  u32 port;
   punt_reg_t pr = {
     .punt = {
       .l4 = {
@@ -577,8 +602,8 @@ punt_socket_register_cmd (vlib_main_t * vm,
 	pr.punt.l4.protocol = IP_PROTOCOL_UDP;
       else if (unformat (input, "tcp"))
 	pr.punt.l4.protocol = IP_PROTOCOL_TCP;
-      else if (unformat (input, "%d", &pr.punt.l4.port))
-	;
+      else if (unformat (input, "%d", &port))
+	pr.punt.l4.port = port;
       else if (unformat (input, "all"))
 	pr.punt.l4.port = ~0;
       else if (unformat (input, "socket %s", &socket_name))
@@ -625,6 +650,7 @@ punt_socket_deregister_cmd (vlib_main_t * vm,
 {
   unformat_input_t line_input, *input = &line_input;
   clib_error_t *error = NULL;
+  u32 port;
   punt_reg_t pr = {
     .punt = {
       .l4 = {
@@ -649,8 +675,8 @@ punt_socket_deregister_cmd (vlib_main_t * vm,
 	pr.punt.l4.protocol = IP_PROTOCOL_UDP;
       else if (unformat (input, "tcp"))
 	pr.punt.l4.protocol = IP_PROTOCOL_TCP;
-      else if (unformat (input, "%d", &pr.punt.l4.port))
-	;
+      else if (unformat (input, "%d", &port))
+	pr.punt.l4.port = port;
       else if (unformat (input, "all"))
 	pr.punt.l4.port = ~0;
       else if (unformat (input, "reason %U", unformat_punt_reason,

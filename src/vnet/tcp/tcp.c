@@ -10,9 +10,11 @@
 
 #include <vnet/tcp/tcp.h>
 #include <vnet/tcp/tcp_inlines.h>
+#include <vnet/tcp/tcp_rack.h>
 #include <vnet/session/session.h>
 #include <vnet/fib/fib.h>
 #include <vnet/dpo/load_balance.h>
+#include <vnet/dpo/load_balance_map.h>
 #include <math.h>
 
 #include <vlib/stats/stats.h>
@@ -60,14 +62,23 @@ tcp_add_del_adjacency (tcp_connection_t * tc, u8 is_add)
 			     sizeof (args));
 }
 
-static void
-tcp_cc_init (tcp_connection_t * tc)
+static int
+tcp_cc_init (tcp_connection_t *tc)
 {
+  int rv;
+
   /* As per RFC 6582 initialize "recover" to iss */
   if (tcp_opts_sack_permitted (&tc->rcv_opts))
     tc->snd_congestion = tc->iss;
 
-  tc->cc_algo->init (tc);
+  rv = tc->cc_algo->init (tc);
+  if (PREDICT_FALSE (rv))
+    {
+      /* Fall back to CUBIC, whose initialization cannot fail. */
+      tc->cc_algo = tcp_cc_algo_get (TCP_CC_CUBIC);
+      tc->cc_algo->init (tc);
+    }
+  return rv;
 }
 
 static void
@@ -269,7 +280,7 @@ tcp_connection_cleanup (tcp_connection_t * tc)
       vec_free (tc->rcv_opts.sacks);
       pool_free (tc->sack_sb.holes);
 
-      if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+      if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
 	tcp_bt_cleanup (tc);
 
       tcp_connection_free (tc);
@@ -307,19 +318,12 @@ tcp_connection_t *
 tcp_connection_alloc_w_base (u8 thread_index, tcp_connection_t **base)
 {
   tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
+  u32 base_index = (*base)->c_c_index;
+  clib_thread_index_t base_thread = (*base)->c_thread_index;
   tcp_connection_t *tc;
 
-  /* Make sure connection is still valid if pool moves */
-  if ((*base)->c_thread_index == thread_index)
-    {
-      u32 base_index = (*base)->c_c_index;
-      pool_get_aligned_safe (wrk->connections, tc, CLIB_CACHE_LINE_BYTES);
-      *base = tcp_worker_connection_get (wrk, base_index);
-    }
-  else
-    {
-      pool_get_aligned_safe (wrk->connections, tc, CLIB_CACHE_LINE_BYTES);
-    }
+  pool_get_aligned_safe (wrk->connections, tc, CLIB_CACHE_LINE_BYTES);
+  *base = tcp_connection_get (base_index, base_thread);
   clib_memcpy_fast (tc, *base, sizeof (*tc));
   tc->c_c_index = tc - wrk->connections;
   tc->c_thread_index = thread_index;
@@ -404,8 +408,7 @@ tcp_connection_close (tcp_connection_t * tc)
       /* Set a timer in case the peer stops responding. Otherwise the
        * connection will be stuck here forever. */
       ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
-      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-		     tcp_cfg.finwait1_time);
+      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.finwait1_time);
       break;
     case TCP_STATE_CLOSE_WAIT:
       if (!transport_max_tx_dequeue (&tc->connection))
@@ -413,8 +416,7 @@ tcp_connection_close (tcp_connection_t * tc)
 	  tcp_connection_timers_reset (tc);
 	  tcp_send_fin (tc);
 	  tcp_connection_set_state (tc, TCP_STATE_LAST_ACK);
-	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-			    tcp_cfg.lastack_time);
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.lastack_time);
 	}
       else
 	tc->flags |= TCP_CONN_FINPNDG;
@@ -440,19 +442,33 @@ tcp_session_half_close (u32 conn_index, clib_thread_index_t thread_index)
   wrk = tcp_get_worker (thread_index);
   tc = tcp_worker_connection_get (wrk, conn_index);
 
-  /* If the connection is not in ESTABLISHED state, ignore it */
-  if (tc->state != TCP_STATE_ESTABLISHED)
-    return;
-  if (!transport_max_tx_dequeue (&tc->connection))
-    tcp_send_fin (tc);
-  else
-    tc->flags |= TCP_CONN_FINPNDG;
-  tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
-  /* Set a timer in case the peer stops responding. Otherwise the
-   * connection will be stuck here forever. */
-  ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
-  tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-		 tcp_cfg.finwait1_time);
+  switch (tc->state)
+    {
+    case TCP_STATE_ESTABLISHED:
+      if (!transport_max_tx_dequeue (&tc->connection))
+	tcp_send_fin (tc);
+      else
+	tc->flags |= TCP_CONN_FINPNDG;
+      tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
+      /* Set a timer in case the peer stops responding. Otherwise the
+       * connection will be stuck here forever. */
+      ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
+      tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.finwait1_time);
+      break;
+    case TCP_STATE_CLOSE_WAIT:
+      if (!transport_max_tx_dequeue (&tc->connection))
+	{
+	  tcp_connection_timers_reset (tc);
+	  tcp_send_fin (tc);
+	  tcp_connection_set_state (tc, TCP_STATE_LAST_ACK);
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, tcp_cfg.lastack_time);
+	}
+      else
+	tc->flags |= TCP_CONN_FINPNDG;
+      break;
+    default:
+      break;
+    }
 }
 
 static void
@@ -533,7 +549,8 @@ tcp_connection_timers_reset (tcp_connection_t * tc)
   tcp_worker_ctx_t *wrk = tcp_get_worker (tc->c_thread_index);
   int i;
 
-  for (i = 0; i < TCP_N_TIMERS; i++)
+  tcp_retransmit_timer_reset (&wrk->timer_wheel, tc);
+  for (i = TCP_TIMER_PERSIST; i < TCP_N_TIMERS; i++)
     tcp_timer_reset (&wrk->timer_wheel, tc, i);
 }
 
@@ -559,6 +576,12 @@ tcp_connection_select_lb_bucket (tcp_connection_t * tc, const dpo_id_t * dpo,
   int hash;
 
   lb = load_balance_get (dpo->dpoi_index);
+  if (PREDICT_FALSE (lb->lb_n_buckets <= 1))
+    {
+      dpo_copy (result, load_balance_get_bucket_i (lb, 0));
+      return;
+    }
+
   if (tc->c_is_ip4)
     {
       ip4_tcp_hdr_t hdr;
@@ -583,7 +606,7 @@ tcp_connection_select_lb_bucket (tcp_connection_t * tc, const dpo_id_t * dpo,
       hdr.tcp.dst_port = tc->c_rmt_port;
       hash = ip6_compute_flow_hash (&hdr.ip, lb->lb_hash_config);
     }
-  choice = load_balance_get_bucket_i (lb, hash & lb->lb_n_buckets_minus_1);
+  choice = load_balance_get_fwd_bucket (lb, hash & lb->lb_n_buckets_minus_1);
   dpo_copy (result, choice);
 }
 
@@ -675,30 +698,56 @@ tcp_init_rcv_mss (tcp_connection_t * tc)
   tc->mss = tcp_cfg.default_mtu - sizeof (tcp_header_t) - ip_hdr_len;
 }
 
+/* Lower bound on the data we push in a segment */
+#define TCP_MIN_SND_MSS 45
+
+/* Longest option set a data segment can carry: timestamp, the alignment bytes
+ * that follow it and the maximum number of SACK blocks, as built by
+ * tcp_make_established_options() for every state past the handshake. */
+#define TCP_ESTABLISHED_OPTS_LEN_MAX                                                               \
+  (TCP_OPTION_LEN_TIMESTAMP + 2 + TCP_OPTS_MAX_SACK_BLOCKS * TCP_OPTION_LEN_SACK_BLOCK)
+
+STATIC_ASSERT (TCP_ESTABLISHED_OPTS_LEN_MAX % TCP_OPTS_ALIGN == 0,
+	       "longest established options must need no padding");
+
+/* Smallest mss that still leaves TCP_MIN_SND_MSS once the longest established
+ * option set is subtracted, that is 45 + 36 = 81. */
+#define TCP_MIN_MSS (TCP_MIN_SND_MSS + TCP_ESTABLISHED_OPTS_LEN_MAX)
+
+/**
+ * Initialize max segment size we're able to send.
+ *
+ * snd_mss is the data we can push in a segment, so the options added to it are
+ * accounted for here. It is recomputed from mss and rcv_opts.mss for every
+ * burst, see tcp_update_burst_snd_vars(), so rcv_opts.mss is floored here as
+ * well for the floor to hold past connection initialization.
+ */
 static void
 tcp_init_mss (tcp_connection_t * tc)
 {
   u16 default_min_mss = 536;
+  u16 opts_len = 0;
+  u16 mss;
 
   tcp_init_rcv_mss (tc);
-
-  /* TODO consider PMTU discovery */
-  tc->snd_mss = clib_min (tc->rcv_opts.mss, tc->mss);
-
-  if (tc->snd_mss < 45)
-    {
-      /* Assume that at least the min default mss works */
-      tc->snd_mss = default_min_mss;
-      tc->rcv_opts.mss = default_min_mss;
-    }
-
-  /* We should have enough space for 40 bytes of options */
-  ASSERT (tc->snd_mss > 45);
 
   /* If we use timestamp option, account for it and make sure
    * the options are 4-byte aligned */
   if (tcp_opts_tstamp (&tc->rcv_opts))
-    tc->snd_mss -= TCP_OPTION_LEN_TIMESTAMP + 2 /* alignment */;
+    opts_len = TCP_OPTION_LEN_TIMESTAMP + 2 /* alignment */;
+
+  /* TODO consider PMTU discovery */
+  mss = clib_min (tc->rcv_opts.mss, tc->mss);
+
+  if (mss < TCP_MIN_SND_MSS + opts_len)
+    {
+      /* Assume that at least the min default mss works */
+      tc->rcv_opts.mss = default_min_mss;
+      mss = default_min_mss;
+    }
+
+  tc->snd_mss = mss - opts_len;
+  ASSERT (tc->snd_mss >= TCP_MIN_SND_MSS);
 }
 
 /**
@@ -725,19 +774,24 @@ tcp_init_snd_vars (tcp_connection_t * tc)
     tc->iss = tcp_generate_random_iss (tc);
   tc->snd_una = tc->iss;
   tc->snd_nxt = tc->iss + 1;
+  tc->cwnd_limited_seq = tc->snd_una;
   tc->srtt = 0.1 * THZ;		/* 100 ms */
 
   if (!tcp_cfg.csum_offload)
     tc->cfg_flags |= TCP_CFG_F_NO_CSUM_OFFLOAD;
 }
 
-void
-tcp_enable_pacing (tcp_connection_t * tc)
+static void
+tcp_enable_pacing (tcp_connection_t *tc)
 {
-  u32 byte_rate;
-  byte_rate = tc->cwnd / (tc->srtt * TCP_TICK);
-  transport_connection_tx_pacer_init (&tc->connection, byte_rate, tc->cwnd, tc->snd_mss);
-  tc->mrtt_us = (u32) ~ 0;
+  u64 byte_rate;
+  u32 window;
+
+  if (!tc->mrtt_us)
+    tc->mrtt_us = (u32) ~0;
+  window = tc->cwnd ? tc->cwnd : tcp_initial_cwnd (tc);
+  byte_rate = tcp_cc_get_pacing_rate (tc);
+  transport_connection_tx_pacer_init (&tc->connection, byte_rate, window, tc->snd_mss);
 }
 
 /** Initialize tcp connection variables
@@ -747,25 +801,42 @@ tcp_enable_pacing (tcp_connection_t * tc)
 void
 tcp_connection_init_vars (tcp_connection_t * tc)
 {
+  u8 use_rack;
+
   tcp_connection_timers_init (tc);
   tcp_init_mss (tc);
   scoreboard_init (&tc->sack_sb);
+  if (!tcp_cfg.enable_dsack)
+    tc->sack_sb.flags |= TCP_DSACK_UNDO_DISABLED;
+
   if (tc->state == TCP_STATE_SYN_RCVD)
     tcp_init_snd_vars (tc);
 
+  use_rack = (tcp_cfg.enable_rack || (tc->cfg_flags & TCP_CFG_F_RACK)) &&
+	     tcp_opts_sack_permitted (&tc->rcv_opts);
+  if (use_rack)
+    {
+      tc->cfg_flags |= TCP_CFG_F_BYTE_TRACKER | TCP_CFG_F_RACK;
+      tcp_rack_init (tc);
+    }
+  else
+    {
+      tc->cfg_flags &= ~TCP_CFG_F_RACK;
+      if (tcp_cfg.enable_byte_tracker || (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+	tcp_bt_init (tc);
+    }
+
+  if (tcp_cfg.enable_tx_pacing)
+    tc->connection.flags |= TRANSPORT_CONNECTION_F_IS_TX_PACED;
+
   tcp_cc_init (tc);
+  if (transport_connection_is_tx_paced (&tc->connection))
+    tcp_enable_pacing (tc);
 
   if (!tc->c_is_ip4 && ip6_address_is_link_local_unicast (&tc->c_rmt_ip6))
     tcp_add_del_adjacency (tc, 1);
 
   /*  tcp_connection_fib_attach (tc); */
-
-  if (transport_connection_is_tx_paced (&tc->connection)
-      || tcp_cfg.enable_tx_pacing)
-    tcp_enable_pacing (tc);
-
-  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-    tcp_bt_init (tc);
 
   if (!tcp_cfg.allow_tso)
     tc->cfg_flags |= TCP_CFG_F_NO_TSO;
@@ -956,6 +1027,8 @@ tcp_half_open_session_get_transport (u32 conn_index)
 static int
 tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 {
+  tcp_cc_algorithm_t *cc_algo;
+  u8 was_tx_paced;
   int rv = 0;
 
   switch (attr->type)
@@ -965,10 +1038,24 @@ tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
       tc->next_node_opaque = attr->next_output_node >> 32;
       break;
     case TRANSPORT_ENDPT_ATTR_MSS:
+      /* snd_mss is clamped to mss here and recomputed on every burst as
+       * min(mss, rcv_opts.mss) - snd_opts_len, where the established option
+       * set is at most TCP_ESTABLISHED_OPTS_LEN_MAX bytes. A smaller mss
+       * leaves snd_mss at zero or wraps it, and snd_mss divides in the
+       * session tx path. Refuse the value and leave the connection as it
+       * is, so a rejected attribute applies nothing. */
+      if (attr->mss < TCP_MIN_MSS)
+	{
+	  rv = -1;
+	  break;
+	}
       tc->mss = attr->mss;
       tc->snd_mss = clib_min (tc->snd_mss, tc->mss);
       break;
     case TRANSPORT_ENDPT_ATTR_FLAGS:
+      rv = tcp_bt_enable (tc, attr->flags & TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING);
+      if (rv)
+	break;
       if (attr->flags & TRANSPORT_ENDPT_ATTR_F_CSUM_OFFLOAD)
 	tc->cfg_flags |= TCP_CFG_F_NO_CSUM_OFFLOAD;
       else
@@ -984,25 +1071,23 @@ tcp_set_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 	  tc->cfg_flags |= TCP_CFG_F_NO_TSO;
 	  tc->cfg_flags &= ~TCP_CFG_F_TSO;
 	}
-      if (attr->flags & TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING)
-	{
-	  if (!(tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE))
-	    tcp_bt_init (tc);
-	  tc->cfg_flags |= TCP_CFG_F_RATE_SAMPLE;
-	}
-      else
-	{
-	  if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
-	    tcp_bt_cleanup (tc);
-	  tc->cfg_flags &= ~TCP_CFG_F_RATE_SAMPLE;
-	}
       break;
     case TRANSPORT_ENDPT_ATTR_CC_ALGO:
-      if (tc->cc_algo == tcp_cc_algo_get (attr->cc_algo))
+      cc_algo = tcp_cc_algo_get (attr->cc_algo);
+      if (tc->cc_algo == cc_algo)
 	break;
+      if (tc->snd_una != tc->snd_nxt)
+	{
+	  rv = -1;
+	  break;
+	}
+      was_tx_paced = transport_connection_is_tx_paced (&tc->connection);
       tcp_cc_cleanup (tc);
-      tc->cc_algo = tcp_cc_algo_get (attr->cc_algo);
-      tcp_cc_init (tc);
+      tc->cc_algo = cc_algo;
+      rv = tcp_cc_init (tc);
+      if (!was_tx_paced && transport_connection_is_tx_paced (&tc->connection))
+	tcp_enable_pacing (tc);
+      tcp_connection_tx_pacer_update (tc);
       break;
     default:
       rv = -1;
@@ -1033,7 +1118,7 @@ tcp_get_attribute (tcp_connection_t *tc, transport_endpt_attr_t *attr)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_CSUM_OFFLOAD;
       if (tc->cfg_flags & TCP_CFG_F_TSO)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_GSO;
-      if (tc->cfg_flags & TCP_CFG_F_RATE_SAMPLE)
+      if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
 	attr->flags |= TRANSPORT_ENDPT_ATTR_F_RATE_SAMPLING;
       break;
     case TRANSPORT_ENDPT_ATTR_CC_ALGO:
@@ -1067,7 +1152,7 @@ tcp_session_cal_goal_size (tcp_connection_t * tc)
 {
   u16 goal_size = tc->snd_mss;
 
-  goal_size = tcp_cfg.max_gso_size - tc->snd_mss % tcp_cfg.max_gso_size;
+  goal_size = tcp_cfg.max_gso_size - tcp_cfg.max_gso_size % tc->snd_mss;
   goal_size = clib_min (goal_size, tc->snd_wnd / 2);
 
   return goal_size > tc->snd_mss ? goal_size : tc->snd_mss;
@@ -1676,8 +1761,11 @@ tcp_configuration_init (void)
   tcp_cfg.default_mtu = 1500;
   tcp_cfg.initial_cwnd_multiplier = 0;
   tcp_cfg.enable_tx_pacing = 1;
+  tcp_cfg.enable_rack = 0;
   tcp_cfg.allow_tso = 0;
   tcp_cfg.csum_offload = 1;
+  tcp_cfg.enable_dsack = 1;
+  tcp_cfg.enable_byte_tracker = 0;
   tcp_cfg.cc_algo = TCP_CC_CUBIC;
   tcp_cfg.rwnd_min_update_ack = 1;
   tcp_cfg.max_gso_size = TCP_MAX_GSO_SZ;
@@ -1696,6 +1784,7 @@ tcp_configuration_init (void)
 
   /* Time constants defined as tcp tick (1us) multiples */
   tcp_cfg.syn_rcvd_time = TCP_ESTABLISH_TIME;
+  tcp_cfg.syn_sent_time = TCP_ESTABLISH_TIME;
 }
 
 static clib_error_t *

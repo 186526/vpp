@@ -43,7 +43,8 @@ format_policer_trace (u8 *s, va_list *args)
 
 #define foreach_vnet_policer_error                                                                 \
   _ (TRANSMIT, "Packets Transmitted")                                                              \
-  _ (DROP, "Packets Dropped")
+  _ (DROP, "Packets Dropped")                                                                      \
+  _ (INVALID_INDEX, "Invalid policer index")
 
 typedef enum
 {
@@ -73,6 +74,14 @@ format_policer_handoff_trace (u8 *s, va_list *args)
   return s;
 }
 #endif
+
+static_always_inline u16
+policer_l2_overhead (policer_main_t *pm, vlib_dir_t dir, u32 sw_if_index, u8 is_l2)
+{
+  u16 overhead = pm->l2_overhead_by_sw_if_index[dir][sw_if_index];
+  ASSERT ((dir != VLIB_TX || overhead == 0) && "l2_overhead must be 0 on TX path");
+  return (is_l2 || dir == VLIB_TX) ? 0 : overhead;
+}
 
 static inline uword
 policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
@@ -104,6 +113,7 @@ policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	  u32 sw_if_index0, sw_if_index1;
 	  u32 pi0 = 0, pi1 = 0;
 	  u8 act0, act1;
+	  bool pi0_valid, pi1_valid;
 
 	  /* Prefetch next iteration. */
 	  {
@@ -133,16 +143,28 @@ policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	  pi0 = pm->policer_index_by_sw_if_index[dir][sw_if_index0];
 	  pi1 = pm->policer_index_by_sw_if_index[dir][sw_if_index1];
 
-	  u16 l2_overhead0 = (is_l2) ? 0 : pm->l2_overhead_by_sw_if_index[dir][sw_if_index0];
-	  u16 l2_overhead1 = (is_l2) ? 0 : pm->l2_overhead_by_sw_if_index[dir][sw_if_index1];
+	  u16 l2_overhead0 = policer_l2_overhead (pm, dir, sw_if_index0, is_l2);
+	  u16 l2_overhead1 = policer_l2_overhead (pm, dir, sw_if_index1, is_l2);
 
-	  act0 = policer_police (vm, b0, pi0, time_in_policer_periods, POLICE_CONFORM, true,
-				 l2_overhead0);
+	  pi0_valid = policer_index_is_valid (pm, pi0);
+	  pi1_valid = policer_index_is_valid (pm, pi1);
 
-	  act1 = policer_police (vm, b1, pi1, time_in_policer_periods, POLICE_CONFORM, true,
-				 l2_overhead1);
+	  act0 = QOS_ACTION_DROP;
+	  if (PREDICT_TRUE (pi0_valid))
+	    act0 = policer_police (vm, b0, pi0, time_in_policer_periods, POLICE_CONFORM, true,
+				   l2_overhead0);
 
-	  if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
+	  act1 = QOS_ACTION_DROP;
+	  if (PREDICT_TRUE (pi1_valid))
+	    act1 = policer_police (vm, b1, pi1, time_in_policer_periods, POLICE_CONFORM, true,
+				   l2_overhead1);
+
+	  if (PREDICT_FALSE (!pi0_valid))
+	    {
+	      next0 = VNET_POLICER_NEXT_DROP;
+	      b0->error = node->errors[VNET_POLICER_ERROR_INVALID_INDEX];
+	    }
+	  else if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
 	    {
 	      next0 = VNET_POLICER_NEXT_HANDOFF;
 	      vnet_buffer (b0)->policer.index = pi0;
@@ -174,7 +196,12 @@ policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 		}
 	    }
 
-	  if (PREDICT_FALSE (act1 == QOS_ACTION_HANDOFF))
+	  if (PREDICT_FALSE (!pi1_valid))
+	    {
+	      next1 = VNET_POLICER_NEXT_DROP;
+	      b1->error = node->errors[VNET_POLICER_ERROR_INVALID_INDEX];
+	    }
+	  else if (PREDICT_FALSE (act1 == QOS_ACTION_HANDOFF))
 	    {
 	      next1 = VNET_POLICER_NEXT_HANDOFF;
 	      vnet_buffer (b1)->policer.index = pi1;
@@ -235,6 +262,7 @@ policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	  u32 sw_if_index0;
 	  u32 pi0 = 0;
 	  u8 act0;
+	  bool pi0_valid;
 
 	  bi0 = from[0];
 	  to_next[0] = bi0;
@@ -248,12 +276,21 @@ policer_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f
 	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[dir];
 	  pi0 = pm->policer_index_by_sw_if_index[dir][sw_if_index0];
 
-	  u16 l2_overhead0 = (is_l2) ? 0 : pm->l2_overhead_by_sw_if_index[dir][sw_if_index0];
+	  u16 l2_overhead0 = policer_l2_overhead (pm, dir, sw_if_index0, is_l2);
 
-	  act0 = policer_police (vm, b0, pi0, time_in_policer_periods, POLICE_CONFORM, true,
-				 l2_overhead0);
+	  pi0_valid = policer_index_is_valid (pm, pi0);
 
-	  if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
+	  act0 = QOS_ACTION_DROP;
+	  if (PREDICT_TRUE (pi0_valid))
+	    act0 = policer_police (vm, b0, pi0, time_in_policer_periods, POLICE_CONFORM, true,
+				   l2_overhead0);
+
+	  if (PREDICT_FALSE (!pi0_valid))
+	    {
+	      next0 = VNET_POLICER_NEXT_DROP;
+	      b0->error = node->errors[VNET_POLICER_ERROR_INVALID_INDEX];
+	    }
+	  else if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
 	    {
 	      next0 = VNET_POLICER_NEXT_HANDOFF;
 	      vnet_buffer (b0)->policer.index = pi0;
@@ -477,7 +514,8 @@ format_policer_classify_trace (u8 *s, va_list *args)
   _ (MISS, "Policer classify misses")                                                              \
   _ (HIT, "Policer classify hits")                                                                 \
   _ (CHAIN_HIT, "Policer classify hits after chain walk")                                          \
-  _ (DROP, "Policer classify action drop")
+  _ (DROP, "Policer classify action drop")                                                         \
+  _ (INVALID_INDEX, "Policer classify hit with invalid policer index")
 
 typedef enum
 {
@@ -493,6 +531,23 @@ static char *policer_classify_error_strings[] = {
 #undef _
 };
 
+/* A slot the feature-disable path has already cleared, and a receive
+   sw_if_index past the last configured slot, both carry no table: report
+   them as ~0 so the caller skips the table dereference. */
+static_always_inline u32
+policer_classify_table_index (policer_classify_main_t *pcm, policer_classify_table_id_t tid,
+			      u32 sw_if_index)
+{
+  u32 *table_index_by_sw_if_index;
+
+  table_index_by_sw_if_index = pcm->classify_table_index_by_sw_if_index[tid];
+
+  if (PREDICT_FALSE (sw_if_index >= vec_len (table_index_by_sw_if_index)))
+    return ~0;
+
+  return table_index_by_sw_if_index[sw_if_index];
+}
+
 static inline uword
 policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 			 policer_classify_table_id_t tid)
@@ -501,6 +556,7 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
   policer_classify_next_index_t next_index;
   policer_classify_main_t *pcm = &policer_classify_main;
   vnet_classify_main_t *vcm = pcm->vnet_classify_main;
+  policer_main_t *pm = &policer_main;
   f64 now = vlib_time_now (vm);
   u32 hits = 0;
   u32 misses = 0;
@@ -547,26 +603,34 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
       h1 = b1->data;
 
       sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
-      table_index0 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index0];
+      table_index0 = policer_classify_table_index (pcm, tid, sw_if_index0);
 
       sw_if_index1 = vnet_buffer (b1)->sw_if_index[VLIB_RX];
-      table_index1 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index1];
+      table_index1 = policer_classify_table_index (pcm, tid, sw_if_index1);
 
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
-
-      t1 = pool_elt_at_index (vcm->tables, table_index1);
-
-      vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
-
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
-
-      vnet_buffer (b1)->l2_classify.hash = vnet_classify_hash_packet (t1, (u8 *) h1);
-
-      vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
-
+      /* The table index is stored even when the slot is clear, so the
+	 second pass sees the same ~0 and takes its own skip path. */
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
 
       vnet_buffer (b1)->l2_classify.table_index = table_index1;
+
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
+
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
+
+      if (PREDICT_TRUE (table_index1 != ~0))
+	{
+	  t1 = pool_elt_at_index (vcm->tables, table_index1);
+
+	  vnet_buffer (b1)->l2_classify.hash = vnet_classify_hash_packet (t1, (u8 *) h1);
+
+	  vnet_classify_prefetch_bucket (t1, vnet_buffer (b1)->l2_classify.hash);
+	}
 
       from += 2;
       n_left_from -= 2;
@@ -586,13 +650,17 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
       h0 = b0->data;
 
       sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
-      table_index0 = pcm->classify_table_index_by_sw_if_index[tid][sw_if_index0];
-
-      t0 = pool_elt_at_index (vcm->tables, table_index0);
-      vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+      table_index0 = policer_classify_table_index (pcm, tid, sw_if_index0);
 
       vnet_buffer (b0)->l2_classify.table_index = table_index0;
-      vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+
+      if (PREDICT_TRUE (table_index0 != ~0))
+	{
+	  t0 = pool_elt_at_index (vcm->tables, table_index0);
+	  vnet_buffer (b0)->l2_classify.hash = vnet_classify_hash_packet (t0, (u8 *) h0);
+
+	  vnet_classify_prefetch_bucket (t0, vnet_buffer (b0)->l2_classify.hash);
+	}
 
       from++;
       n_left_from--;
@@ -673,12 +741,20 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
 
 	      if (e0)
 		{
-		  act0 = policer_police (vm, b0, e0->next_index, time_in_policer_periods,
-					 e0->opaque_index, false, 0);
-		  if (PREDICT_FALSE (act0 == QOS_ACTION_DROP))
+		  if (PREDICT_FALSE (!policer_index_is_valid (pm, e0->next_index)))
 		    {
 		      next0 = POLICER_CLASSIFY_NEXT_INDEX_DROP;
-		      b0->error = node->errors[POLICER_CLASSIFY_ERROR_DROP];
+		      b0->error = node->errors[POLICER_CLASSIFY_ERROR_INVALID_INDEX];
+		    }
+		  else
+		    {
+		      act0 = policer_police (vm, b0, e0->next_index, time_in_policer_periods,
+					     e0->opaque_index, false, 0);
+		      if (PREDICT_FALSE (act0 == QOS_ACTION_DROP))
+			{
+			  next0 = POLICER_CLASSIFY_NEXT_INDEX_DROP;
+			  b0->error = node->errors[POLICER_CLASSIFY_ERROR_DROP];
+			}
 		    }
 		  hits++;
 		}
@@ -702,12 +778,21 @@ policer_classify_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_
 		      e0 = vnet_classify_find_entry (t0, (u8 *) h0, hash0, now);
 		      if (e0)
 			{
-			  act0 = policer_police (vm, b0, e0->next_index, time_in_policer_periods,
-						 e0->opaque_index, false, 0);
-			  if (PREDICT_FALSE (act0 == QOS_ACTION_DROP))
+			  if (PREDICT_FALSE (!policer_index_is_valid (pm, e0->next_index)))
 			    {
 			      next0 = POLICER_CLASSIFY_NEXT_INDEX_DROP;
-			      b0->error = node->errors[POLICER_CLASSIFY_ERROR_DROP];
+			      b0->error = node->errors[POLICER_CLASSIFY_ERROR_INVALID_INDEX];
+			    }
+			  else
+			    {
+			      act0 =
+				policer_police (vm, b0, e0->next_index, time_in_policer_periods,
+						e0->opaque_index, false, 0);
+			      if (PREDICT_FALSE (act0 == QOS_ACTION_DROP))
+				{
+				  next0 = POLICER_CLASSIFY_NEXT_INDEX_DROP;
+				  b0->error = node->errors[POLICER_CLASSIFY_ERROR_DROP];
+				}
 			    }
 			  hits++;
 			  chain_hits++;

@@ -27,6 +27,7 @@
 #include <vnet/fib/fib_test.h>
 #include <vnet/fib/fib_path_list.h>
 #include <vnet/fib/fib_entry_src.h>
+#include <vnet/fib/fib_entry_delegate.h>
 #include <vnet/fib/fib_walk.h>
 #include <vnet/fib/fib_node_list.h>
 #include <vnet/fib/fib_urpf_list.h>
@@ -834,6 +835,176 @@ fib_test_multipath_v4 (const test_main_t *tm, const u32 fib_index,
 }
 
 static int
+fib_test_api_special_flags (u32 fib_index, const fib_prefix_t *prefix,
+                            fib_source_t source)
+{
+    const struct {
+        fib_entry_flag_t flags;
+        dpo_type_t type;
+    } special[] = {
+        { FIB_ENTRY_FLAG_DROP, DPO_DROP },
+        { FIB_ENTRY_FLAG_LOCAL, DPO_RECEIVE },
+        { FIB_ENTRY_FLAG_EXCLUSIVE, DPO_PUNT },
+        { FIB_ENTRY_FLAG_DROP | FIB_ENTRY_FLAG_EXCLUSIVE, DPO_DROP },
+        { FIB_ENTRY_FLAG_LOCAL | FIB_ENTRY_FLAG_EXCLUSIVE, DPO_RECEIVE },
+    };
+    const dpo_id_t *dpo;
+    fib_entry_src_t *entry_source;
+    fib_node_index_t fei;
+    u32 flag, metadata;
+    int res = 0;
+
+    for (flag = 0; flag < ARRAY_LEN(special); flag++)
+    {
+        for (metadata = 0; metadata < 2; metadata++)
+        {
+            fei = fib_table_entry_special_dpo_add(
+                fib_index, prefix, source,
+                special[flag].flags | (metadata ? FIB_ENTRY_FLAG_ATTACHED : 0),
+                punt_dpo_get(DPO_PROTO_IP4));
+            entry_source = fib_entry_src_find(fib_entry_get(fei), source);
+            FIB_TEST(NULL != entry_source, "special API behaviour source present");
+            FIB_TEST(1 == fib_path_list_get_n_paths(entry_source->fes_pl),
+                     "special API behaviour source has exactly one path");
+            dpo = fib_entry_contribute_ip_forwarding(fei);
+            FIB_TEST(1 == load_balance_get(dpo->dpoi_index)->lb_n_buckets,
+                     "special API behaviour source has exactly one bucket");
+            dpo = load_balance_get_bucket(dpo->dpoi_index, 0);
+            FIB_TEST(special[flag].type == dpo->dpoi_type,
+                     "special API behaviour preserves forwarding with metadata");
+            fib_table_entry_special_remove(fib_index, prefix, source);
+            FIB_TEST(!fib_entry_is_sourced(fei, source), "special source removed");
+        }
+    }
+    return res;
+}
+
+static int
+fib_test_api_source_flags (const test_main_t *tm, u32 fib_index)
+{
+    static fib_source_t source = FIB_SOURCE_INVALID;
+    const u32 path_list_pool_size = fib_path_list_pool_size();
+    const u32 path_list_db_size = fib_path_list_db_size();
+    const u32 entry_pool_size = fib_entry_pool_size();
+    const fib_entry_flag_t metadata_flags[] = {
+        FIB_ENTRY_FLAG_ATTACHED,
+        FIB_ENTRY_FLAG_CONNECTED | FIB_ENTRY_FLAG_ATTACHED,
+        FIB_ENTRY_FLAG_NO_ATTACHED_EXPORT,
+        FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT,
+        FIB_ENTRY_FLAG_COVERED_INHERIT,
+    };
+    const fib_prefix_t prefix = {
+        .fp_len = 32,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr.ip4.as_u32 = clib_host_to_net_u32(0xc6336410),
+    };
+    fib_route_path_t paths[3] = {};
+    fib_test_lb_bucket_t buckets[3] = {};
+    fib_route_path_t *rpaths = NULL;
+    fib_entry_src_t *entry_source;
+    fib_node_index_t fei, api_path_list;
+    u32 path, flag;
+    int res = 0;
+
+    if (FIB_SOURCE_INVALID == source)
+        source = fib_source_allocate("test-api-flags", FIB_SOURCE_PRIORITY_HI,
+                                     FIB_SOURCE_BH_API);
+
+    for (path = 0; path < ARRAY_LEN(paths); path++)
+    {
+        paths[path].frp_proto = DPO_PROTO_IP4;
+        paths[path].frp_addr.ip4.as_u32 = clib_host_to_net_u32(0xc6336401 + path);
+        paths[path].frp_sw_if_index = tm->hw[path]->sw_if_index;
+        paths[path].frp_fib_index = ~0;
+        paths[path].frp_weight = 1;
+        buckets[path].type = FT_LB_ADJ;
+        buckets[path].adj.adj = adj_nbr_add_or_lock(FIB_PROTOCOL_IP4,
+                                                  VNET_LINK_IP4,
+                                                  &paths[path].frp_addr,
+                                                  paths[path].frp_sw_if_index);
+    }
+
+    vec_add1(rpaths, paths[0]);
+    fei = fib_table_entry_path_add2(fib_index, &prefix, FIB_SOURCE_API,
+                                    FIB_ENTRY_FLAG_NONE, rpaths);
+    entry_source = fib_entry_src_find(fib_entry_get(fei), FIB_SOURCE_API);
+    FIB_TEST(NULL != entry_source, "original API source present");
+    api_path_list = entry_source->fes_pl;
+    FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1, &buckets[0]),
+             "original API path forwards via its adjacency");
+
+    for (flag = 0; flag < ARRAY_LEN(metadata_flags); flag++)
+    {
+        rpaths[0] = paths[1];
+        fib_table_entry_path_add2(fib_index, &prefix, source,
+                                  metadata_flags[flag], rpaths);
+        entry_source = fib_entry_src_find(fib_entry_get(fei), source);
+        FIB_TEST(NULL != entry_source, "flagged API behaviour source present");
+        FIB_TEST(metadata_flags[flag] == entry_source->fes_entry_flags,
+                 "route metadata retained");
+        FIB_TEST(1 == fib_path_list_get_n_paths(entry_source->fes_pl),
+                 "flagged new source has exactly one real path");
+        FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                          1, &buckets[1]),
+                 "flagged new source forwards without a synthetic drop");
+
+        rpaths[0] = paths[2];
+        fib_table_entry_path_add2(fib_index, &prefix, source,
+                                  metadata_flags[flag], rpaths);
+        entry_source = fib_entry_src_find(fib_entry_get(fei), source);
+        FIB_TEST(2 == fib_path_list_get_n_paths(entry_source->fes_pl),
+                 "second real path produces exactly two paths");
+        FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                          2, &buckets[1], &buckets[2]),
+                 "both real paths forward without a synthetic drop");
+
+        rpaths[0] = paths[1];
+        fib_table_entry_path_remove2(fib_index, &prefix, source, rpaths);
+        entry_source = fib_entry_src_find(fib_entry_get(fei), source);
+        FIB_TEST(NULL != entry_source, "source remains with its second path");
+        FIB_TEST(1 == fib_path_list_get_n_paths(entry_source->fes_pl),
+                 "removing first path leaves exactly one path");
+        FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                          1, &buckets[2]),
+                 "remaining real path forwards");
+
+        rpaths[0] = paths[2];
+        fib_table_entry_path_remove2(fib_index, &prefix, source, rpaths);
+        FIB_TEST(!fib_entry_is_sourced(fei, source),
+                 "removing last real path removes flagged source");
+        FIB_TEST(fei == fib_table_lookup_exact_match(fib_index, &prefix),
+                 "original API prefix remains");
+        entry_source = fib_entry_src_find(fib_entry_get(fei), FIB_SOURCE_API);
+        FIB_TEST(NULL != entry_source, "original API source remains");
+        FIB_TEST(api_path_list == entry_source->fes_pl,
+                 "original API path list remains intact");
+        FIB_TEST(FIB_ENTRY_FLAG_NONE == entry_source->fes_entry_flags,
+                 "original API metadata remains intact");
+        FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                          1, &buckets[0]),
+                 "removing flagged source reveals original API forwarding");
+    }
+
+    FIB_TEST(0 == fib_test_api_special_flags(fib_index, &prefix, source),
+             "API special flags preserve their forwarding");
+    FIB_TEST(!fib_test_validate_entry(fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1, &buckets[0]),
+             "removing special source reveals original API forwarding");
+    fib_table_entry_delete(fib_index, &prefix, FIB_SOURCE_API);
+    FIB_TEST(FIB_NODE_INDEX_INVALID ==
+             fib_table_lookup_exact_match(fib_index, &prefix), "prefix removed");
+    vec_free(rpaths);
+    for (path = 0; path < ARRAY_LEN(paths); path++)
+        adj_unlock(buckets[path].adj.adj);
+
+    FIB_TEST(path_list_db_size == fib_path_list_db_size(), "no leaked path list DB entries");
+    FIB_TEST(path_list_pool_size == fib_path_list_pool_size(), "no leaked path lists");
+    FIB_TEST(entry_pool_size == fib_entry_pool_size(), "no leaked FIB entries");
+    return res;
+}
+
+static int
 fib_test_v4 (void)
 {
     /*
@@ -946,6 +1117,8 @@ fib_test_v4 (void)
              fib_path_list_pool_size());
     FIB_TEST((ENBR == fib_entry_pool_size()), "entry pool size is %d",
              fib_entry_pool_size());
+    FIB_TEST(0 == fib_test_api_source_flags(tm, fib_index),
+             "API source metadata and paths");
 
     /*
      * add interface routes.
@@ -4436,6 +4609,13 @@ fib_test_v4 (void)
     return (res);
 }
 
+static void
+fib_test_capture_cli_output (uword arg, u8 *buffer, uword buffer_bytes)
+{
+    u8 **output = (u8 **) arg;
+    vec_add(*output, buffer, buffer_bytes);
+}
+
 static int
 fib_test_v6 (void)
 {
@@ -5158,7 +5338,24 @@ fib_test_v6 (void)
      * not remove interfaces through which routes resolve, but
      * such things can happen. ALL affected routes will drop.
      */
+    u32 deleted_sw_if_index = tm->hw[0]->sw_if_index;
     vnet_delete_hw_interface(vnet_get_main(), tm->hw_if_indicies[0]);
+
+    fei = fib_table_lookup_exact_match(fib_index, &local_pfx);
+    FIB_TEST(FIB_NODE_INDEX_INVALID != fei, "attached route retained after interface deletion");
+    unformat_input_t show_input;
+    u8 *show_output = NULL;
+    unformat_init_vector(&show_input, format(NULL, "show fib entry %u", fei));
+    int show_rc = vlib_cli_input(vlib_get_main(), &show_input,
+                                 fib_test_capture_cli_output, (uword) &show_output);
+    unformat_free(&show_input);
+    vec_terminate_c_string(show_output);
+    u8 *expected = format(NULL, "if_index:%d\n%c", deleted_sw_if_index, 0);
+    int has_interface = strstr((char *) show_output, (char *) expected) != NULL;
+    vec_free(expected);
+    vec_free(show_output);
+    FIB_TEST(show_rc == 0 && has_interface,
+             "dropped attached path reports interface index %u", deleted_sw_if_index);
 
     fei = fib_table_lookup_exact_match(fib_index, &pfx_2001_b_s_64);
     FIB_TEST(load_balance_is_drop(fib_entry_contribute_ip_forwarding(fei)),
@@ -5332,6 +5529,8 @@ fib_test_v6 (void)
 static int
 fib_test_ae (void)
 {
+    const u32 path_list_pool_size = fib_path_list_pool_size();
+    const u32 entry_pool_size = fib_entry_pool_size();
     const dpo_id_t *dpo, *dpo_drop;
     const u32 fib_index = 0;
     fib_node_index_t dfrt, fei;
@@ -5472,28 +5671,66 @@ fib_test_ae (void)
     FIB_TEST((fei == dfrt), "default route removed");
 
     /*
-     * Add an attached route in the import FIB
+     * The recursive path resolves through the import table's default drop.
+     * Incrementally add the only resolving interface using the same source.
      */
+    const ip46_address_t unresolved_nh = {
+        .ip4.as_u32 = clib_host_to_net_u32(0xc0000201),
+    };
+    fib_node_index_t import_fei;
+
     local_pfx.fp_len = 24;
-    fib_table_entry_update_one_path(import_fib_index1,
-                                    &local_pfx,
-                                    FIB_SOURCE_API,
-                                    FIB_ENTRY_FLAG_NONE,
-                                    DPO_PROTO_IP4,
-                                    NULL,
-                                    tm->hw[0]->sw_if_index,
-                                    ~0, // invalid fib index
-                                    1,
-                                    NULL,
-                                    FIB_ROUTE_PATH_FLAG_NONE);
+    import_fei = fib_table_entry_update_one_path(import_fib_index1,
+                                                &local_pfx,
+                                                FIB_SOURCE_API,
+                                                FIB_ENTRY_FLAG_NONE,
+                                                DPO_PROTO_IP4,
+                                                &unresolved_nh,
+                                                ~0,
+                                                import_fib_index1,
+                                                1,
+                                                NULL,
+                                                FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST(!(FIB_ENTRY_FLAG_IMPORT & fib_entry_get_flags(import_fei)),
+             "recursive route does not import");
+    FIB_TEST((~0 == fib_entry_get_resolving_interface(import_fei)),
+             "recursive route has no resolving interface");
+    FIB_TEST((NULL == fib_entry_delegate_find(fib_entry_get(import_fei),
+                                            FIB_ENTRY_DELEGATE_ATTACHED_IMPORT)),
+             "recursive route has no import delegate");
+    local_pfx.fp_len = 32;
     fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
-    FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "attached export created");
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "recursive route has no local import");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_1_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "recursive route has no ADJ import");
+
+    local_pfx.fp_len = 24;
+    fei = fib_table_entry_path_add(import_fib_index1,
+                                  &local_pfx,
+                                  FIB_SOURCE_API,
+                                  FIB_ENTRY_FLAG_NONE,
+                                  DPO_PROTO_IP4,
+                                  NULL,
+                                  tm->hw[0]->sw_if_index,
+                                  ~0,
+                                  1,
+                                  NULL,
+                                  FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST((fei == import_fei), "incremental add retains the entry");
+    FIB_TEST((FIB_ENTRY_FLAG_IMPORT & fib_entry_get_flags(import_fei)),
+             "incremental add sets import flags");
+    FIB_TEST((tm->hw[0]->sw_if_index == fib_entry_get_resolving_interface(import_fei)),
+             "incremental add resolves through the export interface");
+    FIB_TEST((NULL != fib_entry_delegate_find(fib_entry_get(import_fei),
+                                            FIB_ENTRY_DELEGATE_ATTACHED_IMPORT)),
+             "incremental add creates import delegate");
 
     /*
      * check for the presence of the adj-fibs in the import table
      */
     fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_1_s_32);
     FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "ADJ-fib1 imported");
+    FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "ADJ-fib1 has AE source");
     FIB_TEST((ai == fib_entry_get_adj(fei)),
              "adj-fib1 Import uses same adj as export");
 
@@ -5503,6 +5740,321 @@ fib_test_ae (void)
     local_pfx.fp_len = 32;
     fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
     FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "local imported");
+    FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "local has AE source");
+
+    {
+        fib_node_index_t local_fei = fib_table_lookup_exact_match(fib_index, &local_pfx);
+        const u32 local_locks = fib_entry_get(local_fei)->fe_node.fn_locks;
+        const u32 local_entries = fib_entry_pool_size();
+        const u32 local_path_lists = fib_path_list_pool_size();
+        const dpo_id_t *local_bucket, *import_bucket;
+        fib_entry_src_t *local_src;
+        dpo_id_t interposer = DPO_INVALID;
+        fib_mpls_label_t *labels = NULL, label = {
+            .fml_value = 99,
+        };
+
+        vec_add1(labels, label);
+        mpls_label_dpo_create(labels, MPLS_EOS, DPO_PROTO_IP4,
+                              MPLS_LABEL_DPO_FLAG_NONE,
+                              punt_dpo_get(DPO_PROTO_MPLS), &interposer);
+
+        for (u32 cycle = 0; cycle < 2; cycle++)
+        {
+            fib_table_entry_special_dpo_add(fib_index, &local_pfx,
+                                            FIB_SOURCE_SPECIAL,
+                                            FIB_ENTRY_FLAG_INTERPOSE, &interposer);
+            FIB_TEST((FIB_SOURCE_SPECIAL == fib_entry_get(local_fei)->fe_srcs[0].fes_src),
+                     "local interposer wins cycle %u", cycle);
+            local_src = fib_entry_src_find(fib_entry_get(local_fei), FIB_SOURCE_INTERFACE);
+            FIB_TEST((local_src && (local_src->fes_flags & FIB_ENTRY_SRC_FLAG_CONTRIBUTING)),
+                     "local interface contributes under interposer cycle %u", cycle);
+            fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+            FIB_TEST((FIB_NODE_INDEX_INVALID != fei),
+                     "interposed local imported cycle %u", cycle);
+            FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE),
+                     "interposed local has AE source cycle %u", cycle);
+            dpo = fib_entry_contribute_ip_forwarding(local_fei);
+            local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+            FIB_TEST((mpls_label_dpo_get_type(MPLS_LABEL_DPO_FLAG_NONE) == local_bucket->dpoi_type),
+                     "local forwards through label interposer cycle %u", cycle);
+            FIB_TEST((DPO_RECEIVE == mpls_label_dpo_get(local_bucket->dpoi_index)->mld_dpo.dpoi_type),
+                     "local interposer retains receive forwarding cycle %u", cycle);
+            dpo = fib_entry_contribute_ip_forwarding(fei);
+            import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+            FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                     "import uses installed interposed forwarding cycle %u", cycle);
+            FIB_TEST((local_locks + 1 == fib_entry_get(local_fei)->fe_node.fn_locks),
+                     "interposed local has one additional source lock cycle %u", cycle);
+
+            const u32 interposed_path_lists = fib_path_list_pool_size();
+            u32 api_path_lists = 0;
+            const char *transitions[] = {
+                "losing source add", "recalculate", "backwalk", "losing source remove",
+            };
+
+            for (u32 transition = 0; transition < ARRAY_LEN(transitions); transition++)
+            {
+                switch (transition)
+                {
+                case 0:
+                    fib_table_entry_special_add(fib_index, &local_pfx,
+                                                FIB_SOURCE_API, FIB_ENTRY_FLAG_DROP);
+                    api_path_lists = fib_path_list_pool_size();
+                    break;
+                case 1:
+                    fib_entry_recalculate_forwarding(local_fei);
+                    break;
+                case 2:
+                {
+                    fib_node_ptr_t node = {
+                        .fnp_type = FIB_NODE_TYPE_ENTRY,
+                        .fnp_index = local_fei,
+                    };
+                    fib_node_back_walk_ctx_t ctx = {
+                        .fnbw_reason = FIB_NODE_BW_REASON_FLAG_EVALUATE,
+                    };
+                    fib_node_back_walk_one(&node, &ctx);
+                    break;
+                }
+                case 3:
+                    fib_table_entry_special_remove(fib_index, &local_pfx, FIB_SOURCE_API);
+                    break;
+                }
+
+                FIB_TEST((FIB_SOURCE_SPECIAL == fib_entry_get_best_source(local_fei)),
+                         "interposer wins after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST((FIB_ENTRY_FLAG_INTERPOSE == fib_entry_get_flags(local_fei)),
+                         "interposer flags after %s cycle %u", transitions[transition], cycle);
+                local_src = fib_entry_src_find(fib_entry_get(local_fei), FIB_SOURCE_INTERFACE);
+                FIB_TEST((local_src && (local_src->fes_flags & FIB_ENTRY_SRC_FLAG_CONTRIBUTING)),
+                         "interface contributes after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST((fib_entry_is_sourced(local_fei, FIB_SOURCE_API) == (transition < 3)),
+                         "losing source presence after %s cycle %u", transitions[transition], cycle);
+                if (transition < 3)
+                {
+                    local_src = fib_entry_src_find(fib_entry_get(local_fei), FIB_SOURCE_API);
+                    FIB_TEST((FIB_ENTRY_FLAG_DROP == local_src->fes_entry_flags &&
+                              !(local_src->fes_flags & FIB_ENTRY_SRC_FLAG_CONTRIBUTING)),
+                             "drop source loses after %s cycle %u", transitions[transition], cycle);
+                }
+                fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+                FIB_TEST((FIB_NODE_INDEX_INVALID != fei),
+                         "local remains imported after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE),
+                         "local has AE after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST((FIB_ENTRY_FLAG_EXCLUSIVE == fib_entry_get_flags(fei)),
+                         "AE preserves installed forwarding flags after %s cycle %u",
+                         transitions[transition], cycle);
+                dpo = fib_entry_contribute_ip_forwarding(local_fei);
+                local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+                FIB_TEST((mpls_label_dpo_get_type(MPLS_LABEL_DPO_FLAG_NONE) == local_bucket->dpoi_type),
+                         "local label after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST((DPO_RECEIVE == mpls_label_dpo_get(local_bucket->dpoi_index)->mld_dpo.dpoi_type),
+                         "local receives after %s cycle %u", transitions[transition], cycle);
+                dpo = fib_entry_contribute_ip_forwarding(fei);
+                import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+                FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                         "import matches installed forwarding after %s cycle %u",
+                         transitions[transition], cycle);
+                FIB_TEST((local_locks + 1 + (transition < 3) ==
+                          fib_entry_get(local_fei)->fe_node.fn_locks),
+                         "local locks balanced after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST((local_entries == fib_entry_pool_size()),
+                         "entry pool balanced after %s cycle %u", transitions[transition], cycle);
+                FIB_TEST(((transition < 3 ? api_path_lists : interposed_path_lists) ==
+                          fib_path_list_pool_size()),
+                         "path lists balanced after %s cycle %u", transitions[transition], cycle);
+            }
+
+            fib_table_entry_special_remove(fib_index, &local_pfx, FIB_SOURCE_SPECIAL);
+            FIB_TEST((FIB_SOURCE_INTERFACE == fib_entry_get(local_fei)->fe_srcs[0].fes_src),
+                     "local interface wins after interposer removal cycle %u", cycle);
+            fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+            FIB_TEST((FIB_NODE_INDEX_INVALID != fei),
+                     "local import restored after interposer removal cycle %u", cycle);
+            FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE),
+                     "restored local has AE source cycle %u", cycle);
+            dpo = fib_entry_contribute_ip_forwarding(local_fei);
+            local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+            FIB_TEST((DPO_RECEIVE == local_bucket->dpoi_type),
+                     "local receive restored cycle %u", cycle);
+            dpo = fib_entry_contribute_ip_forwarding(fei);
+            import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+            FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                     "import uses restored receive forwarding cycle %u", cycle);
+            FIB_TEST((local_locks == fib_entry_get(local_fei)->fe_node.fn_locks),
+                     "local import locks balanced cycle %u", cycle);
+            FIB_TEST((local_entries == fib_entry_pool_size()),
+                     "interposer leaves no FIB entries cycle %u", cycle);
+            FIB_TEST((local_path_lists == fib_path_list_pool_size()),
+                     "interposer leaves no path lists cycle %u", cycle);
+        }
+        fib_prefix_t first_local_pfx = local_pfx;
+        first_local_pfx.fp_addr.ip4.as_u32 = clib_host_to_net_u32(0x0a0a0a14);
+        fib_node_index_t first_local_fei =
+            fib_table_entry_special_dpo_add(fib_index, &first_local_pfx,
+                                            FIB_SOURCE_SPECIAL, FIB_ENTRY_FLAG_INTERPOSE,
+                                            &interposer);
+        FIB_TEST(!fib_entry_is_sourced(first_local_fei, FIB_SOURCE_INTERFACE),
+                 "first-export host initially has no interface source");
+        FIB_TEST((FIB_NODE_INDEX_INVALID ==
+                  fib_table_lookup_exact_match(import_fib_index1, &first_local_pfx)),
+                 "interposer without interface has no local export");
+        fib_entry_t *entry_pool = fib_entry_get(first_local_fei) - first_local_fei;
+        const u32 filler_limit = pool_free_elts(entry_pool);
+        fib_prefix_t filler_pfx = {
+            .fp_proto = FIB_PROTOCOL_IP4,
+            .fp_len = 32,
+        };
+        FIB_TEST((filler_limit < (1 << 12)), "first-export filler count is bounded");
+        FIB_TEST(((uword) filler_limit * sizeof(*entry_pool) <= (1 << 20)),
+                 "first-export filler entry storage is bounded");
+        for (u32 filler = 0; filler < filler_limit; filler++)
+        {
+            filler_pfx.fp_addr.ip4.as_u32 = clib_host_to_net_u32(0xc6120000 + filler);
+            FIB_TEST((FIB_NODE_INDEX_INVALID == fib_table_lookup_exact_match(fib_index, &filler_pfx)),
+                     "first-export filler prefix is unused");
+            fib_table_entry_special_add(fib_index, &filler_pfx, FIB_SOURCE_API, FIB_ENTRY_FLAG_DROP);
+        }
+        entry_pool = fib_entry_get(first_local_fei) - first_local_fei;
+        FIB_TEST((0 == vec_len(pool_header(entry_pool)->free_indices)),
+                 "first export has no reusable entry slots");
+        FIB_TEST(pool_get_will_expand(entry_pool), "first export must grow the entry pool");
+        const u32 old_pool_length = vec_len(entry_pool);
+        const uword old_local_address = pointer_to_uword(fib_entry_get(first_local_fei));
+        fib_table_entry_update_one_path(fib_index, &first_local_pfx, FIB_SOURCE_INTERFACE,
+                                        FIB_ENTRY_FLAG_CONNECTED | FIB_ENTRY_FLAG_LOCAL,
+                                        DPO_PROTO_IP4, NULL, tm->hw[0]->sw_if_index,
+                                        ~0, 1, NULL, FIB_ROUTE_PATH_FLAG_NONE);
+        entry_pool = fib_entry_get(first_local_fei) - first_local_fei;
+        fformat(stderr, "first-export entry pool: length %u -> %u, moved %u\n",
+                old_pool_length, vec_len(entry_pool),
+                old_local_address != pointer_to_uword(fib_entry_get(first_local_fei)));
+        FIB_TEST((old_pool_length < vec_len(entry_pool)), "first local export grows the entry pool");
+        FIB_TEST((FIB_SOURCE_SPECIAL == fib_entry_get_best_source(first_local_fei)),
+                 "existing interposer still wins after first interface source");
+        local_src = fib_entry_src_find(fib_entry_get(first_local_fei), FIB_SOURCE_INTERFACE);
+        FIB_TEST((local_src && (local_src->fes_flags & FIB_ENTRY_SRC_FLAG_CONTRIBUTING)),
+                 "first interface source contributes under existing interposer");
+        fei = fib_table_lookup_exact_match(import_fib_index1, &first_local_pfx);
+        FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "first interface source creates AE after pool growth");
+        FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "first export has AE source");
+        dpo = fib_entry_contribute_ip_forwarding(first_local_fei);
+        local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((mpls_label_dpo_get_type(MPLS_LABEL_DPO_FLAG_NONE) == local_bucket->dpoi_type),
+                 "first local forwards through interposer");
+        FIB_TEST((DPO_RECEIVE == mpls_label_dpo_get(local_bucket->dpoi_index)->mld_dpo.dpoi_type),
+                 "first local interposer retains receive forwarding");
+        dpo = fib_entry_contribute_ip_forwarding(fei);
+        import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                 "first export retains installed forwarding after pool growth");
+        for (u32 filler = 0; filler < filler_limit; filler++)
+        {
+            filler_pfx.fp_addr.ip4.as_u32 = clib_host_to_net_u32(0xc6120000 + filler);
+            fib_table_entry_special_remove(fib_index, &filler_pfx, FIB_SOURCE_API);
+        }
+        fib_table_entry_delete(fib_index, &first_local_pfx, FIB_SOURCE_INTERFACE);
+        FIB_TEST((FIB_NODE_INDEX_INVALID ==
+                  fib_table_lookup_exact_match(import_fib_index1, &first_local_pfx)),
+                 "first interface withdrawal removes first export");
+        fib_table_entry_special_remove(fib_index, &first_local_pfx, FIB_SOURCE_SPECIAL);
+        FIB_TEST((local_locks == fib_entry_get(local_fei)->fe_node.fn_locks),
+                 "first-export fixture preserves original local locks");
+        FIB_TEST((local_entries == fib_entry_pool_size()), "first-export entry pool balanced");
+        FIB_TEST((local_path_lists == fib_path_list_pool_size()), "first-export path lists balanced");
+        dpo_reset(&interposer);
+        vec_free(labels);
+
+        fib_table_entry_delete(fib_index, &local_pfx, FIB_SOURCE_INTERFACE);
+        FIB_TEST((FIB_NODE_INDEX_INVALID == fib_table_lookup_exact_match(fib_index, &local_pfx)),
+                 "local source withdrawn after interposer cycles");
+        FIB_TEST((FIB_NODE_INDEX_INVALID == fib_table_lookup_exact_match(import_fib_index1, &local_pfx)),
+                 "local AE withdrawn after interposer cycles");
+        FIB_TEST((local_entries - 2 == fib_entry_pool_size()),
+                 "local withdrawal releases original and imported entries");
+        FIB_TEST((FIB_ENTRY_FLAG_IMPORT & fib_entry_get_flags(import_fei)),
+                 "attached importer survives local withdrawal");
+        local_pfx.fp_len = 24;
+        fei = fib_table_lookup_exact_match(fib_index, &local_pfx);
+        FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "connected cover survives local withdrawal");
+        FIB_TEST((FIB_ENTRY_FLAG_ATTACHED & fib_entry_get_flags(fei)),
+                 "connected cover remains attached");
+        local_pfx.fp_len = 32;
+        local_fei = fib_table_entry_update_one_path(fib_index, &local_pfx,
+                                                    FIB_SOURCE_INTERFACE,
+                                                    FIB_ENTRY_FLAG_CONNECTED | FIB_ENTRY_FLAG_LOCAL,
+                                                    DPO_PROTO_IP4, NULL,
+                                                    tm->hw[0]->sw_if_index, ~0, 1, NULL,
+                                                    FIB_ROUTE_PATH_FLAG_NONE);
+        fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+        FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "local import restored after source re-add");
+        FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "re-added local has AE source");
+        dpo = fib_entry_contribute_ip_forwarding(local_fei);
+        local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((DPO_RECEIVE == local_bucket->dpoi_type), "re-added local receives");
+        dpo = fib_entry_contribute_ip_forwarding(fei);
+        import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)), "re-added local forwarding imported");
+        FIB_TEST((local_locks == fib_entry_get(local_fei)->fe_node.fn_locks),
+                 "re-added local locks restored");
+        FIB_TEST((local_entries == fib_entry_pool_size()), "local re-add restores FIB entry count");
+        FIB_TEST((local_path_lists == fib_path_list_pool_size()), "local re-add restores path list count");
+
+        const u32 cover_import_fib = fib_table_find_or_create_and_lock(FIB_PROTOCOL_IP4,
+                                                                       12, FIB_SOURCE_CLI);
+        fib_prefix_t cover_pfx = local_pfx;
+        cover_pfx.fp_len = 25;
+        fib_table_entry_update_one_path(cover_import_fib, &cover_pfx, FIB_SOURCE_API,
+                                        FIB_ENTRY_FLAG_NONE, DPO_PROTO_IP4, NULL,
+                                        tm->hw[0]->sw_if_index, ~0, 1, NULL,
+                                        FIB_ROUTE_PATH_FLAG_NONE);
+        FIB_TEST((FIB_NODE_INDEX_INVALID == fib_table_lookup_exact_match(cover_import_fib,
+                                                                       &local_pfx)),
+                 "more specific importer waits for exact export cover");
+        fib_node_index_t cover_fei = fib_table_entry_update_one_path(fib_index, &cover_pfx,
+                                                                    FIB_SOURCE_INTERFACE,
+                                                                    FIB_ENTRY_FLAG_CONNECTED |
+                                                                    FIB_ENTRY_FLAG_ATTACHED,
+                                                                    DPO_PROTO_IP4, NULL,
+                                                                    tm->hw[0]->sw_if_index,
+                                                                    ~0, 1, NULL,
+                                                                    FIB_ROUTE_PATH_FLAG_NONE);
+        local_src = fib_entry_src_find(fib_entry_get(local_fei), FIB_SOURCE_INTERFACE);
+        FIB_TEST((cover_fei == local_src->u.interface.fesi_cover),
+                 "local tracks more specific export cover");
+        fei = fib_table_lookup_exact_match(cover_import_fib, &local_pfx);
+        FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "cover transition creates first local export");
+        FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "new cover import has AE source");
+        dpo = fib_entry_contribute_ip_forwarding(local_fei);
+        local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((DPO_RECEIVE == local_bucket->dpoi_type), "cover transition preserves receive");
+        dpo = fib_entry_contribute_ip_forwarding(fei);
+        import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                 "first cover export uses installed forwarding");
+        fib_table_entry_delete(fib_index, &cover_pfx, FIB_SOURCE_INTERFACE);
+        FIB_TEST((FIB_NODE_INDEX_INVALID == fib_table_lookup_exact_match(cover_import_fib,
+                                                                       &local_pfx)),
+                 "removed export cover withdraws first local import");
+        fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+        FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "original cover local import restored");
+        FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "original cover restores AE source");
+        dpo = fib_entry_contribute_ip_forwarding(local_fei);
+        local_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        dpo = fib_entry_contribute_ip_forwarding(fei);
+        import_bucket = load_balance_get_bucket(dpo->dpoi_index, 0);
+        FIB_TEST((0 == dpo_cmp(local_bucket, import_bucket)),
+                 "original cover restores installed forwarding");
+        fib_table_entry_delete(cover_import_fib, &cover_pfx, FIB_SOURCE_API);
+        fib_table_unlock(cover_import_fib, FIB_PROTOCOL_IP4, FIB_SOURCE_CLI);
+        FIB_TEST((local_locks == fib_entry_get(local_fei)->fe_node.fn_locks),
+                 "cover transition locks balanced");
+        FIB_TEST((local_entries == fib_entry_pool_size()), "cover transition entry pool balanced");
+        FIB_TEST((local_path_lists == fib_path_list_pool_size()),
+                 "cover transition path lists balanced");
+    }
 
     /*
      * Add another adj-fin in the export table. Expect this
@@ -5534,11 +6086,85 @@ fib_test_ae (void)
 
     fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_2_s_32);
     FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "ADJ-fib2 imported");
+    FIB_TEST(fib_entry_is_sourced(fei, FIB_SOURCE_AE), "later ADJ-fib2 has AE source");
     FIB_TEST((ai == fib_entry_get_adj(fei)),
              "Import uses same adj as export");
     FIB_TEST((FIB_ENTRY_FLAG_ATTACHED & fib_entry_get_flags(fei)),
              "ADJ-fib2 imported flags %d",
              fib_entry_get_flags(fei));
+
+    fib_entry_lock(import_fei);
+    local_pfx.fp_len = 24;
+    fib_table_entry_delete(import_fib_index1, &local_pfx, FIB_SOURCE_API);
+    fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "incremental importer removed");
+    FIB_TEST((NULL == fib_entry_delegate_find(fib_entry_get(import_fei),
+                                            FIB_ENTRY_DELEGATE_ATTACHED_IMPORT)),
+             "deleting incremental importer removes delegate");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_1_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "deleting importer removes ADJ-fib1");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_2_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "deleting importer removes ADJ-fib2");
+    local_pfx.fp_len = 32;
+    fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "deleting importer removes local");
+    fib_entry_unlock(import_fei);
+
+    local_pfx.fp_len = 24;
+    import_fei = fib_table_entry_update_one_path(import_fib_index1,
+                                                &local_pfx,
+                                                FIB_SOURCE_API,
+                                                FIB_ENTRY_FLAG_NONE,
+                                                DPO_PROTO_IP4,
+                                                NULL,
+                                                tm->hw[0]->sw_if_index,
+                                                ~0,
+                                                1,
+                                                NULL,
+                                                FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST((NULL != fib_entry_delegate_find(fib_entry_get(import_fei),
+                                            FIB_ENTRY_DELEGATE_ATTACHED_IMPORT)),
+             "replacement creates import delegate before special update");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_1_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "ADJ-fib1 present before special update");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_2_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "ADJ-fib2 present before special update");
+    local_pfx.fp_len = 32;
+    fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+    FIB_TEST((FIB_NODE_INDEX_INVALID != fei), "local present before special update");
+
+    local_pfx.fp_len = 24;
+    fei = fib_table_entry_special_dpo_update(import_fib_index1,
+                                            &local_pfx,
+                                            FIB_SOURCE_API,
+                                            FIB_ENTRY_FLAG_DROP,
+                                            dpo_drop);
+    FIB_TEST((fei == import_fei), "special update retains the entry");
+    FIB_TEST(!(FIB_ENTRY_FLAG_IMPORT & fib_entry_get_flags(import_fei)),
+             "special update clears import flags");
+    FIB_TEST((NULL == fib_entry_delegate_find(fib_entry_get(import_fei),
+                                            FIB_ENTRY_DELEGATE_ATTACHED_IMPORT)),
+             "special update purges import delegate");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_1_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "special update purges ADJ-fib1");
+    fei = fib_table_lookup_exact_match(import_fib_index1, &pfx_10_10_10_2_s_32);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "special update purges ADJ-fib2");
+    local_pfx.fp_len = 32;
+    fei = fib_table_lookup_exact_match(import_fib_index1, &local_pfx);
+    FIB_TEST((FIB_NODE_INDEX_INVALID == fei), "special update purges local");
+
+    local_pfx.fp_len = 24;
+    fib_table_entry_update_one_path(import_fib_index1,
+                                    &local_pfx,
+                                    FIB_SOURCE_API,
+                                    FIB_ENTRY_FLAG_NONE,
+                                    DPO_PROTO_IP4,
+                                    NULL,
+                                    tm->hw[0]->sw_if_index,
+                                    ~0,
+                                    1,
+                                    NULL,
+                                    FIB_ROUTE_PATH_FLAG_NONE);
 
     /*
      * create a 2nd FIB table into which routes will be imported
@@ -5913,6 +6539,10 @@ fib_test_ae (void)
     fib_table_unlock(import_fib_index1, FIB_PROTOCOL_IP4, FIB_SOURCE_CLI);
     fib_table_unlock(import_fib_index2, FIB_PROTOCOL_IP4, FIB_SOURCE_CLI);
 
+    FIB_TEST((path_list_pool_size == fib_path_list_pool_size()),
+             "attached export leaves no path lists");
+    FIB_TEST((entry_pool_size == fib_entry_pool_size()),
+             "attached export leaves no FIB entries");
     FIB_TEST((0 == adj_nbr_db_size()), "ADJ DB size is %d",
              adj_nbr_db_size());
 

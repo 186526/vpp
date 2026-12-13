@@ -163,14 +163,17 @@ class VppTestCase(VppAsfTestCase):
         # add to the list of captures with current timestamp
         cls._pcaps.append((intf, worker))
 
+    # Allow caller to set clearTrace false in case caller has done
+    # other "trace add"s that it doesn't want to destroy
     @classmethod
-    def pg_start(cls, trace=True, traceFilter=False):
+    def pg_start(cls, trace=True, traceFilter=False, clearTrace=True):
         """Enable the PG, wait till it is done, then clean up"""
         for intf, worker in cls._old_pcaps:
             intf.remove_old_pcap_file(intf.get_in_path(worker))
         cls._old_pcaps = []
         if trace:
-            cls.vapi.cli("clear trace")
+            if clearTrace:
+                cls.vapi.cli("clear trace")
             cls.vapi.cli("trace add pg-input 1000" + (" filter" if traceFilter else ""))
         cls.vapi.cli("packet-generator enable")
         # PG, when starts, runs to completion -
@@ -548,7 +551,9 @@ class VppTestCase(VppAsfTestCase):
             self.assert_checksum_valid(pkt, "ICMPv6EchoReply")
 
     def assert_packet_counter_equal(self, counter, expected_value):
-        counter_value = self.get_counter(counter)
+        # A path this VPP does not hold names no counter, and reads as none
+        # counted rather than as a missing entry of the stats directory.
+        counter_value = self.statistics.get_err_counter(counter)
         self.assert_equal(
             counter_value, expected_value, "packet counter `%s'" % counter
         )

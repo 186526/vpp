@@ -15,6 +15,7 @@
 #include <vnet/ip/ip.h>
 #include <vppinfra/bihash_48_8.h>
 #include <vnet/ip/reass/ip6_full_reass.h>
+#include <vnet/ip/reass/ip6_reass.h>
 #include <vnet/ip/ip6_inlines.h>
 
 #define MSEC_PER_SEC 1000
@@ -26,6 +27,11 @@
 #define IP6_FULL_REASS_MAX_REASSEMBLIES_DEFAULT 1024
 #define IP6_FULL_REASS_MAX_REASSEMBLY_LENGTH_DEFAULT 3
 #define IP6_FULL_REASS_HT_LOAD_FACTOR (0.75)
+/* The hash is sized as nbuckets * 1024 and the call sites compute that
+ * product in u32, so 2^21 buckets (2GB) is the largest power of two that
+ * keeps it below 2^32 and free of wrap. It caps max_reassemblies at about
+ * 1572864 / (workers + 1). */
+#define IP6_FULL_REASS_MAX_NBUCKETS (1u << 21)
 
 typedef enum
 {
@@ -703,7 +709,7 @@ ip6_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
       vlib_buffer_t *tmp = vlib_get_buffer (vm, tmp_bi);
       vnet_buffer_opaque_t *vnb = vnet_buffer (tmp);
       if (vnb->ip.reass.range_first < vnb->ip.reass.fragment_first ||
-	  vnb->ip.reass.range_last <= vnb->ip.reass.fragment_first)
+	  vnb->ip.reass.range_last < vnb->ip.reass.fragment_first)
 	{
 	  rv = IP6_FULL_REASS_RC_INTERNAL_ERROR;
 	  goto free_buffers_and_return;
@@ -782,24 +788,43 @@ ip6_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
 		    }
 		}
 	      total_length += tmp->current_length;
+	      if (tmp->flags & VLIB_BUFFER_NEXT_PRESENT)
+		{
+		  tmp_bi = tmp->next_buffer;
+		  tmp = vlib_get_buffer (vm, tmp->next_buffer);
+		}
+	      else
+		{
+		  break;
+		}
 	    }
 	  else
 	    {
+	      u32 to_be_freed_bi = tmp_bi;
 	      if (reass->first_bi == tmp_bi)
 		{
 		  rv = IP6_FULL_REASS_RC_INTERNAL_ERROR;
 		  goto free_buffers_and_return;
 		}
-	      vec_add1 (vec_drop_compress, tmp_bi);
-	    }
-	  if (tmp->flags & VLIB_BUFFER_NEXT_PRESENT)
-	    {
-	      tmp_bi = tmp->next_buffer;
-	      tmp = vlib_get_buffer (vm, tmp->next_buffer);
-	    }
-	  else
-	    {
-	      break;
+	      /*
+	       * Unlink the buffer before queueing it for drop. vlib_buffer_free
+	       * walks the chain, so a buffer still marked as chained would take
+	       * the buffers behind it along with it.
+	       */
+	      if (tmp->flags & VLIB_BUFFER_NEXT_PRESENT)
+		{
+		  tmp->flags &= ~VLIB_BUFFER_NEXT_PRESENT;
+		  tmp_bi = tmp->next_buffer;
+		  tmp->next_buffer = 0;
+		  tmp = vlib_get_buffer (vm, tmp_bi);
+		  vec_add1 (vec_drop_compress, to_be_freed_bi);
+		}
+	      else
+		{
+		  tmp->next_buffer = 0;
+		  vec_add1 (vec_drop_compress, to_be_freed_bi);
+		  break;
+		}
 	    }
 	}
       sub_chain_bi =
@@ -852,9 +877,19 @@ ip6_full_reass_finalize (vlib_main_t * vm, vlib_node_runtime_t * node,
       rv = IP6_FULL_REASS_RC_INTERNAL_ERROR;
       goto free_buffers_and_return;
     }
-  memmove (frag_hdr, (u8 *) frag_hdr + sizeof (*frag_hdr),
-	   first_b->current_length - ip6_frag_hdr_offset -
-	   sizeof (ip6_frag_hdr_t));
+  /* Bytes of fragment data that live in the first buffer. The fragment data
+   * continues in the buffers chained behind it, so take what this buffer holds
+   * after the header, bounded by the fragment's data length.
+   */
+  u32 frag_hdr_end_offset = ip6_frag_hdr_offset + sizeof (ip6_frag_hdr_t);
+  if (first_b->current_length < frag_hdr_end_offset)
+    {
+      rv = IP6_FULL_REASS_RC_INTERNAL_ERROR;
+      goto free_buffers_and_return;
+    }
+  u32 first_buf_data_len = clib_min (first_b->current_length - frag_hdr_end_offset,
+				     ip6_full_reass_buffer_get_data_len (first_b));
+  memmove (frag_hdr, (u8 *) frag_hdr + sizeof (*frag_hdr), first_buf_data_len);
   first_b->current_length -= sizeof (*frag_hdr);
   ip->payload_length =
     clib_host_to_net_u16 (total_length + first_b->current_length -
@@ -969,18 +1004,23 @@ ip6_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
   fvnb->ip.reass.ip6_frag_hdr_offset =
     (u8 *) frag_hdr - (u8 *) vlib_buffer_get_current (fb);
   ip6_header_t *fip = vlib_buffer_get_current (fb);
-  if (fb->current_length < sizeof (*fip) ||
-      fvnb->ip.reass.ip6_frag_hdr_offset == 0 ||
-      fvnb->ip.reass.ip6_frag_hdr_offset >= fb->current_length)
+  /* The offset is relative to the first buffer and the whole header has to be
+   * in it: finalize removes the header from that buffer, and a header that
+   * starts before the end of the buffer but ends after it cannot be removed.
+   */
+  if (fb->current_length < sizeof (*fip) || fvnb->ip.reass.ip6_frag_hdr_offset == 0 ||
+      fvnb->ip.reass.ip6_frag_hdr_offset + sizeof (ip6_frag_hdr_t) > fb->current_length)
     {
       return IP6_FULL_REASS_RC_INTERNAL_ERROR;
     }
 
   u32 fragment_first = fvnb->ip.reass.fragment_first =
     ip6_frag_hdr_offset_bytes (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, fb) -
-    (fvnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+  if (!ip6_reass_fragment_data_len (vm, fb, &fragment_length))
+    {
+      return IP6_FULL_REASS_RC_INVALID_FRAG_LEN;
+    }
   if (0 == fragment_length)
     {
       return IP6_FULL_REASS_RC_INVALID_FRAG_LEN;
@@ -1007,8 +1047,7 @@ ip6_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
       goto check_if_done_maybe;
     }
   reass->min_fragment_length =
-    clib_min (clib_net_to_host_u16 (fip->payload_length),
-	      fvnb->ip.reass.estimated_mtu);
+    clib_min (clib_net_to_host_u16 (fip->payload_length), reass->min_fragment_length);
   while (~0 != candidate_range_bi)
     {
       vlib_buffer_t *candidate_b = vlib_get_buffer (vm, candidate_range_bi);
@@ -1053,10 +1092,10 @@ ip6_full_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 	}
       break;
     }
-  ++reass->fragments_n;
 check_if_done_maybe:
   if (consumed)
     {
+      ++reass->fragments_n;
       if (PREDICT_FALSE (fb->flags & VLIB_BUFFER_IS_TRACED))
 	{
 	  ip6_full_reass_add_trace (vm, node, reass, *bi0, frag_hdr, RANGE_NEW,
@@ -1133,12 +1172,16 @@ ip6_full_reass_verify_fragment_multiple_8 (vlib_main_t *vm,
 					   vlib_buffer_t *b,
 					   ip6_frag_hdr_t *frag_hdr)
 {
-  vnet_buffer_opaque_t *vnb = vnet_buffer (b);
   ip6_header_t *ip = vlib_buffer_get_current (b);
   int more_fragments = ip6_frag_hdr_more (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, b) -
-    (vnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+
+  if (!ip6_reass_fragment_data_len (vm, b, &fragment_length))
+    {
+      ip6_reass_set_payload_length_error (b);
+      b->error = node->errors[IP6_ERROR_REASS_INVALID_FRAG_SIZE];
+      return false;
+    }
   if (more_fragments && 0 != fragment_length % 8)
     {
       icmp6_error_set_vnet_buffer (b, ICMP6_parameter_problem,
@@ -1156,11 +1199,15 @@ ip6_full_reass_verify_packet_size_lt_64k (vlib_main_t *vm,
 					  vlib_buffer_t *b,
 					  ip6_frag_hdr_t *frag_hdr)
 {
-  vnet_buffer_opaque_t *vnb = vnet_buffer (b);
   u32 fragment_first = ip6_frag_hdr_offset_bytes (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, b) -
-    (vnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+
+  if (!ip6_reass_fragment_data_len (vm, b, &fragment_length))
+    {
+      ip6_reass_set_payload_length_error (b);
+      b->error = node->errors[IP6_ERROR_REASS_INVALID_FRAG_SIZE];
+      return false;
+    }
   if (fragment_first + fragment_length > 65535)
     {
       ip6_header_t *ip0 = vlib_buffer_get_current (b);
@@ -1212,6 +1259,21 @@ ip6_full_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (res < 0 ||
 	      hdr_chain.eh[res].protocol != IP_PROTOCOL_IPV6_FRAGMENTATION)
 	    {
+	      u32 truncated_frag_hdr_offset;
+
+	      /* The walk stops at a fragment header the packet does not hold in
+	       * full, so an unfragmented packet and one cut off inside that
+	       * header reach this point alike. Answer the latter instead of
+	       * dropping a packet whose headers could not be parsed.
+	       */
+	      if (!is_custom_app && ip6_reass_truncated_fragment_header (
+				      b0, ip0, &hdr_chain, &truncated_frag_hdr_offset))
+		{
+		  ip6_reass_set_truncated_fragment_header_error (b0, truncated_frag_hdr_offset);
+		  next0 = IP6_FULL_REASSEMBLY_NEXT_ICMP_ERROR;
+		  error0 = IP6_ERROR_REASS_INVALID_FRAG_LEN;
+		  goto skip_reass;
+		}
 	      vlib_node_increment_counter (vm, node->node_index,
 					   IP6_ERROR_REASS_NO_FRAG_HDR, 1);
 	      // this is a mangled packet - no fragmentation
@@ -1558,22 +1620,20 @@ ip6_full_reass_custom_register_next_node (uword node_index)
 }
 
 static u32
-ip6_full_reass_get_nbuckets ()
+ip6_full_reass_get_nbuckets (u32 max_reass_n)
 {
-  ip6_full_reass_main_t *rm = &ip6_full_reass_main;
-  u32 nbuckets;
-  u8 i;
+  u64 nbuckets;
+  u32 i = 0;
 
   /* need more mem with more workers */
-  nbuckets = (u32) (rm->max_reass_n * (vlib_num_workers () + 1) /
-		    IP6_FULL_REASS_HT_LOAD_FACTOR);
+  nbuckets = (u64) max_reass_n * (vlib_num_workers () + 1) / IP6_FULL_REASS_HT_LOAD_FACTOR;
 
-  for (i = 0; i < 31; i++)
-    if ((1 << i) >= nbuckets)
-      break;
-  nbuckets = 1 << i;
+  /* round up to a power of two; the loop stops at 2^31 so the shift never
+   * reaches the sign bit */
+  while (i < 31 && (1ull << i) < nbuckets)
+    i++;
 
-  return nbuckets;
+  return 1u << i;
 }
 #endif /* CLIB_MARCH_VARIANT */
 
@@ -1616,13 +1676,16 @@ vnet_api_error_t
 ip6_full_reass_set (u32 timeout_ms, u32 max_reassemblies,
 		    u32 max_reassembly_length, u32 expire_walk_interval_ms)
 {
-  u32 old_nbuckets = ip6_full_reass_get_nbuckets ();
+  u32 new_nbuckets = ip6_full_reass_get_nbuckets (max_reassemblies);
+  if (new_nbuckets > IP6_FULL_REASS_MAX_NBUCKETS)
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  u32 old_nbuckets = ip6_full_reass_get_nbuckets (ip6_full_reass_main.max_reass_n);
   ip6_full_reass_set_params (timeout_ms, max_reassemblies,
 			     max_reassembly_length, expire_walk_interval_ms);
   vlib_process_signal_event (ip6_full_reass_main.vlib_main,
 			     ip6_full_reass_main.ip6_full_reass_expire_node_idx,
 			     IP6_EVENT_CONFIG_CHANGED, 0);
-  u32 new_nbuckets = ip6_full_reass_get_nbuckets ();
   if (ip6_full_reass_main.max_reass_n > 0 && new_nbuckets > old_nbuckets)
     {
       clib_bihash_48_8_t new_hash;
@@ -1689,7 +1752,7 @@ ip6_full_reass_init_function (vlib_main_t * vm)
 			     IP6_FULL_REASS_MAX_REASSEMBLY_LENGTH_DEFAULT,
 			     IP6_FULL_REASS_EXPIRE_WALK_INTERVAL_DEFAULT_MS);
 
-  nbuckets = ip6_full_reass_get_nbuckets ();
+  nbuckets = ip6_full_reass_get_nbuckets (rm->max_reass_n);
   clib_bihash_init_48_8 (&rm->hash, "ip6-full-reass", nbuckets,
 			 nbuckets * 1024);
 
@@ -1703,13 +1766,18 @@ ip6_full_reass_init_function (vlib_main_t * vm)
 			 ip6_local_full_reass_node.index);
   rm->is_local_reass_enabled = 1;
 
-  rm->fq_index = vlib_frame_queue_main_init (ip6_full_reass_node.index, 0);
-  rm->fq_local_index =
-    vlib_frame_queue_main_init (ip6_local_full_reass_node.index, 0);
-  rm->fq_feature_index =
-    vlib_frame_queue_main_init (ip6_full_reass_node_feature.index, 0);
-  rm->fq_custom_index =
-    vlib_frame_queue_main_init (ip6_full_reass_node_custom.index, 0);
+  rm->fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node.index,
+  });
+  rm->fq_local_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_local_full_reass_node.index,
+  });
+  rm->fq_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node_feature.index,
+  });
+  rm->fq_custom_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_full_reass_node_custom.index,
+  });
 
   rm->feature_use_refcount_per_intf = NULL;
   return error;
@@ -1768,10 +1836,7 @@ ip6_full_reass_walk_expired (vlib_main_t *vm, vlib_node_runtime_t *node,
 
 	  u32 beg = rt->last_id;
 	  /* to ensure we walk at least once per sec per context */
-	  u32 end = beg + (IP6_FULL_REASS_MAX_REASSEMBLIES_DEFAULT *
-			     IP6_FULL_REASS_EXPIRE_WALK_INTERVAL_DEFAULT_MS /
-			     MSEC_PER_SEC +
-			   1);
+	  u32 end = beg + (rm->max_reass_n * rm->expire_walk_interval_ms / MSEC_PER_SEC + 1);
 	  if (end > vec_len (rt->pool))
 	    {
 	      end = vec_len (rt->pool);
@@ -2069,8 +2134,8 @@ ip6_full_reassembly_handoff_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       ti += 1;
       b += 1;
     }
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, fq_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq =
+    vlib_buffer_enqueue_to_thread (vm, node, fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,

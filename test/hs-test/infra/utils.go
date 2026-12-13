@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -31,8 +32,8 @@ const containerTopologyDir string = "topo-containers/"
 const HttpCapsuleTypeDatagram = uint64(0)
 const iperfLogFileName = "iperf.log"
 const redisLogFileName = "redis-server.log"
-const vclTestSrvFilename = "vcl_test_server.log"
-const vclTestClnFilename = "vcl_test_client.log"
+const vclTestSrvFilename = "vperf_server.log"
+const vclTestClnFilename = "vperf_client.log"
 const h2loadLogFileName = "h2load.tsv"
 
 var Logger *log.Logger
@@ -156,11 +157,60 @@ func NewHttpClient(timeout time.Duration, enableHTTP2 bool) *http.Client {
 }
 
 func DumpHttpResp(resp *http.Response, body bool) string {
-	dump, err := httputil.DumpResponse(resp, body)
+	printBody := body
+	binaryBody := body && httpResponseHasBody(resp) &&
+		!isPrintableHTTPContentType(resp.Header.Get("Content-Type"))
+	if binaryBody {
+		printBody = false
+	}
+
+	dump, err := httputil.DumpResponse(resp, printBody)
 	if err != nil {
 		return ""
 	}
+	if binaryBody {
+		return string(dump) + "* binary response body, not printing!\n"
+	}
 	return string(dump)
+}
+
+func httpResponseHasBody(resp *http.Response) bool {
+	if resp.Body == nil || resp.Body == http.NoBody || resp.ContentLength == 0 {
+		return false
+	}
+	if resp.Request != nil && resp.Request.Method == http.MethodHead {
+		return false
+	}
+	if resp.StatusCode >= 100 && resp.StatusCode <= 199 {
+		return false
+	}
+	return resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified
+}
+
+func isPrintableHTTPContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	if strings.HasPrefix(mediaType, "text/") || strings.HasSuffix(mediaType, "+json") ||
+		strings.HasSuffix(mediaType, "+xml") {
+		return true
+	}
+
+	switch mediaType {
+	case "application/json",
+		"application/javascript",
+		"application/x-yaml",
+		"application/x-www-form-urlencoded",
+		"application/xml",
+		"application/x-sh",
+		"application/x-tex",
+		"application/x-javascript",
+		"application/x-powershell":
+		return true
+	default:
+		return false
+	}
 }
 
 func TcpSendReceive(address, data string) (string, error) {
@@ -233,7 +283,7 @@ CollectNginxLogs save access and error logs to the test execution directory.
 Nginx logging need to be set following way:
 
   - error_log <default-work-dir>/{{.LogPrefix}}-error.log;
-  - access_log <default-work-dir>/{{.LogPrefix}}-accesLog;
+  - access_log <default-work-dir>/{{.LogPrefix}}-access.log;
 
 where LogPrefix is set to nginxContainer.Name
 */
@@ -251,13 +301,14 @@ func CollectNginxLogs(nginxContainer *Container) {
 /*
 CollectEnvoyLogs save access logs to the test execution directory.
 Envoy access log path need to be set following way:
-<default-work-dir>/{{.LogPrefix}}-accesLog
+<default-work-dir>/{{.LogPrefix}}-access.log
 where LogPrefix is set to envoyContainer.Name
 */
 func CollectEnvoyLogs(envoyContainer *Container) {
 	targetDir := envoyContainer.Suite.getLogDirPath()
 	source := envoyContainer.GetHostWorkDir() + "/" + envoyContainer.Name + "-"
-	cmd := exec.Command("cp", "-t", targetDir, source+"accesLog")
+	// keep in sync with envoy/proxy.yaml access_log
+	cmd := exec.Command("cp", "-t", targetDir, source+"access.log")
 	Log(cmd.String())
 	err := cmd.Run()
 	if err != nil {
@@ -499,7 +550,7 @@ func StartUdpEchoServer(addr string, port int) *net.UDPConn {
 }
 
 // Parses transfer speed ("NBps full-duplex")
-func ParseEchoClientTransfer(stats string) (uint64, error) {
+func ParseVperfClientTransfer(stats string) (uint64, error) {
 	pattern := regexp.MustCompile(`(?i)(\d+)\s+bytes/second\s+(?:half|full)-duplex`)
 	match := pattern.FindStringSubmatch(stats)
 	if len(match) == 0 {
@@ -520,6 +571,10 @@ func CreateLogger() {
 		suiteName = "Init"
 	} else {
 		suiteName = CurrentSpecReport().ContainerHierarchyTexts[0]
+	}
+
+	if err = os.MkdirAll("summary", 0777); err != nil {
+		Fail("Unable to create summary directory.")
 	}
 
 	LogFile, err = os.Create("summary/" + suiteName + ".log")

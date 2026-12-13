@@ -120,17 +120,17 @@ DEB_DEPENDS += nasm libnuma-dev # for make-ext-deps
 LIBFFI=libffi6 # works on all but 20.04 and debian-testing
 ifeq ($(OS_VERSION_ID),26.04)
 	DEB_DEPENDS += libssl-dev
-	DEB_DEPENDS += llvm clang clang-format-17
+	DEB_DEPENDS += llvm clang clang-format-19
 	# overwrite clang-format version to run `make checkstyle` successfully
-	export CLANG_FORMAT_VER=17
+	export CLANG_FORMAT_VER=19
 	LIBFFI=libffi8
 	DEB_DEPENDS += enchant-2  # for docs
 else ifeq ($(OS_VERSION_ID),24.04)
 	DEB_DEPENDS += libssl-dev
-	DEB_DEPENDS += llvm clang clang-format-15
+	DEB_DEPENDS += llvm clang clang-format-19
 	# overwrite clang-format version to run `make checkstyle` successfully
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to 15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 	LIBFFI=libffi8
 	DEB_DEPENDS += enchant-2  # for docs
 else ifeq ($(OS_VERSION_ID),22.04)
@@ -153,16 +153,16 @@ else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-11)
 	DEB_DEPENDS += clang clang-format-11
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-12)
 	DEB_DEPENDS += virtualenv
-	DEB_DEPENDS += clang-14 clang-format-15
+	DEB_DEPENDS += clang-14 clang-format-19
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 else ifeq ($(OS_ID)-$(OS_VERSION_ID),debian-13)
 	DEB_DEPENDS += virtualenv
 	DEB_DEPENDS += clang-19 clang-format-19
 	# for extras/scripts/checkstyle.sh
 	# TODO: remove once ubuntu 20.04 is deprecated and extras/scripts/checkstyle.sh is upgraded to -15
-	export CLANG_FORMAT_VER=15
+	export CLANG_FORMAT_VER=19
 else
 	DEB_DEPENDS += clang-11 clang-format-11
 	DEB_DEPENDS += enchant-2  # for docs
@@ -342,8 +342,10 @@ help:
 	@echo " debug                - run debug binary with debugger"
 	@echo " debug-release        - run release binary with debugger"
 	@echo " test                 - build and run tests"
+	@echo " test-list            - explain which tests TEST= selects, then exit (no run)"
 	@echo " test-cov-hs   		 - build and run host stack tests with coverage"
 	@echo " test-cov-both	  	 - build and run python and host stack tests, merge coverage data"
+	@echo "   HS_PARALLEL=[<n>|auto] - hs-test processes for coverage (default = TEST_JOBS)"
 	@echo " test-help            - show help on test framework"
 	@echo " run-vat              - run vpp-api-test tool"
 	@echo " pkg-deb              - build DEB packages"
@@ -414,8 +416,8 @@ endif
 ifeq ($(filter ubuntu debian linuxmint,$(OS_ID)),$(OS_ID))
 	@MISSING=$$(apt-get install -y -qq -s $(DEB_DEPENDS) | grep "^Inst ") ; \
 	if [ -n "$$MISSING" ] ; then \
-	  echo "\nPlease install missing packages: \n$$MISSING\n" ; \
-	  echo "by executing \"make install-dep\"\n" ; \
+	  printf "\nPlease install missing packages: \n$$MISSING\n" ; \
+	  printf "by executing \"make install-dep\"\n" ; \
 	  exit 1 ; \
 	fi ; \
 	exit 0
@@ -593,15 +595,28 @@ test:
 test-debug:
 	$(call test,vpp_debug,test)
 
+.PHONY: test-list
+test-list:
+	$(call test,vpp_debug,test-list)
+
 .PHONY: test-cov
 test-cov:
 	$(eval CC=gcc)
 	$(eval TEST_GCOV=1)
 	$(call test,vpp_gcov,cov)
 
+# hs-test runs its own parallel test processes and knows nothing about TEST_JOBS,
+# so without this hs-test runs serially while the python tests do not. Each
+# hs-test process needs a window of 4 CPUs, so HS_PARALLEL=auto sizes itself to
+# the executor instead of failing to allocate CPUs; MW suites stay serial unless
+# HS_MW_PARALLEL=true is requested (which hs-test allows only with auto).
+HS_PARALLEL ?= $(if $(TEST_JOBS),$(TEST_JOBS),1)
+HS_MW_PARALLEL ?= false
+
 .PHONY: test-cov-hs
 test-cov-hs: build-gcov
 	@$(MAKE) CC=$(CC) -C test/hs-test test-cov \
+	PARALLEL=$(HS_PARALLEL) MW_PARALLEL=$(HS_MW_PARALLEL) \
 	VPP_BUILD_DIR=$(BR)/build-vpp_gcov-native/vpp
 
 .PHONY: test-cov-post-standalone

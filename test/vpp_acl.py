@@ -299,6 +299,9 @@ class VppEtypeWhitelist(VppObject):
         return self
 
     def remove_vpp_config(self):
+        # nothing left for the registry to query once the whitelist is gone,
+        # and the query answers False in every case
+        self._test.registry.unregister(self.object_id(), self._test.logger)
         self._test.vapi.acl_interface_set_etype_whitelist(
             sw_if_index=self._sw_if_index, count=0, n_input=0, whitelist=[]
         )
@@ -344,7 +347,8 @@ class VppAclInterface(VppObject):
                 count=self.count,
                 acls=self.encode_acls(),
             )
-            self._test.registry.register(self, self._test.logger)
+            if self.count > 0:
+                self._test.registry.register(self, self._test.logger)
             if expect_error:
                 self._test.fail("Unexpected api reply")
             return self
@@ -354,6 +358,9 @@ class VppAclInterface(VppObject):
         return None
 
     def remove_vpp_config(self, expect_error=False):
+        # the list is gone before the call answers, so the registry goes first:
+        # an entry left behind would stand for a list that no longer exists
+        self._test.registry.unregister(self.object_id(), self._test.logger)
         try:
             reply = self._test.vapi.acl_interface_set_acl_list(
                 sw_if_index=self._sw_if_index, n_input=0, count=0, acls=[]
@@ -370,6 +377,15 @@ class VppAclInterface(VppObject):
             if acl_list.count > 0:
                 return True
         return False
+
+    def current_acl_indexes(self, n_input=1):
+        """Return the ACL indexes applied to the interface in one direction."""
+        for acl_list in self._test.vapi.acl_interface_list_dump(
+            sw_if_index=self._sw_if_index
+        ):
+            if acl_list.n_input == n_input:
+                return list(acl_list.acls[: acl_list.count])
+        return []
 
     def object_id(self):
         return "acl-if-list-%d" % (self._sw_if_index)
@@ -491,6 +507,9 @@ class VppMacipAclInterface(VppObject):
         self._test.registry.register(self, self._test.logger)
 
     def remove_vpp_config(self):
+        # the bindings are gone before the call answers, so the registry goes
+        # first: an entry left behind would stand for bindings that are gone
+        self._test.registry.unregister(self.object_id(), self._test.logger)
         for acl in self.acls:
             self._test.vapi.macip_acl_interface_add_del(
                 is_add=False, sw_if_index=self._sw_if_index, acl_index=acl.acl_index

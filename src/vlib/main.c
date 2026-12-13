@@ -98,9 +98,15 @@ vlib_frame_alloc (vlib_main_t * vm, vlib_node_runtime_t * from_node_runtime,
 vlib_frame_t *
 vlib_get_frame_to_node (vlib_main_t * vm, u32 to_node_index)
 {
-  vlib_frame_t *f = vlib_frame_alloc_to_node (vm, to_node_index,
-					      /* frame_flags */
-					      VLIB_FRAME_FREE_AFTER_DISPATCH);
+  vlib_node_t *to_node = vlib_get_node (vm, to_node_index);
+  vlib_frame_t *f;
+
+  /* nodes which keep their frames free them */
+  if (to_node->flags & VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH)
+    f = vlib_frame_alloc_to_node (vm, to_node_index, 0);
+  else
+    f = vlib_frame_alloc_to_node (vm, to_node_index, VLIB_FRAME_FREE_AFTER_DISPATCH);
+
   return vlib_get_frame (vm, f);
 }
 
@@ -542,13 +548,11 @@ vlib_node_sync_stats (vlib_main_t * vm, vlib_node_t * n)
   }
 }
 
-always_inline u32
-vlib_node_runtime_update_stats (vlib_main_t * vm,
-				vlib_node_runtime_t * node,
-				uword n_calls,
+always_inline void
+vlib_node_runtime_update_stats (vlib_main_t *vm, vlib_node_runtime_t *node, uword n_calls,
 				uword n_vectors, uword n_clocks)
 {
-  u32 ca0, ca1, v0, v1, cl0, cl1, r;
+  u32 ca0, ca1, v0, v1, cl0, cl1;
 
   cl0 = cl1 = node->clocks_since_last_overflow;
   ca0 = ca1 = node->calls_since_last_overflow;
@@ -566,8 +570,6 @@ vlib_node_runtime_update_stats (vlib_main_t * vm,
     node->max_clock_n : n_vectors;
   node->max_clock = node->max_clock > n_clocks ? node->max_clock : n_clocks;
 
-  r = vlib_node_runtime_update_main_loop_vector_stats (vm, node, n_vectors);
-
   if (PREDICT_FALSE (ca1 < ca0 || v1 < v0 || cl1 < cl0))
     {
       node->calls_since_last_overflow = ca0;
@@ -576,8 +578,6 @@ vlib_node_runtime_update_stats (vlib_main_t * vm,
 
       vlib_node_runtime_sync_stats (vm, node, n_calls, n_vectors, n_clocks);
     }
-
-  return r;
 }
 
 always_inline void
@@ -783,39 +783,69 @@ vlib_gdb_show_event_log (void)
   elog_show_buffer_internal (vlib_get_main (), (u32) ~ 0);
 }
 
-static inline void
-vlib_elog_main_loop_event (vlib_main_t * vm,
-			   u32 node_index,
-			   u64 time, u32 n_vectors, u32 is_return)
+/*
+ * Graph dispatch tracing state. The BEFORE and AFTER events of one dispatch
+ * read the same flags, and the only writers on this thread are the CLI (under
+ * a worker barrier) and the self-disable below, so dispatch_node derives this
+ * once and feeds both events from it. Everything else derives it per call.
+ */
+typedef struct
 {
-  vlib_main_t *evm = vlib_get_first_main ();
-  elog_main_t *em = vlib_get_elog_main ();
-  int enabled = evm->elog_trace_graph_dispatch |
-    evm->elog_trace_graph_circuit;
+  vlib_main_t *evm;
+  elog_main_t *em;
+  elog_track_t *track;
+  u32 circuit_node_index;
+  u8 dispatch;
+  u8 circuit;
+  u8 enabled;
+} vlib_elog_main_loop_event_ctx_t;
 
-  if (PREDICT_FALSE (enabled && n_vectors))
+static_always_inline void
+vlib_elog_main_loop_event_ctx_init (vlib_main_t *vm, vlib_elog_main_loop_event_ctx_t *ctx)
+{
+  ctx->evm = vlib_get_first_main ();
+  ctx->em = vlib_get_elog_main ();
+  ctx->track = &vlib_worker_threads[vm->thread_index].elog_track;
+  ctx->dispatch = ctx->evm->elog_trace_graph_dispatch;
+  ctx->circuit = ctx->evm->elog_trace_graph_circuit;
+  ctx->circuit_node_index = ctx->evm->elog_trace_graph_circuit_node_index;
+  ctx->enabled = ctx->dispatch || ctx->circuit;
+}
+
+static_always_inline void
+vlib_elog_main_loop_event_do (vlib_elog_main_loop_event_ctx_t *ctx, u32 node_index, u32 n_vectors,
+			      u32 is_return)
+{
+  if (PREDICT_FALSE (ctx->enabled && n_vectors))
     {
-      if (PREDICT_FALSE (!elog_is_enabled (em)))
+      if (PREDICT_FALSE (!elog_is_enabled (ctx->em)))
 	{
-	  evm->elog_trace_graph_dispatch = 0;
-	  evm->elog_trace_graph_circuit = 0;
+	  ctx->evm->elog_trace_graph_dispatch = 0;
+	  ctx->evm->elog_trace_graph_circuit = 0;
+	  ctx->enabled = 0;
 	  return;
 	}
-      if (PREDICT_TRUE
-	  (evm->elog_trace_graph_dispatch ||
-	   (evm->elog_trace_graph_circuit &&
-	    node_index == evm->elog_trace_graph_circuit_node_index)))
+      if (PREDICT_TRUE (ctx->dispatch || (ctx->circuit && node_index == ctx->circuit_node_index)))
 	{
-	  elog_track (em,
+	  elog_track (ctx->em,
 		      /* event type */
-		      vec_elt_at_index (is_return ? evm->node_return_elog_event_types :
-						    evm->node_call_elog_event_types,
+		      vec_elt_at_index (is_return ? ctx->evm->node_return_elog_event_types :
+						    ctx->evm->node_call_elog_event_types,
 					node_index),
 		      /* track */
-		      &vlib_worker_threads[vm->thread_index].elog_track,
+		      ctx->track,
 		      /* data to log */ n_vectors);
 	}
     }
+}
+
+static_always_inline void
+vlib_elog_main_loop_event (vlib_main_t *vm, u32 node_index, u32 n_vectors, u32 is_return)
+{
+  vlib_elog_main_loop_event_ctx_t ctx;
+
+  vlib_elog_main_loop_event_ctx_init (vm, &ctx);
+  vlib_elog_main_loop_event_do (&ctx, node_index, n_vectors, is_return);
 }
 
 static inline void
@@ -835,11 +865,13 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 	       vlib_node_dispatch_reason_t dispatch_reason,
 	       u64 last_time_stamp)
 {
-  uword n, v;
+  uword n;
   u64 t;
   vlib_node_main_t *nm = &vm->node_main;
   vlib_next_frame_t *nf;
   vlib_node_type_atts_t attr = node_type_attrs[type];
+  vlib_node_runtime_perf_callback_data_t *perf_callbacks;
+  vlib_elog_main_loop_event_ctx_t elog_ctx;
 
   if (CLIB_DEBUG > 0)
     {
@@ -847,9 +879,9 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
       ASSERT (n->type == type);
     }
 
-  if (attr.can_be_disabled == 0 && node->state == VLIB_NODE_STATE_DISABLED)
+  if (node->state == VLIB_NODE_STATE_DISABLED)
     {
-      ASSERT (0); /* disabled node should not be dispatched */
+      ASSERT (attr.can_be_disabled);
       return last_time_stamp;
     }
 
@@ -874,12 +906,16 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   vm->cpu_time_last_node_dispatch = last_time_stamp;
 
-  vlib_elog_main_loop_event (vm, node->node_index,
-			     last_time_stamp, frame ? frame->n_vectors : 0,
-			     /* is_after */ 0);
+  /* Derive the dispatch tracing state once; the AFTER event shares it. */
+  vlib_elog_main_loop_event_ctx_init (vm, &elog_ctx);
+  vlib_elog_main_loop_event_do (&elog_ctx, node->node_index, frame ? frame->n_vectors : 0,
+				/* is_after */ 0);
 
-  vlib_node_runtime_perf_counter (vm, node, frame, 0, last_time_stamp,
-				  VLIB_NODE_RUNTIME_PERF_BEFORE);
+  /* Fetch the callback set once, the BEFORE and AFTER hooks share it. */
+  perf_callbacks = vlib_node_runtime_perf_callbacks_get (vm);
+
+  vlib_node_runtime_perf_counter_call (perf_callbacks, vm, node, frame, 0, last_time_stamp,
+				       VLIB_NODE_RUNTIME_PERF_BEFORE);
 
   /*
    * Turn this on if you run into
@@ -906,24 +942,28 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   t = clib_cpu_time_now ();
 
-  vlib_node_runtime_perf_counter (vm, node, frame, n, t,
-				  VLIB_NODE_RUNTIME_PERF_AFTER);
+  vlib_node_runtime_perf_counter_call (perf_callbacks, vm, node, frame, n, t,
+				       VLIB_NODE_RUNTIME_PERF_AFTER);
 
-  vlib_elog_main_loop_event (vm, node->node_index, t, n, 1 /* is_after */ );
+  vlib_elog_main_loop_event_do (&elog_ctx, node->node_index, n, 1 /* is_after */);
 
-  vm->main_loop_vectors_processed += n;
-  vm->main_loop_nodes_processed += n > 0;
-
-  v = vlib_node_runtime_update_stats (vm, node,
-				      /* n_calls */ 1,
-				      /* n_vectors */ n,
-				      /* n_clocks */ t - last_time_stamp);
+  vlib_node_runtime_update_stats (vm, node,
+				  /* n_calls */ 1,
+				  /* n_vectors */ n,
+				  /* n_clocks */ t - last_time_stamp);
 
   /* When in adaptive mode and vector rate crosses threshold switch to
      polling mode and vice versa. */
   if (PREDICT_FALSE (attr.supports_adaptive_mode &&
 		     node->flags & VLIB_NODE_FLAG_ADAPTIVE_MODE))
     {
+      /*
+       * Rotate the per-node main loop window and take the previous window's
+       * vector count. Only the threshold test below reads it, so the rotation
+       * is skipped for the common non-adaptive dispatch.
+       */
+      u32 v = vlib_node_runtime_update_main_loop_vector_stats (vm, node, n);
+
       ELOG_TYPE_DECLARE (e) =
         {
           .function = (char *) __func__,
@@ -1242,9 +1282,7 @@ dispatch_process (vlib_main_t * vm,
 
   p->state = VLIB_PROCESS_STATE_RUNNING;
 
-  t = last_time_stamp;
-  vlib_elog_main_loop_event (vm, node_runtime->node_index, t,
-			     f ? f->n_vectors : 0, /* is_after */ 0);
+  vlib_elog_main_loop_event (vm, node_runtime->node_index, f ? f->n_vectors : 0, /* is_after */ 0);
 
   /* Save away current process for suspend. */
   old_process_index = nm->current_process_index;
@@ -1279,7 +1317,7 @@ dispatch_process (vlib_main_t * vm,
 
   t = clib_cpu_time_now ();
 
-  vlib_elog_main_loop_event (vm, node_runtime->node_index, t, is_suspend,
+  vlib_elog_main_loop_event (vm, node_runtime->node_index, is_suspend,
 			     /* is_after */ 1);
 
   vlib_node_runtime_perf_counter (vm, node_runtime, f, n_vectors, t,
@@ -1334,8 +1372,6 @@ dispatch_suspended_process (vlib_main_t *vm, vlib_process_restore_t *r,
       },
   };
 
-  t = last_time_stamp;
-
   p = vec_elt (nm->processes, process_index);
 
   if (PREDICT_FALSE (p->state == VLIB_PROCESS_STATE_NOT_STARTED))
@@ -1354,8 +1390,7 @@ dispatch_suspended_process (vlib_main_t *vm, vlib_process_restore_t *r,
   node = vlib_get_node (vm, node_runtime->node_index);
   f = pf->frame;
 
-  vlib_elog_main_loop_event (vm, node_runtime->node_index, t,
-			     f ? f->n_vectors : 0, /* is_after */ 0);
+  vlib_elog_main_loop_event (vm, node_runtime->node_index, f ? f->n_vectors : 0, /* is_after */ 0);
 
   /* Save away current process for suspend. */
   nm->current_process_index = node->runtime_index;
@@ -1385,7 +1420,7 @@ dispatch_suspended_process (vlib_main_t *vm, vlib_process_restore_t *r,
     }
 
   t = clib_cpu_time_now ();
-  vlib_elog_main_loop_event (vm, node_runtime->node_index, t, !is_suspend,
+  vlib_elog_main_loop_event (vm, node_runtime->node_index, !is_suspend,
 			     /* is_after */ 1);
 
   vlib_node_runtime_perf_counter (vm, node_runtime, f, n_vectors, t,
@@ -1443,12 +1478,12 @@ static_always_inline void
 vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 {
   vlib_node_main_t *nm = &vm->node_main;
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
   uword i;
   u64 cpu_time_now;
   f64 now;
-  vlib_frame_queue_main_t *fqm;
-  u32 frame_queue_check_counter = 0;
+  vlib_handoff_queues_dequeue_fn_t *handoff_queues_dequeue =
+    (vlib_handoff_queues_dequeue_fn_t *) clib_march_select_fn_ptr (
+      vlib_handoff_queues_dequeue_fn_march_fn_registrations);
   u32 *expired_timers = 0;
 
   /* Initialize pending node vector. */
@@ -1497,7 +1532,6 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
   while (1)
     {
       vlib_node_runtime_t *n;
-      uword check_frame_queues;
 
       if (PREDICT_FALSE (_vec_len (vm->pending_rpc_requests) > 0))
 	{
@@ -1510,30 +1544,8 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
       if (!is_main)
 	vlib_worker_thread_barrier_check ();
 
-      check_frame_queues = __atomic_exchange_n (&vm->check_frame_queues, 0, __ATOMIC_RELAXED);
-
-      if (PREDICT_FALSE (check_frame_queues + frame_queue_check_counter))
-	{
-	  u32 processed = 0;
-	  vlib_frame_queue_dequeue_fn_t *fn;
-
-	  if (check_frame_queues)
-	    {
-	      frame_queue_check_counter = 100;
-	    }
-
-	  vec_foreach (fqm, tm->frame_queue_mains)
-	    {
-	      fn = fqm->frame_queue_dequeue_fn;
-	      processed += (fn) (vm, fqm);
-	    }
-
-	  /* No handoff queue work found? */
-	  if (processed)
-	    frame_queue_check_counter = 100;
-	  else
-	    frame_queue_check_counter--;
-	}
+      if (PREDICT_FALSE (__atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_RELAXED)))
+	handoff_queues_dequeue (vm);
 
       if (PREDICT_FALSE (vec_len (vm->worker_thread_main_loop_callbacks)))
 	clib_call_callbacks (vm->worker_thread_main_loop_callbacks, vm,
@@ -1909,6 +1921,10 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
       clib_error_report (error);
       goto done;
     }
+
+  /* Before any worker thread can reach the locks it takes to read or replace
+   * a node name. */
+  vlib_error_lock_init ();
 
   if ((error = vlib_thread_init (vm)))
     {

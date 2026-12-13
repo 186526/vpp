@@ -8,11 +8,13 @@
 #include <vppinfra/lock.h>
 #include <vnet/tls/tls.h>
 #include <vnet/tls/tls_inlines.h>
+#include <vnet/tls/tls_record.h>
 
 static tls_main_t tls_main;
 tls_engine_vft_t *tls_vfts;
 
 void tls_disconnect (u32 ctx_handle, clib_thread_index_t thread_index);
+int tls_app_rx_callback (session_t *ts);
 
 void
 tls_disconnect_transport (tls_ctx_t * ctx)
@@ -56,11 +58,11 @@ tls_get_engine_type (crypto_engine_type_t requested,
 {
   if (requested != CRYPTO_ENGINE_NONE)
     {
-      if (tls_vfts[requested].ctx_alloc)
+      if (vec_len (tls_vfts) > requested && tls_vfts[requested].ctx_alloc)
 	return requested;
       return CRYPTO_ENGINE_NONE;
     }
-  if (!tls_vfts[preferred].ctx_alloc)
+  if (vec_len (tls_vfts) <= preferred || !tls_vfts[preferred].ctx_alloc)
     return tls_get_available_engine ();
   return preferred;
 }
@@ -73,10 +75,51 @@ tls_add_vpp_q_rx_evt (session_t * s)
   return 0;
 }
 
-int
-tls_add_vpp_q_builtin_rx_evt (session_t * s)
+static void
+tls_rx_after_disconnect (tls_ctx_t *ctx, session_t *s)
 {
-  session_enqueue_notify (s);
+  ctx->flags &= ~TLS_CONN_F_RX_RESCHEDULED;
+  tls_app_rx_callback (s);
+
+  if (!(ctx->flags & TLS_CONN_F_RX_RESCHEDULED))
+    tls_ctx_transport_close (ctx);
+}
+
+static void
+tls_rx_after_disconnect_rpc (void *arg)
+{
+  session_handle_t handle = pointer_to_uword (arg);
+  session_t *s = session_get_from_handle_if_valid (handle);
+  tls_ctx_t *ctx;
+
+  if (PREDICT_FALSE (!s || s->session_state == SESSION_STATE_TRANSPORT_DELETED))
+    return;
+
+  ctx = tls_ctx_get_w_thread (s->opaque, s->thread_index);
+  if (PREDICT_FALSE (ctx->tls_session_handle != handle || !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE)))
+    return;
+
+  tls_rx_after_disconnect (ctx, s);
+}
+
+int
+tls_add_vpp_q_builtin_rx_evt (session_t *s)
+{
+  if (s->flags & SESSION_F_TPT_INIT_CLOSE)
+    {
+      tls_ctx_t *ctx = tls_ctx_get_w_thread (s->opaque, s->thread_index);
+      if (!(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
+	return 0;
+      /* RX events are discarded after transport-initiated close. Use an RPC
+       * until the TLS engine no longer requests another read. */
+      if (ctx->flags & TLS_CONN_F_RX_RESCHEDULED)
+	return 0;
+      ctx->flags |= TLS_CONN_F_RX_RESCHEDULED;
+      session_send_rpc_evt_to_thread_force (s->thread_index, tls_rx_after_disconnect_rpc,
+					    uword_to_pointer (session_handle (s), void *));
+    }
+  else
+    session_enqueue_notify (s);
   return 0;
 }
 
@@ -201,12 +244,18 @@ tls_notify_app_accept (tls_ctx_t * ctx)
   int rv;
 
   lctx = tls_listener_ctx_get (ctx->listener_ctx_index);
-  app_listener = listen_session_get_from_handle (lctx->app_session_handle);
-
+  /* the listener can go away while the handshake runs */
+  app_listener = session_get_from_handle_if_valid (lctx->app_session_handle);
+  if (PREDICT_FALSE (!app_listener || app_listener->session_state != SESSION_STATE_LISTENING))
+    {
+      ctx->flags |= TLS_CONN_F_NO_APP_SESSION;
+      return SESSION_E_NOLISTEN;
+    }
   app_session = session_alloc (ctx->c_thread_index);
+  app_listener = listen_session_get_from_handle (lctx->app_session_handle);
   app_session->session_state = SESSION_STATE_ACCEPTING;
   app_session->session_type = app_listener->session_type;
-  app_session->listener_handle = listen_session_get_handle (app_listener);
+  app_session->listener_handle = lctx->app_session_handle;
   app_session->connection_index = ctx->tls_ctx_handle;
   ctx->c_s_index = app_session->session_index;
 
@@ -217,6 +266,8 @@ tls_notify_app_accept (tls_ctx_t * ctx)
       ctx->flags |= TLS_CONN_F_NO_APP_SESSION;
       return rv;
     }
+  app_session->rx_fifo->shr->min_alloc =
+    clib_min (TLS_FRAGMENT_MAX_LEN, app_session->rx_fifo->shr->min_alloc);
   ctx->app_session_handle = session_handle (app_session);
   ctx->parent_app_wrk_index = app_session->app_wrk_index;
   app_wrk = app_worker_get (app_session->app_wrk_index);
@@ -273,6 +324,8 @@ tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err)
     }
 
   app_session->session_state = SESSION_STATE_READY;
+  app_session->rx_fifo->shr->min_alloc =
+    clib_min (TLS_FRAGMENT_MAX_LEN, app_session->rx_fifo->shr->min_alloc);
   parent_app_api_ctx = ctx->parent_app_api_context;
   ctx->app_session_handle = session_handle (app_session);
 
@@ -340,12 +393,12 @@ tls_session_disconnect_callback (session_t * tls_session)
   TLS_DBG (1, "TCP disconnecting handle %x session %u", tls_session->opaque,
 	   tls_session->session_index);
 
-  ASSERT (tls_session->thread_index == vlib_get_thread_index ()
-	  || vlib_thread_is_main_w_barrier ());
+  ASSERT (tls_session->thread_index == vlib_get_thread_index ());
 
   ctx = tls_ctx_get_w_thread (tls_session->opaque, tls_session->thread_index);
   ctx->flags |= TLS_CONN_F_PASSIVE_CLOSE;
-  tls_ctx_transport_close (ctx);
+  /* A read that leaves data pending will schedule the next read via RPC. */
+  tls_rx_after_disconnect (ctx, tls_session);
 }
 
 int
@@ -526,17 +579,130 @@ tls_app_session_cleanup (session_t * s, session_cleanup_ntf_t ntf)
   tls_ctx_free (ctx);
 }
 
+/* Undo a dtls migration on the thread that received the session clone: the tls
+ * context never arrived there, so its opaque still names the old context and
+ * must not be resolved. */
+static void
+dtls_migrate_abort_rpc (void *arg)
+{
+  session_handle_t new_sh = pointer_to_uword (arg);
+  session_t *new_s = session_get_from_handle_if_valid (new_sh);
+
+  if (!new_s)
+    return;
+
+  session_transport_cleanup (new_s);
+}
+
+/* Report a failed dtls connect and retire the half-open that the application
+ * holds as its connect handle.
+ *
+ * The half-open names this context by its connection index, and the
+ * SESSION_CTRL_EVT_MIGRATED handler frees the udp session as soon as the
+ * migration callback returns. Mark the half-open the way a completed migration
+ * does, then delete it: a detach that races the queued cleanup finds either a
+ * migration in progress (its terminal branch does not free the context) or no
+ * entry at all, never a live half-open naming a recycled tls context. The
+ * half-open belongs to the connecting application, so its deletion reaches that
+ * application's cleanup callback and not this context. */
+typedef struct dtls_migrate_fail_args_
+{
+  transport_connection_t tc;
+  u32 app_wrk_index;
+  u32 api_context;
+} dtls_migrate_fail_args_t;
+
+static void
+dtls_migrate_fail (void *arg)
+{
+  dtls_migrate_fail_args_t *args = arg;
+  app_worker_t *app_wrk;
+
+  ASSERT (vlib_get_thread_index () == transport_cl_thread ());
+
+  session_half_open_migrate_notify (&args->tc);
+  session_half_open_delete_notify (&args->tc);
+
+  app_wrk = app_worker_get_if_valid (args->app_wrk_index);
+  if (app_wrk)
+    app_worker_connect_notify (app_wrk, 0, SESSION_E_NOSUPPORT, args->api_context);
+
+  clib_mem_free (args);
+}
+
+/* The abort branch runs on the control thread, inside the migration callback,
+ * and the attach branch runs on the new worker; carry the app handles and the
+ * connection copy so the control thread can retire the half-open after the
+ * caller has moved on. */
+static void
+dtls_migrate_fail_on_cl_thread (tls_ctx_t *ctx)
+{
+  dtls_migrate_fail_args_t *args = clib_mem_alloc (sizeof (*args));
+
+  args->tc = ctx->connection;
+  args->app_wrk_index = ctx->parent_app_wrk_index;
+  args->api_context = ctx->parent_app_api_context;
+
+  if (vlib_get_thread_index () == transport_cl_thread ())
+    dtls_migrate_fail (args);
+  else
+    session_send_rpc_evt_to_thread_force (transport_cl_thread (), dtls_migrate_fail, args);
+}
+
+/* Terminate a dtls session whose context cannot be handed to another thread,
+ * instead of migrating it. Called on the thread that owns the session.
+ *
+ * dtls_connect () and tls_start_listen () already refuse an engine that
+ * registers no ctx_detach/ctx_attach, so this only guards an engine registered
+ * without them. The migration cannot complete: the new thread's session clone
+ * and this context are dropped, the half-open the application holds as its
+ * connect handle is retired, and the application is told the connect failed. */
+static void
+dtls_migrate_abort (tls_ctx_t *ctx, session_handle_t new_sh)
+{
+  clib_warning ("dtls session 0x%lx engine %U cannot detach its context for "
+		"migration to 0x%lx, dropping the session",
+		ctx->tls_session_handle, format_crypto_engine, (u32) ctx->tls_ctx_engine, new_sh);
+
+  dtls_migrate_fail_on_cl_thread (ctx);
+
+  /* The session clone prepared on the new thread holds the migrated udp
+   * connection and its local port. Drop it on the thread that owns it. */
+  session_send_rpc_evt_to_thread_force (session_thread_from_handle (new_sh), dtls_migrate_abort_rpc,
+					uword_to_pointer (new_sh, void *));
+
+  tls_ctx_free (ctx);
+}
+
 static void
 dtls_migrate_ctx (void *arg)
 {
   tls_ctx_t *ctx = (tls_ctx_t *) arg;
+  session_handle_t sh = ctx->tls_session_handle;
   u32 ctx_handle, thread_index;
   session_t *us;
 
-  thread_index = session_thread_from_handle (ctx->tls_session_handle);
+  thread_index = session_thread_from_handle (sh);
   ASSERT (thread_index == vlib_get_thread_index ());
 
   ctx_handle = tls_ctx_attach (ctx->tls_ctx_engine, thread_index, ctx);
+  if (PREDICT_FALSE (ctx_handle == TLS_INVALID_HANDLE))
+    {
+      /* tls_ctx_detach only hands over a context when the engine registers
+       * both slots, so this needs an engine that detaches but does not
+       * attach. There is no way to free an engine-owned detached copy, so
+       * log and drop it instead of installing a handle that does not
+       * resolve. The half-open the application holds as its connect handle
+       * is terminated and the application told the connect failed: the
+       * detach already released the original context slot, so leaving the
+       * half-open alive would let a later cleanup free a recycled one. */
+      clib_warning ("dtls session 0x%lx engine %U cannot attach the migrated "
+		    "context, dropping the migration",
+		    sh, format_crypto_engine, (u32) ctx->tls_ctx_engine);
+      dtls_migrate_fail_on_cl_thread (ctx);
+      dtls_migrate_abort_rpc (uword_to_pointer (sh, void *));
+      return;
+    }
   ctx = tls_ctx_get_w_thread (ctx_handle, thread_index);
   ctx->tls_ctx_handle = ctx_handle;
 
@@ -566,6 +732,14 @@ dtls_session_migrate_callback (session_t *us, session_handle_t new_sh)
   ctx = tls_ctx_get_w_thread (us->opaque, us->thread_index);
   ctx->tls_session_handle = new_sh;
   cloned_ctx = tls_ctx_detach (ctx);
+  if (PREDICT_FALSE (!cloned_ctx))
+    {
+      /* The engine registered no ctx_detach, so there is no context to hand
+       * to the new thread. Do not send the migration rpc with a NULL context
+       * and do not leave the session half-migrated. */
+      dtls_migrate_abort (ctx, new_sh);
+      return;
+    }
   ctx->flags |= TLS_CONN_F_MIGRATED;
   session_half_open_migrate_notify (&ctx->connection);
 
@@ -745,6 +919,17 @@ tls_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
     {
       clib_warning ("No tls engine_type available");
       return SESSION_E_NOCRYPTOENG;
+    }
+  /* A dtls listener's accepted sessions migrate the same way its connections
+   * do. Refuse the listener up front for an engine that cannot move a
+   * context between threads. */
+  if (sep->transport_proto == TRANSPORT_PROTO_DTLS &&
+      (!tls_vfts[engine_type].ctx_detach || !tls_vfts[engine_type].ctx_attach))
+    {
+      clib_warning ("tls engine %U has no ctx_detach/ctx_attach and cannot "
+		    "carry a dtls listener",
+		    format_crypto_engine, (u32) engine_type);
+      return SESSION_E_NOSUPPORT;
     }
 
   clib_memset (args, 0, sizeof (*args));
@@ -1204,6 +1389,7 @@ tls_session_attribute (u32 ctx_handle, clib_thread_index_t thread_index,
   switch (attr->type)
     {
     case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
+    case TRANSPORT_ENDPT_ATTR_TLS_SERVER_NAME:
       if (tls_ctx_attribute (ctx, 1 /* is_get */, attr) < 0)
 	return -1;
       break;
@@ -1280,6 +1466,16 @@ dtls_connect (transport_endpoint_cfg_t *tep)
       clib_warning ("No tls engine_type available");
       return -1;
     }
+  /* A dtls session moves to the worker that receives the first datagram, so
+   * the engine must be able to hand its context to another thread. Refuse the
+   * connection here instead of failing every migration later. */
+  if (!tls_vfts[engine_type].ctx_detach || !tls_vfts[engine_type].ctx_attach)
+    {
+      clib_warning ("tls engine %U has no ctx_detach/ctx_attach and cannot "
+		    "carry a dtls session",
+		    format_crypto_engine, (u32) engine_type);
+      return SESSION_E_NOSUPPORT;
+    }
 
   ctx_handle = tls_ctx_alloc_w_thread (engine_type, transport_cl_thread ());
   ctx = tls_ctx_get_w_thread (ctx_handle, transport_cl_thread ());
@@ -1309,7 +1505,12 @@ dtls_connect (transport_endpoint_cfg_t *tep)
   cargs->sep_ext.ns_index = app->ns_index;
   cargs->sep_ext.transport_flags = TRANSPORT_CFG_F_CONNECTED;
   if ((rv = vnet_connect (cargs)))
-    return rv;
+    {
+      tls_ctx_free (ctx);
+      return rv;
+    }
+
+  ctx->tls_session_handle = cargs->sh;
 
   TLS_DBG (1, "New DTLS connect request %x engine %d", ctx_handle,
 	   engine_type);
@@ -1390,9 +1591,68 @@ static const transport_proto_vft_t dtls_proto = {
   },
 };
 
+/* Slots that tls.c and tls_inlines.h call without a NULL check. An engine that
+ * leaves one of them unset registers successfully and turns into a NULL
+ * function pointer call on the first connection that reaches the slot, which
+ * is how the missing ctx_alloc_w_thread in tlsmbedtls stayed latent until
+ * listener allocation moved onto it.
+ *
+ * ctx_attach and ctx_detach are excluded: the mbedtls and picotls engines
+ * implement neither, so requiring them would reject both engines and disable
+ * TLS for them outright, which is a worse failure than the DTLS migration path
+ * that is their only caller. ctx_attribute, ctx_reinit_cachain and
+ * unformat_cfg are called behind a NULL test, and name only labels an engine;
+ * a missing one of those degrades the feature it serves instead of crashing,
+ * so they are not required here. */
+#define foreach_tls_engine_required_slot                                                           \
+  _ (ctx_alloc)                                                                                    \
+  _ (ctx_alloc_w_thread)                                                                           \
+  _ (ctx_free)                                                                                     \
+  _ (ctx_get)                                                                                      \
+  _ (ctx_get_w_thread)                                                                             \
+  _ (ctx_init_client)                                                                              \
+  _ (ctx_init_server)                                                                              \
+  _ (ctx_read)                                                                                     \
+  _ (ctx_write)                                                                                    \
+  _ (ctx_start_listen)                                                                             \
+  _ (ctx_stop_listen)                                                                              \
+  _ (ctx_transport_close)                                                                          \
+  _ (ctx_transport_reset)                                                                          \
+  _ (ctx_app_close)
+
+static const char *
+tls_engine_missing_slot (const tls_engine_vft_t *vft)
+{
+#define _(slot)                                                                                    \
+  if (!vft->slot)                                                                                  \
+    return #slot;
+  foreach_tls_engine_required_slot
+#undef _
+  {
+    return 0;
+  }
+}
+
 void
 tls_register_engine (const tls_engine_vft_t * vft, crypto_engine_type_t type)
 {
+  const char *missing_slot;
+
+  missing_slot = tls_engine_missing_slot (vft);
+  if (missing_slot)
+    {
+      /* Leave tls_vfts untouched so the engine is absent rather than half
+       * registered; callers then fail the endpoint with SESSION_E_NOCRYPTOENG
+       * instead of calling a NULL slot. */
+      clib_error_t *error =
+	clib_error_return (0,
+			   "tls engine %U (type %u) is missing the required %s slot, not "
+			   "registering it",
+			   format_crypto_engine, (u32) type, (u32) type, missing_slot);
+      clib_error_report (error);
+      return;
+    }
+
   vec_validate (tls_vfts, type);
   tls_vfts[type] = *vft;
 }

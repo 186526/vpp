@@ -1166,6 +1166,9 @@ mfib_entry_path_remove (fib_node_index_t mfib_entry_index,
 
             mfib_itf = mfib_entry_itf_find(msrc->mfes_itfs,
                                            rpath->frp_sw_if_index);
+            if (NULL == mfib_itf)
+              continue;
+
             was_accept = !!(MFIB_ITF_FLAG_ACCEPT & mfib_itf->mfi_flags);
 
             if (mfib_itf_update(mfib_itf,
@@ -1498,6 +1501,18 @@ mfib_entry_get_fib_index (fib_node_index_t mfib_entry_index)
     mfib_entry = mfib_entry_get(mfib_entry_index);
 
     return (mfib_entry->mfe_fib_index);
+}
+
+mfib_entry_flags_t
+mfib_entry_get_flags (fib_node_index_t mfib_entry_index)
+{
+  return mfib_entry_get (mfib_entry_index)->mfe_flags;
+}
+
+fib_rpf_id_t
+mfib_entry_get_rpf_id (fib_node_index_t mfib_entry_index)
+{
+  return mfib_entry_get (mfib_entry_index)->mfe_rpf_id;
 }
 
 const dpo_id_t*

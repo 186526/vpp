@@ -16,6 +16,9 @@ const char *http1_upgrade_proto_str[] = { "",
 #undef _
 };
 
+/* estimated http response/request overhead, excluded app headers and target */
+#define HTTP1_MESSAGE_OVERHEAD 256
+
 /**
  * http error boilerplate
  */
@@ -123,24 +126,26 @@ http1_send_error (http_ctx_t *hc, http_status_code_t ec, transport_send_params_t
   data = format (0, error_template, http_status_code_str[ec],
 		 format_http_time_now, hc);
   HTTP_DBG (3, "%v", data);
-  http_io_ts_write (hc, data, vec_len (data), sp);
+  /* if ts tx fifo can't buffer bytes we just close connecton */
+  if (PREDICT_TRUE (http_io_ts_write (hc, data, vec_len (data), sp, 1)))
+    http_io_ts_after_write (hc, 0);
   vec_free (data);
-  http_io_ts_after_write (hc, 0);
 }
 
-static int
-http1_read_message (http_ctx_t *hc, u8 *rx_buf)
+static u8 *
+http1_read_message (http_ctx_t *hc)
 {
   u32 max_deq;
+  u8 *rx_buf;
 
   max_deq = http_io_ts_max_read (hc);
   if (PREDICT_FALSE (max_deq == 0))
-    return -1;
+    return 0;
 
-  vec_validate (rx_buf, max_deq - 1);
+  rx_buf = http_get_rx_buf_len (hc, max_deq);
   http_io_ts_read (hc, rx_buf, max_deq, 1);
 
-  return 0;
+  return rx_buf;
 }
 
 static int
@@ -249,8 +254,8 @@ http1_parse_target (http_ctx_t *req, u8 *rx_buf)
 static int
 http1_parse_request_line (http_ctx_t *hc, http_ctx_t *req, u8 *rx_buf, http_status_code_t *ec)
 {
-  int i;
-  u32 next_line_offset, method_offset, target_len;
+  int i, target_len;
+  u32 next_line_offset, method_len, method_offset;
 
   /* request-line = method SP request-target SP HTTP-version CRLF */
   i = http_v_find_index (rx_buf, 8, 0, "\r\n");
@@ -277,28 +282,29 @@ http1_parse_request_line (http_ctx_t *hc, http_ctx_t *req, u8 *rx_buf, http_stat
    * In the interest of robustness, a server that is expecting to receive and
    * parse a request-line SHOULD ignore at least one empty line (CRLF)
    * received prior to the request-line.
-   */
+  */
   method_offset = rx_buf[0] == '\r' && rx_buf[1] == '\n' ? 2 : 0;
+  method_len = i - method_offset;
   /* parse method */
-  if (!memcmp (rx_buf + method_offset, "GET ", 4))
+  if (method_len >= 4 && !memcmp (rx_buf + method_offset, "GET ", 4))
     {
       HTTP_DBG (1, "GET method");
       req->method = HTTP_REQ_GET;
       req->target_path_offset = method_offset + 4;
     }
-  else if (!memcmp (rx_buf + method_offset, "POST ", 5))
+  else if (method_len >= 5 && !memcmp (rx_buf + method_offset, "POST ", 5))
     {
       HTTP_DBG (1, "POST method");
       req->method = HTTP_REQ_POST;
       req->target_path_offset = method_offset + 5;
     }
-  else if (!memcmp (rx_buf + method_offset, "PUT ", 4))
+  else if (method_len >= 4 && !memcmp (rx_buf + method_offset, "PUT ", 4))
     {
       HTTP_DBG (1, "PUT method");
       req->method = HTTP_REQ_PUT;
       req->target_path_offset = method_offset + 4;
     }
-  else if (!memcmp (rx_buf + method_offset, "CONNECT ", 8))
+  else if (method_len >= 8 && !memcmp (rx_buf + method_offset, "CONNECT ", 8))
     {
       HTTP_DBG (1, "CONNECT method");
       req->method = HTTP_REQ_CONNECT;
@@ -306,7 +312,7 @@ http1_parse_request_line (http_ctx_t *hc, http_ctx_t *req, u8 *rx_buf, http_stat
       req->target_path_offset = method_offset + 8;
       req->req_flags |= HTTP_REQ_F_IS_TUNNEL;
     }
-  else if (!memcmp (rx_buf + method_offset, "CONNECT-UDP ", 12) &&
+  else if (method_len >= 12 && !memcmp (rx_buf + method_offset, "CONNECT-UDP ", 12) &&
 	   (hc->flags & HTTP_CONN_F_CONNECT_UDP_DRAFT03))
     {
       HTTP_DBG (1, "CONNECT-UDP method");
@@ -316,7 +322,7 @@ http1_parse_request_line (http_ctx_t *hc, http_ctx_t *req, u8 *rx_buf, http_stat
       req->req_flags |= HTTP_REQ_F_IS_TUNNEL;
       req->req_flags |= HTTP_REQ_F_CONNECT_UDP_DRAFT03;
     }
-  else if (!memcmp (rx_buf + method_offset, "PRI ", 4))
+  else if (method_len >= 4 && !memcmp (rx_buf + method_offset, "PRI ", 4))
     {
       HTTP_DBG (1, "request start with PRI, upgrading to http/2");
       return 2;
@@ -368,6 +374,12 @@ http1_parse_request_line (http_ctx_t *hc, http_ctx_t *req, u8 *rx_buf, http_stat
   if (target_len < 1)
     {
       clib_warning ("request-target not present");
+      *ec = HTTP_STATUS_BAD_REQUEST;
+      return -1;
+    }
+  if (target_len > UINT16_MAX)
+    {
+      clib_warning ("request-target too long");
       *ec = HTTP_STATUS_BAD_REQUEST;
       return -1;
     }
@@ -846,11 +858,10 @@ http1_req_state_wait_transport_reply (http_ctx_t *hc, http_ctx_t *req, transport
   http_status_code_t ec;
   u8 *rx_buf;
 
-  rx_buf = http_get_rx_buf (hc);
-  rv = http1_read_message (hc, rx_buf);
+  rx_buf = http1_read_message (hc);
 
   /* Nothing yet, wait for data or timer expire */
-  if (rv)
+  if (!rx_buf)
     {
       HTTP_DBG (1, "no data to deq");
       return HTTP_SM_STOP;
@@ -940,11 +951,10 @@ http1_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
   u64 max_deq;
   u8 *rx_buf;
 
-  rx_buf = http_get_rx_buf (hc);
-  rv = http1_read_message (hc, rx_buf);
+  rx_buf = http1_read_message (hc);
 
   /* Nothing yet, wait for data or timer expire */
-  if (rv)
+  if (!rx_buf)
     return HTTP_SM_STOP;
 
   if (vec_len (rx_buf) < 8)
@@ -961,7 +971,7 @@ http1_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
 	  http1_conn_free_req (hc);
 	  hc->hc_parent_req_index = SESSION_INVALID_INDEX;
 	  http_conn_upgrade_version (hc, HTTP_VERSION_2);
-	  hc->flags |= HTTP_CONN_F_EXPECT_PREFACE;
+	  hc->rx_expect = HTTP2_RX_EXPECT_CLIENT_PREFACE;
 	  return HTTP_SM_STOP;
 	}
       goto error;
@@ -973,6 +983,14 @@ http1_req_state_wait_transport_method (http_ctx_t *hc, http_ctx_t *req, transpor
   rv = http1_identify_headers (req, rx_buf, &ec);
   if (rv)
     goto error;
+
+  /* RFC9112 3.2: Host is required even for absolute and authority-form */
+  if (req->host_header_index == ~0)
+    {
+      HTTP_DBG (1, "Host header missing");
+      ec = HTTP_STATUS_BAD_REQUEST;
+      goto error;
+    }
 
   http1_target_fixup (hc, req);
   http1_check_connection_upgrade (req, rx_buf);
@@ -1076,6 +1094,7 @@ http1_req_state_transport_io_more_data (http_ctx_t *hc, http_ctx_t *req,
   if (max_enq == 0)
     {
       HTTP_DBG (1, "app's rx fifo full");
+      http_stats_as_fifo_efull_inc (hc->c_thread_index);
       http_io_as_add_want_deq_ntf (req);
       return HTTP_SM_STOP;
     }
@@ -1131,6 +1150,7 @@ http1_req_state_tunnel_rx (http_ctx_t *hc, http_ctx_t *req, transport_send_param
   if (max_enq == 0)
     {
       HTTP_DBG (1, "app's rx fifo full");
+      http_stats_as_fifo_efull_inc (hc->c_thread_index);
       http_io_as_add_want_deq_ntf (req);
       return HTTP_SM_STOP;
     }
@@ -1230,6 +1250,7 @@ http1_req_state_udp_tunnel_rx_inline (http_ctx_t *hc, http_ctx_t *req, transport
       if (http_io_as_max_write (req) < dgram_size)
 	{
 	  HTTP_DBG (1, "app's rx fifo full");
+	  http_stats_as_fifo_efull_inc (hc->c_thread_index);
 	  http_io_as_add_want_deq_ntf (req);
 	  goto done;
 	}
@@ -1282,48 +1303,43 @@ http1_req_state_udp_tunnel_draft03_rx (http_ctx_t *hc, http_ctx_t *req, transpor
 static http_sm_result_t
 http1_req_state_wait_app_reply (http_ctx_t *hc, http_ctx_t *req, transport_send_params_t *sp)
 {
-  u8 *response;
   u32 max_enq;
   http_status_code_t sc;
   http_msg_t msg;
   http_sm_result_t sm_result = HTTP_SM_ERROR;
   http_req_state_t next_state = HTTP_REQ_STATE_WAIT_TRANSPORT_METHOD;
 
-  http_get_app_msg (req, &msg);
+  http_get_app_msg (req, &msg, 1);
 
-  if (msg.data.type >= HTTP_MSG_DATA_N_TYPES)
+  ASSERT (msg.data.type < HTTP_MSG_DATA_N_TYPES);
+  ASSERT (msg.type == HTTP_MSG_REPLY);
+  ASSERT (msg.code < HTTP_N_STATUS);
+
+  /* make sure ts tx fifo can actually buffer response message, this should be overestimated since
+   * not all app header names are in text format, cap it up to fifo size */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (
+	hc, clib_min (HTTP1_MESSAGE_OVERHEAD + (msg.data.headers_len << 1),
+		      http_io_ts_fifo_size (hc, 0)))))
     {
-      clib_warning ("no data");
-      sc = HTTP_STATUS_INTERNAL_ERROR;
-      goto error;
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
+      return HTTP_SM_STOP;
     }
 
-  if (msg.type != HTTP_MSG_REPLY)
-    {
-      clib_warning ("unexpected message type %d", msg.type);
-      sc = HTTP_STATUS_INTERNAL_ERROR;
-      goto error;
-    }
+  http_io_as_drain (req, sizeof (msg));
 
-  if (msg.code >= HTTP_N_STATUS)
-    {
-      clib_warning ("unsupported status code: %d", msg.code);
-      return HTTP_SM_ERROR;
-    }
-
-  response = http_get_tx_buf (hc);
+  vec_reset_length (http_tx_buf (hc));
   /*
    * Add "protocol layer" headers:
    * - current time
    * - server name
    * - data length
    */
-  response =
-    format (response, response_template, http_status_code_str[msg.code],
-	    /* Date */
-	    format_http_time_now, hc,
-	    /* Server */
-	    hc->app_name);
+  http_tx_buf (hc) = format (http_tx_buf (hc), response_template, http_status_code_str[msg.code],
+			     /* Date */
+			     format_http_time_now, hc,
+			     /* Server */
+			     hc->app_name);
 
   /* RFC9110 8.6: A server MUST NOT send Content-Length header field in a
    * 2xx (Successful) response to CONNECT or with a status code of 101
@@ -1337,8 +1353,8 @@ http1_req_state_wait_app_reply (http_ctx_t *hc, http_ctx_t *req, transport_send_
 		     HTTP_REQ_STATE_TUNNEL;
       if (req->upgrade_proto > HTTP_UPGRADE_PROTO_NA)
 	{
-	  response = format (response, connection_upgrade_template,
-			     http1_upgrade_proto_str[req->upgrade_proto]);
+	  http_tx_buf (hc) = format (http_tx_buf (hc), connection_upgrade_template,
+				     http1_upgrade_proto_str[req->upgrade_proto]);
 	  if (req->upgrade_proto == HTTP_UPGRADE_PROTO_CONNECT_UDP &&
 	      (hc->flags & HTTP_CONN_F_UDP_TUNNEL_DGRAM))
 	    next_state = HTTP_REQ_STATE_UDP_TUNNEL;
@@ -1350,26 +1366,28 @@ http1_req_state_wait_app_reply (http_ctx_t *hc, http_ctx_t *req, transport_send_
       req->capsule_ctx_rx.len = 0;
     }
   else
-    response = format (response, content_len_template, msg.data.body_len);
+    http_tx_buf (hc) = format (http_tx_buf (hc), content_len_template, msg.data.body_len);
 
   /* Add headers from app (if any) */
   if (msg.data.headers_len)
     {
       HTTP_DBG (0, "got headers from app, len %d", msg.data.headers_len);
-      http1_write_app_headers (req, &msg, &response);
+      http1_write_app_headers (req, &msg, &http_tx_buf (hc));
     }
   /* Add empty line after headers */
-  response = format (response, "\r\n");
-  HTTP_DBG (3, "%v", response);
+  http_tx_buf (hc) = format (http_tx_buf (hc), "\r\n");
+  HTTP_DBG (3, "%v", http_tx_buf (hc));
 
   max_enq = http_io_ts_max_write (hc, sp);
-  if (max_enq < vec_len (response))
+  if (max_enq < vec_len (http_tx_buf (hc)))
     {
       clib_warning ("sending status-line and headers failed!");
       sc = HTTP_STATUS_INTERNAL_ERROR;
       goto error;
     }
-  http_io_ts_write (hc, response, vec_len (response), sp);
+  /* if this assert adjust formula in the beginning where we try to provision ts fifo chunks */
+  ASSERT ((HTTP1_MESSAGE_OVERHEAD + (msg.data.headers_len << 1)) > vec_len (http_tx_buf (hc)));
+  http_io_ts_write (hc, http_tx_buf (hc), vec_len (http_tx_buf (hc)), sp, 0);
 
   if (msg.data.body_len)
     {
@@ -1402,29 +1420,34 @@ static http_sm_result_t
 http1_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send_params_t *sp)
 {
   http_msg_t msg;
-  u8 *request = 0, *target;
+  u8 *target;
   u32 max_enq;
   http_sm_result_t sm_result = HTTP_SM_ERROR;
   http_req_state_t next_state;
 
-  http_get_app_msg (req, &msg);
+  http_get_app_msg (req, &msg, 1);
 
-  if (msg.data.type >= HTTP_MSG_DATA_N_TYPES)
+  ASSERT (msg.data.type < HTTP_MSG_DATA_N_TYPES);
+  ASSERT (msg.type == HTTP_MSG_REQUEST);
+
+  /* make sure ts tx fifo can actually buffer request message, this should be overestimated since
+   * not all app header names are in text format, cap it up to fifo size */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (
+	hc,
+	clib_min (HTTP1_MESSAGE_OVERHEAD + (msg.data.headers_len << 1) + msg.data.target_path_len,
+		  http_io_ts_fifo_size (hc, 0)))))
     {
-      clib_warning ("no data");
-      goto error;
+      HTTP_DBG (1, "http_io_ts_provision_chunks failed");
+      http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
+      return HTTP_SM_STOP;
     }
 
-  if (msg.type != HTTP_MSG_REQUEST)
-    {
-      clib_warning ("unexpected message type %d", msg.type);
-      goto error;
-    }
+  http_io_as_drain (req, sizeof (msg));
 
   /* read request target */
   target = http_get_app_target (req, &msg);
 
-  request = http_get_tx_buf (hc);
+  vec_reset_length (http_tx_buf (hc));
   /* currently we support only GET and POST method */
   if (msg.method_type == HTTP_REQ_GET)
     {
@@ -1438,42 +1461,38 @@ http1_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send
        * - host
        * - user agent
        */
-      request = format (request, get_request_template,
-			/* target */
-			format_http_bytes, target, msg.data.target_path_len,
-			/* Host */
-			hc->host,
-			/* User-Agent */
-			hc->app_name);
+      http_tx_buf (hc) = format (http_tx_buf (hc), get_request_template,
+				 /* target */
+				 format_http_bytes, target, msg.data.target_path_len,
+				 /* Host */
+				 hc->host,
+				 /* User-Agent */
+				 hc->app_name);
 
       next_state = HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY;
       sm_result = HTTP_SM_STOP;
     }
   else if (msg.method_type == HTTP_REQ_POST)
     {
-      if (!msg.data.body_len)
-	{
-	  clib_warning ("POST request should include data");
-	  goto error;
-	}
       /*
        * Add "protocol layer" headers:
        * - host
        * - user agent
        * - content length
        */
-      request = format (request, post_request_template,
-			/* target */
-			format_http_bytes, target, msg.data.target_path_len,
-			/* Host */
-			hc->host,
-			/* User-Agent */
-			hc->app_name,
-			/* Content-Length */
-			msg.data.body_len);
+      http_tx_buf (hc) = format (http_tx_buf (hc), post_request_template,
+				 /* target */
+				 format_http_bytes, target, msg.data.target_path_len,
+				 /* Host */
+				 hc->host,
+				 /* User-Agent */
+				 hc->app_name,
+				 /* Content-Length */
+				 msg.data.body_len);
 
-      next_state = HTTP_REQ_STATE_APP_IO_MORE_DATA;
-      sm_result = HTTP_SM_CONTINUE;
+      next_state =
+	msg.data.body_len ? HTTP_REQ_STATE_APP_IO_MORE_DATA : HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY;
+      sm_result = msg.data.body_len ? HTTP_SM_CONTINUE : HTTP_SM_STOP;
     }
   else if (msg.method_type == HTTP_REQ_PUT)
     {
@@ -1483,14 +1502,13 @@ http1_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send
 	  /*
 	   * Streaming PUT with chunked transfer encoding
 	   */
-	  request =
-	    format (request, put_chunked_request_template,
-		    /* target */
-		    format_http_bytes, target, msg.data.target_path_len,
-		    /* Host */
-		    hc->host,
-		    /* User-Agent */
-		    hc->app_name);
+	  http_tx_buf (hc) = format (http_tx_buf (hc), put_chunked_request_template,
+				     /* target */
+				     format_http_bytes, target, msg.data.target_path_len,
+				     /* Host */
+				     hc->host,
+				     /* User-Agent */
+				     hc->app_name);
 
 	  /* For streaming, we need a different state */
 	  next_state = HTTP_REQ_STATE_APP_IO_MORE_STREAMING_DATA;
@@ -1506,16 +1524,15 @@ http1_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send
 	  /*
 	   * Regular PUT with Content-Length
 	   */
-	  request =
-	    format (request, put_request_template,
-		    /* target */
-		    format_http_bytes, target, msg.data.target_path_len,
-		    /* Host */
-		    hc->host,
-		    /* User-Agent */
-		    hc->app_name,
-		    /* Content-Length */
-		    msg.data.body_len);
+	  http_tx_buf (hc) = format (http_tx_buf (hc), put_request_template,
+				     /* target */
+				     format_http_bytes, target, msg.data.target_path_len,
+				     /* Host */
+				     hc->host,
+				     /* User-Agent */
+				     hc->app_name,
+				     /* Content-Length */
+				     msg.data.body_len);
 
 	  next_state = HTTP_REQ_STATE_APP_IO_MORE_DATA;
 	  sm_result = HTTP_SM_CONTINUE;
@@ -1532,20 +1549,23 @@ http1_req_state_wait_app_method (http_ctx_t *hc, http_ctx_t *req, transport_send
   if (msg.data.headers_len)
     {
       HTTP_DBG (0, "got headers from app, len %d", msg.data.headers_len);
-      http1_write_app_headers (req, &msg, &request);
+      http1_write_app_headers (req, &msg, &http_tx_buf (hc));
     }
   /* Add empty line after headers */
-  request = format (request, "\r\n");
-  HTTP_DBG (3, "%v", request);
+  http_tx_buf (hc) = format (http_tx_buf (hc), "\r\n");
+  HTTP_DBG (3, "%v", http_tx_buf (hc));
 
   max_enq = http_io_ts_max_write (hc, sp);
-  if (max_enq < vec_len (request))
+  if (max_enq < vec_len (http_tx_buf (hc)))
     {
       clib_warning ("sending request-line and headers failed!");
       sm_result = HTTP_SM_ERROR;
       goto error;
     }
-  http_io_ts_write (hc, request, vec_len (request), sp);
+  /* if this assert adjust formula in the beginning where we try to provision ts fifo chunks */
+  ASSERT ((HTTP1_MESSAGE_OVERHEAD + (msg.data.headers_len << 1) + msg.data.target_path_len) >
+	  vec_len (http_tx_buf (hc)));
+  http_io_ts_write (hc, http_tx_buf (hc), vec_len (http_tx_buf (hc)), sp, 0);
 
   if (next_state != HTTP_REQ_STATE_WAIT_TRANSPORT_REPLY)
     http_req_tx_buffer_init (req, &msg);
@@ -1580,6 +1600,7 @@ http1_req_state_app_io_more_data (http_ctx_t *hc, http_ctx_t *req, transport_sen
   if (max_write == 0)
     {
       HTTP_DBG (1, "ts tx fifo full");
+      http_stats_ts_fifo_efull_inc (hc->c_thread_index);
       goto check_fifo;
     }
 
@@ -1590,7 +1611,9 @@ http1_req_state_app_io_more_data (http_ctx_t *hc, http_ctx_t *req, transport_sen
       goto check_fifo;
     }
 
-  n_written = http_io_ts_write_segs (hc, seg, n_segs, sp);
+  n_written = http_io_ts_write_segs (hc, seg, n_segs, sp, 1);
+  if (PREDICT_FALSE (!n_written))
+    goto check_fifo;
 
   http_buffer_drain (hb, n_written);
   finished = http_buffer_bytes_left (hb) == 0;
@@ -1636,6 +1659,7 @@ http1_req_state_app_io_more_streaming_data (http_ctx_t *hc, http_ctx_t *req,
   if (max_write < chunk_sz_value_headroom)
     {
       HTTP_DBG (1, "ts tx fifo full - before write");
+      http_stats_ts_fifo_efull_inc (hc->c_thread_index);
       goto check_fifo;
     }
   chunk_size = http_buffer_get_segs (hb, max_write - chunk_sz_value_headroom,
@@ -1646,17 +1670,22 @@ http1_req_state_app_io_more_streaming_data (http_ctx_t *hc, http_ctx_t *req,
       HTTP_DBG (1, "streaming: no data available");
       return HTTP_SM_STOP;
     }
+  /* make sure ts tx fifo can actually buffer chunk */
+  if (PREDICT_FALSE (http_io_ts_provision_chunks (hc, chunk_size + chunk_sz_value_headroom)))
+    {
+      http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
+      goto check_fifo;
+    }
 
   /* Write chunk size in hex */
-  hdr_len =
-    snprintf ((char *) chunk_hdr, sizeof (chunk_hdr), "%x\r\n", chunk_size);
-  http_io_ts_write (hc, chunk_hdr, hdr_len, sp);
+  hdr_len = snprintf ((char *) chunk_hdr, sizeof (chunk_hdr), "%x\r\n", chunk_size);
+  http_io_ts_write (hc, chunk_hdr, hdr_len, sp, 0);
 
   /* Write chunk data */
-  n_written = http_io_ts_write_segs (hc, seg, n_segs, sp);
+  n_written = http_io_ts_write_segs (hc, seg, n_segs, sp, 0);
 
   /* Write chunk trailer */
-  http_io_ts_write (hc, (u8 *) "\r\n", 2, sp);
+  http_io_ts_write (hc, (u8 *) "\r\n", 2, sp, 0);
 
   http_buffer_drain (hb, n_written);
 
@@ -1664,7 +1693,7 @@ http1_req_state_app_io_more_streaming_data (http_ctx_t *hc, http_ctx_t *req,
   if (finished)
     {
       /* Send final chunk (0-sized) */
-      http_io_ts_write (hc, (u8 *) "0\r\n\r\n", 5, sp);
+      http_io_ts_write (hc, (u8 *) "0\r\n\r\n", 5, sp, 0);
 
       /* Finished transaction:
        * server back to HTTP_REQ_STATE_WAIT_TRANSPORT_METHOD
@@ -1699,11 +1728,14 @@ http1_req_state_tunnel_tx (http_ctx_t *hc, http_ctx_t *req, transport_send_param
   if (max_enq == 0)
     {
       HTTP_DBG (1, "ts tx fifo full");
+      http_stats_ts_fifo_efull_inc (hc->c_thread_index);
       goto check_fifo;
     }
   max_read = clib_min (max_enq, max_deq);
   http_io_as_read_segs (req, segs, &n_segs, max_read);
-  n_written = http_io_ts_write_segs (hc, segs, n_segs, sp);
+  n_written = http_io_ts_write_segs (hc, segs, n_segs, sp, 1);
+  if (PREDICT_FALSE (!n_written))
+    goto check_fifo;
   http_io_as_drain (req, n_written);
   http_io_ts_after_write (hc, 0);
 
@@ -1724,7 +1756,7 @@ http1_req_state_udp_tunnel_tx_inline (http_ctx_t *hc, http_ctx_t *req, transport
 
   HTTP_DBG (1, "udp tunnel received data from target");
 
-  buf = http_get_tx_buf (hc);
+  buf = http_tx_buf (hc);
   to_deq = http_io_as_max_read (req);
 
   while (to_deq > sizeof (hdr))
@@ -1743,6 +1775,14 @@ http1_req_state_udp_tunnel_tx_inline (http_ctx_t *hc, http_ctx_t *req, transport
 	  (hdr.data_length + HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD))
 	{
 	  HTTP_DBG (1, "ts tx fifo full");
+	  http_stats_ts_fifo_efull_inc (hc->c_thread_index);
+	  goto done;
+	}
+      /* make sure ts tx fifo can actually buffer capsule */
+      if (PREDICT_FALSE (http_io_ts_provision_chunks (
+	    hc, hdr.data_length + HTTP_UDP_PROXY_DATAGRAM_CAPSULE_OVERHEAD)))
+	{
+	  http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
 	  goto done;
 	}
 
@@ -1753,7 +1793,7 @@ http1_req_state_udp_tunnel_tx_inline (http_ctx_t *hc, http_ctx_t *req, transport
       http_io_as_peek (req, payload, hdr.data_length, sizeof (hdr));
       http_io_as_drain (req, dgram_size);
       /* send capsule */
-      http_io_ts_write (hc, buf, capsule_size, sp);
+      http_io_ts_write (hc, buf, capsule_size, sp, 0);
 
       written = 1;
       to_deq -= dgram_size;

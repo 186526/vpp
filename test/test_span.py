@@ -3,18 +3,24 @@
 import unittest
 
 from scapy.packet import Raw
-from scapy.layers.l2 import Ether, GRE
+from scapy.layers.l2 import Dot1Q, Ether, GRE
 from scapy.contrib.erspan import ERSPAN
 from scapy.layers.inet import IP, UDP
 from scapy.layers.vxlan import VXLAN
+from scapy.contrib.mpls import MPLS
 
 from framework import VppTestCase
 from asfframework import VppTestRunner
 from vpp_sub_interface import L2_VTR_OP, VppDot1QSubint, VppDot1ADSubint
+from vpp_bond_interface import VppBondInterface
 from vpp_gre_interface import VppGreInterface
 from vpp_vxlan_tunnel import VppVxlanTunnel
+from vpp_ipip_tun_interface import VppIpIpTunInterface
+from vpp_mpls_tunnel_interface import VppMPLSTunnelInterface
+from vpp_ip_route import VppRoutePath, VppMplsLabel
 from collections import namedtuple
-from vpp_papi import VppEnum
+from vpp_papi import MACAddress, VppEnum
+from vpp_papi_exceptions import UnexpectedApiReturnValueError
 from config import config
 
 Tag = namedtuple("Tag", ["dot1", "vlan"])
@@ -33,8 +39,8 @@ class TestSpan(VppTestCase):
         super(TestSpan, cls).setUpClass()
         # Test variables
         cls.pkts_per_burst = 257  # Number of packets per burst
-        # create 3 pg interfaces
-        cls.create_pg_interfaces(range(3))
+        # create 4 pg interfaces, the fourth receives vlan mirrors
+        cls.create_pg_interfaces(range(4))
 
         cls.bd_id = 55
         cls.sub_if = VppDot1QSubint(cls, cls.pg0, 100)
@@ -171,10 +177,224 @@ class TestSpan(VppTestCase):
             "%u != %u" % (len(cap1), len(cap2)),
         )
 
-        pkts1 = [(pkt[Ether] / pkt[IP] / pkt[UDP]) for pkt in cap1]
-        pkts2 = [(pkt[Ether] / pkt[IP] / pkt[UDP]) for pkt in cap2]
+        def packet_key(pkt):
+            ether = pkt[Ether]
+            ip = pkt[IP]
+            udp = ip[UDP]
+            return (
+                ether.src,
+                ether.dst,
+                ip.src,
+                ip.dst,
+                udp.sport,
+                udp.dport,
+                udp.len,
+                # The UDP length includes its 8-byte header, but not frame padding.
+                bytes(udp.payload)[: max(0, udp.len - 8)],
+            )
 
-        self.assertEqual(pkts1.sort(), pkts2.sort())
+        self.assertCountEqual(
+            [packet_key(pkt) for pkt in cap1], [packet_key(pkt) for pkt in cap2]
+        )
+
+    def vlan_stream(self, vlan, src_mac, dst_mac, src_ip, dst_ip, n_pkts, sport):
+        """n_pkts frames tagged vlan, from src to dst"""
+        pkts = []
+        sizes = self.pg_if_packet_sizes
+        for i in range(n_pkts):
+            pkt = (
+                Ether(src=src_mac, dst=dst_mac)
+                / Dot1Q(vlan=vlan)
+                / IP(src=src_ip, dst=dst_ip)
+                / UDP(sport=sport + i, dport=1234)
+                / Raw("span vlan test")
+            )
+            self.extend_packet(pkt, sizes[i % len(sizes)])
+            pkts.append(pkt)
+        return pkts
+
+    def verify_vlan_mirror(self, mirrored, sent, vlan):
+        """Every sent frame is mirrored whole, its vlan tag included"""
+        by_sport = {p[UDP].sport: p for p in mirrored}
+        self.assertEqual(len(by_sport), len(sent))
+        for original in sent:
+            mirror = by_sport[original[UDP].sport]
+            self.assertEqual(len(bytes(mirror)), len(bytes(original)))
+            self.assertEqual(mirror[Ether].src, original[Ether].src)
+            self.assertEqual(mirror[Ether].dst, original[Ether].dst)
+            self.assertEqual(mirror[Dot1Q].vlan, vlan)
+            self.assertEqual(mirror[IP].src, original[IP].src)
+            self.assertEqual(mirror[IP].dst, original[IP].dst)
+
+    def test_device_span_routed_vlan_subif(self):
+        """Device rx span of a routed vlan subinterface mirrors tagged frames"""
+
+        n_pkts = 6
+        # add_sub_if () replaces pg0.sub_if: other tests stream through the
+        # subinterface setUpClass created
+        self.addCleanup(setattr, self.pg0, "sub_if", type(self).sub_if)
+        subif = VppDot1QSubint(self, self.pg0, 2103)
+        self.addCleanup(subif.remove_vpp_config)
+        subif.admin_up()
+        subif.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            subif.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        # A routed subinterface takes the mac address of its parent, the one
+        # the L3 my-mac filter compares against.
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            20000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        forwarded = self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.assertEqual(len(forwarded), n_pkts)
+        # Routing pops the tag, the mirror keeps it
+        self.assertNotIn(Dot1Q, forwarded[0])
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
+
+        # Disabling the span source stops the mirroring, the traffic flows on
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index, state=0
+        )
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            21000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        self.pg3.assert_nothing_captured()
+
+    def test_device_span_vlan_subif_sibling_isolated(self):
+        """A device rx span mirrors its own vlan subinterface only"""
+
+        n_pkts = 6
+        self.addCleanup(setattr, self.pg0, "sub_if", type(self).sub_if)
+        span_source = VppDot1QSubint(self, self.pg0, 2103)
+        self.addCleanup(span_source.remove_vpp_config)
+        span_source.admin_up()
+        span_source.config_ip4()
+
+        sibling = VppDot1QSubint(self, self.pg0, 2104)
+        self.addCleanup(sibling.remove_vpp_config)
+        sibling.admin_up()
+        sibling.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            span_source.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            span_source.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            span_source.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            22000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
+
+        pkts = self.vlan_stream(
+            2104,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            sibling.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            23000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        self.pg3.assert_nothing_captured()
+
+    def test_device_span_bond_vlan_subif(self):
+        """Device rx span of a routed vlan subinterface on a bond"""
+
+        n_pkts = 6
+        bond = VppBondInterface(
+            self,
+            mode=VppEnum.vl_api_bond_mode_t.BOND_API_MODE_XOR,
+            use_custom_mac=1,
+            mac_address=MACAddress("02:fe:38:30:59:3c").packed,
+        )
+        self.addCleanup(bond.remove_vpp_config)
+        bond.add_vpp_config()
+        bond.admin_up()
+        bond.add_member_vpp_bond_interface(sw_if_index=self.pg0.sw_if_index)
+
+        subif = VppDot1QSubint(self, bond, 2103)
+        self.addCleanup(subif.remove_vpp_config)
+        subif.admin_up()
+        subif.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            subif.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            bond.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            24000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        forwarded = self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.assertEqual(len(forwarded), n_pkts)
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
 
     def test_device_span(self):
         """SPAN device rx mirror"""
@@ -207,6 +427,148 @@ class TestSpan(VppTestCase):
         self.xconnect(self.pg0.sw_if_index, self.pg1.sw_if_index, is_add=0)
 
         self.verify_capture(pg1_pkts, pg2_pkts)
+
+    def test_span_api_invalid_index(self):
+        """SPAN API rejects an invalid sw_if_index from/to"""
+
+        # larger than any interface, and deliberately not the ~0 sentinel
+        invalid_sw_if_index = 0xFFFFFFFE
+
+        with self.assertRaises(UnexpectedApiReturnValueError) as e:
+            self.vapi.sw_interface_span_enable_disable(
+                invalid_sw_if_index, self.pg2.sw_if_index
+            )
+        self.assertEqual(e.exception.retval, -2)  # VNET_API_ERROR_INVALID_SW_IF_INDEX
+
+        with self.assertRaises(UnexpectedApiReturnValueError) as e:
+            self.vapi.sw_interface_span_enable_disable(
+                self.pg0.sw_if_index, invalid_sw_if_index
+            )
+        self.assertEqual(e.exception.retval, -2)
+
+    def device_span_into(self, dst_if):
+        """Mirror a pg0 -> pg1 stream into dst_if with a device SPAN,
+        return what pg1 and pg2 received"""
+        self.xconnect(self.pg0.sw_if_index, self.pg1.sw_if_index)
+        pkts = self.create_stream(self.pg0, self.pg_if_packet_sizes)
+        self.pg0.add_stream(pkts)
+
+        self.vapi.sw_interface_span_enable_disable(
+            self.pg0.sw_if_index, dst_if.sw_if_index
+        )
+
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        n_pkts = len(pkts)
+        pg1_pkts = self.pg1.get_capture(n_pkts)
+        pg2_pkts = self.pg2.get_capture(n_pkts)
+
+        self.vapi.sw_interface_span_enable_disable(
+            self.pg0.sw_if_index, dst_if.sw_if_index, state=0
+        )
+        self.xconnect(self.pg0.sw_if_index, self.pg1.sw_if_index, is_add=0)
+        return pg1_pkts, pg2_pkts
+
+    def test_device_span_dst_gre_teb(self):
+        """SPAN device rx mirror into gre-teb"""
+
+        gre_if = VppGreInterface(
+            self,
+            self.pg2.local_ip4,
+            self.pg2.remote_ip4,
+            type=(VppEnum.vl_api_gre_tunnel_type_t.GRE_API_TUNNEL_TYPE_TEB),
+        )
+        gre_if.add_vpp_config()
+        gre_if.admin_up()
+
+        pg1_pkts, pg2_pkts = self.device_span_into(gre_if)
+        gre_if.remove_vpp_config()
+
+        self.verify_capture(pg1_pkts, [self.decap_gre(p) for p in pg2_pkts])
+
+    def test_device_span_dst_mpls_l2(self):
+        """SPAN device rx mirror into an l2 mpls tunnel"""
+
+        mpls_tun = VppMPLSTunnelInterface(
+            self,
+            [
+                VppRoutePath(
+                    self.pg2.remote_ip4,
+                    self.pg2.sw_if_index,
+                    labels=[VppMplsLabel(33)],
+                )
+            ],
+            is_l2=1,
+        )
+        mpls_tun.add_vpp_config()
+        mpls_tun.admin_up()
+
+        pg1_pkts, pg2_pkts = self.device_span_into(mpls_tun)
+        mpls_tun.remove_vpp_config()
+
+        for p in pg2_pkts:
+            self.assertEqual(p[MPLS].label, 33)
+        self.verify_capture(pg1_pkts, [Ether(bytes(p[MPLS].payload)) for p in pg2_pkts])
+
+    def assert_span_dst_refused(self, dst_if):
+        """A SPAN into dst_if, which can't send the mirrored frames, is
+        refused, device and l2 alike"""
+        for is_l2 in (0, 1):
+            try:
+                with self.vapi.assert_negative_api_retval():
+                    self.vapi.sw_interface_span_enable_disable(
+                        self.pg0.sw_if_index, dst_if.sw_if_index, is_l2=is_l2
+                    )
+            except UnexpectedApiReturnValueError:
+                #
+                # Accepted: remove the SPAN before failing, or the traffic of
+                # the next tests is mirrored into dst_if. tearDown deletes
+                # dst_if, but not a SPAN into it.
+                #
+                self.vapi.sw_interface_span_enable_disable(
+                    self.pg0.sw_if_index, dst_if.sw_if_index, state=0, is_l2=is_l2
+                )
+                raise
+            self.assertEqual(len(self.vapi.sw_interface_span_dump(is_l2=is_l2)), 0)
+
+    def test_span_dst_gre_l3(self):
+        """SPAN into an l3 gre tunnel is refused"""
+
+        gre_if = VppGreInterface(self, self.pg2.local_ip4, self.pg2.remote_ip4)
+        gre_if.add_vpp_config()
+
+        self.assert_span_dst_refused(gre_if)
+        gre_if.remove_vpp_config()
+
+    def test_span_dst_ipip(self):
+        """SPAN into an ipip tunnel is refused"""
+
+        ipip_if = VppIpIpTunInterface(
+            self, self.pg2, self.pg2.local_ip4, self.pg2.remote_ip4
+        )
+        ipip_if.add_vpp_config()
+
+        self.assert_span_dst_refused(ipip_if)
+        ipip_if.remove_vpp_config()
+
+    def test_span_dst_mpls_l3(self):
+        """SPAN into an l3 mpls tunnel is refused"""
+
+        mpls_tun = VppMPLSTunnelInterface(
+            self,
+            [
+                VppRoutePath(
+                    self.pg2.remote_ip4,
+                    self.pg2.sw_if_index,
+                    labels=[VppMplsLabel(33)],
+                )
+            ],
+        )
+        mpls_tun.add_vpp_config()
+
+        self.assert_span_dst_refused(mpls_tun)
+        mpls_tun.remove_vpp_config()
 
     def test_span_l2_rx(self):
         """SPAN l2 rx mirror"""
@@ -333,6 +695,91 @@ class TestSpan(VppTestCase):
         self.xconnect(self.sub_if.sw_if_index, self.pg1.sw_if_index, is_add=0)
 
         self.verify_capture(pg1_pkts, pg2_decaped)
+
+    def test_span_l2_rx_dst_two_gre_erspan_share_sequence(self):
+        """SPAN l2 rx mirror into two gre-erspan sharing a sequence object"""
+
+        self.sub_if.admin_up()
+
+        gre_if1 = VppGreInterface(
+            self,
+            self.pg2.local_ip4,
+            self.pg2.remote_ip4,
+            session=543,
+            type=(VppEnum.vl_api_gre_tunnel_type_t.GRE_API_TUNNEL_TYPE_ERSPAN),
+        )
+        gre_if2 = VppGreInterface(
+            self,
+            self.pg2.local_ip4,
+            self.pg2.remote_ip4,
+            session=544,
+            type=(VppEnum.vl_api_gre_tunnel_type_t.GRE_API_TUNNEL_TYPE_ERSPAN),
+        )
+
+        gre_if1.add_vpp_config()
+        gre_if2.add_vpp_config()
+        gre_if1.admin_up()
+        gre_if2.admin_up()
+        self.bridge(gre_if1.sw_if_index)
+        self.bridge(gre_if2.sw_if_index)
+        self.xconnect(self.sub_if.sw_if_index, self.pg1.sw_if_index)
+
+        pkts = self.create_stream(self.pg0, self.pg_if_packet_sizes, do_dot1=True)[:4]
+        self.pg0.add_stream(pkts)
+        self.vapi.sw_interface_span_enable_disable(
+            self.sub_if.sw_if_index, gre_if1.sw_if_index, is_l2=1
+        )
+        self.vapi.sw_interface_span_enable_disable(
+            self.sub_if.sw_if_index, gre_if2.sw_if_index, is_l2=1
+        )
+
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(len(pkts))
+        mirrored = self.pg2.get_capture(2 * len(pkts))
+        sessions = {packet[ERSPAN].session_id for packet in mirrored}
+        self.assertEqual(sessions, {543, 544})
+
+        sequence_numbers = []
+        for packet in mirrored:
+            self.decap_erspan(packet, packet[ERSPAN].session_id)
+            gre_bytes = bytes(packet[GRE])
+            self.assertEqual(int.from_bytes(gre_bytes[0:2], "big") & 0x1000, 0x1000)
+            sequence_numbers.append(int.from_bytes(gre_bytes[4:8], "big"))
+
+        self.assertEqual(
+            sorted(sequence_numbers),
+            list(range(min(sequence_numbers), min(sequence_numbers) + len(mirrored))),
+        )
+
+        self.vapi.sw_interface_span_enable_disable(
+            self.sub_if.sw_if_index, gre_if1.sw_if_index, state=0, is_l2=1
+        )
+        self.bridge(gre_if1.sw_if_index, is_add=0)
+        gre_if1.remove_vpp_config()
+
+        pkts = self.create_stream(self.pg0, self.pg_if_packet_sizes, do_dot1=True)[:2]
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(len(pkts))
+        mirrored = self.pg2.get_capture(len(pkts))
+        self.assertEqual({packet[ERSPAN].session_id for packet in mirrored}, {544})
+        remaining_sequence_numbers = []
+        for packet in mirrored:
+            self.decap_erspan(packet, 544)
+            gre_bytes = bytes(packet[GRE])
+            remaining_sequence_numbers.append(int.from_bytes(gre_bytes[4:8], "big"))
+        self.assertTrue(min(remaining_sequence_numbers) > max(sequence_numbers))
+
+        self.vapi.sw_interface_span_enable_disable(
+            self.sub_if.sw_if_index, gre_if2.sw_if_index, state=0, is_l2=1
+        )
+        self.bridge(gre_if2.sw_if_index, is_add=0)
+        gre_if2.remove_vpp_config()
+        self.xconnect(self.sub_if.sw_if_index, self.pg1.sw_if_index, is_add=0)
 
     def test_span_l2_rx_dst_gre_subif_vtr(self):
         """SPAN l2 rx mirror into gre-subif+vtr"""

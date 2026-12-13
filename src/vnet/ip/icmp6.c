@@ -542,9 +542,32 @@ icmp6_register_type (vlib_main_t * vm, icmp6_type_t type, u32 node_index)
 {
   icmp6_main_t *im = &icmp6_main;
 
-  ASSERT ((int) type < ARRAY_LEN (im->input_next_index_by_type));
+  /* The type indexes input_next_index_by_type; an ASSERT alone is compiled
+   * out of release builds, leaving the index unchecked. */
+  if ((u32) type >= ARRAY_LEN (im->input_next_index_by_type))
+    {
+      clib_warning ("invalid ICMP6 type %u", (u32) type);
+      return;
+    }
+
   im->input_next_index_by_type[type]
     = vlib_node_add_next (vm, ip6_icmp_input_node.index, node_index);
+}
+
+void
+icmp6_unregister_type (icmp6_type_t type)
+{
+  icmp6_main_t *im = &icmp6_main;
+
+  if ((u32) type >= ARRAY_LEN (im->input_next_index_by_type))
+    {
+      clib_warning ("invalid ICMP6 type %u", (u32) type);
+      return;
+    }
+
+  /* Restore the default dispatch for the type: ip6-punt, as icmp6_init sets
+   * it for every entry. */
+  im->input_next_index_by_type[type] = ICMP_INPUT_NEXT_PUNT;
 }
 
 static clib_error_t *
@@ -570,7 +593,7 @@ icmp6_init (vlib_main_t * vm)
 #undef _
 
   cm->type_and_code_by_name = hash_create_string (0, sizeof (uword));
-#define _(a,n,t) hash_set_mem (cm->type_by_name, #t, (n) | (ICMP6_##a << 8));
+#define _(a, n, t) hash_set_mem (cm->type_and_code_by_name, #t, (n) | (ICMP6_##a << 8));
   foreach_icmp6_code;
 #undef _
 

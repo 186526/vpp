@@ -13,7 +13,7 @@ from vpp_qemu_utils import (
 )
 from vpp_iperf import start_iperf, stop_iperf
 from framework import VppTestCase
-from asfframework import VppTestRunner, tag_fixme_debian12, is_distro_debian12
+from asfframework import VppTestRunner, tag_run_solo
 from config import config
 from vpp_papi import VppEnum
 import time
@@ -23,6 +23,7 @@ from vm_test_config import test_config
 import random
 import string
 import subprocess
+import fcntl
 
 #
 # Tests for:
@@ -75,18 +76,49 @@ class TestSelector:
 
 
 # Test Config variables
-af_packet_config = test_config["af_packet"]
 af_xdp_config = test_config["af_xdp"]
 layer2 = test_config["L2"]
 layer3 = test_config["L3"]
 
 
+@tag_run_solo
+class AfXDPTestLockMixin:
+    @classmethod
+    def setUpClass(cls):
+        cls.af_xdp_lock_file = open("/tmp/vpp_af_xdp_test.lock", "w")
+        attempt = 0
+        while True:
+            try:
+                fcntl.flock(cls.af_xdp_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                attempt += 1
+                if attempt > 120:
+                    cls.af_xdp_lock_file.close()
+                    raise Exception("Could not acquire lock for AF_XDP tests")
+                time.sleep(1)
+
+        try:
+            super().setUpClass()
+        except Exception:
+            fcntl.flock(cls.af_xdp_lock_file, fcntl.LOCK_UN)
+            cls.af_xdp_lock_file.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            if hasattr(cls, "af_xdp_lock_file"):
+                fcntl.flock(cls.af_xdp_lock_file, fcntl.LOCK_UN)
+                cls.af_xdp_lock_file.close()
+                del cls.af_xdp_lock_file
+
+
 def create_test(test_name, test, ip_version, mtu):
     """Create and return a unittest method for a test."""
 
-    @unittest.skipIf(
-        is_distro_debian12, "FIXME intermittent test failures on debian12 distro"
-    )
     @unittest.skipIf(
         config.skip_netns_tests, "netns not available or disabled from cli"
     )
@@ -115,6 +147,7 @@ def create_test(test_name, test, ip_version, mtu):
                 server_only=True,
                 server_args=f"-p {self.iperf_port}",
                 logger=self.logger,
+                cpus=self.helper_affinity(),
             )
             # Send traffic between iperf client & server
             self.assertTrue(
@@ -128,6 +161,7 @@ def create_test(test_name, test, ip_version, mtu):
                     client_only=True,
                     duration=2,
                     logger=self.logger,
+                    cpus=self.helper_affinity(),
                 )
             )
         else:
@@ -158,8 +192,16 @@ def generate_vpp_interface_tests(tests, test_class):
             if_type == "af_xdp" for if_type in client_if_types + server_if_types
         )
 
-        # MTU <= 2048 Bytes for af_xdp interfaces
-        if contains_af_xdp:
+        contains_af_xdp_mb = any(
+            test.get("client_if_multi_buffer", 0)
+            or test.get("server_if_multi_buffer", 0)
+            for if_type in client_if_types + server_if_types
+            if if_type == "af_xdp"
+        )
+
+        # af_xdp single-buffer is limited to one XDP buffer (<=2048 bytes).
+        # af_xdp multi-buffer chains multiple XDP buffers so larger MTUs are valid.
+        if contains_af_xdp and not contains_af_xdp_mb:
             return [mtu for mtu in test_config["mtus"] if mtu <= 2048]
         else:
             return test_config["mtus"]
@@ -174,11 +216,13 @@ def generate_vpp_interface_tests(tests, test_class):
                     + f"gso_{test.get('client_if_gso', 0)}_"
                     + f"gro_{test.get('client_if_gro', 0)}_"
                     + f"checksum_{test.get('client_if_checksum_offload', 0)}_"
+                    + f"mb_{test.get('client_if_multi_buffer', 0)}_"
                     + f"to_server_{test['server_if_type']}"
                     + f"_v{test['server_if_version']}_"
                     + f"gso_{test.get('server_if_gso', 0)}_"
                     + f"gro_{test.get('server_if_gro', 0)}_"
                     + f"checksum_{test.get('server_if_checksum_offload', 0)}_"
+                    + f"mb_{test.get('server_if_multi_buffer', 0)}_"
                     + f"mtu_{mtu}_mode_{test['x_connect_mode']}_"
                     + f"tcp_ipv{ip_version}"
                 )
@@ -188,7 +232,6 @@ def generate_vpp_interface_tests(tests, test_class):
                 setattr(test_class, test_name, test_func)
 
 
-@tag_fixme_debian12
 class TestVPPInterfacesQemu:
     """Test VPP interfaces inside a QEMU VM for IPv4/v6.
 
@@ -196,6 +239,9 @@ class TestVPPInterfacesQemu:
     Linux_ns1--iperfClient--host-int1--vpp-af_packet-int1--VPP-BD
              --vppaf_packet_int2--host-int2--iperfServer--Linux_ns2
     """
+
+    # The iperf client and server run concurrently with VPP.
+    helper_count = 2
 
     def setUpTestToplogy(self, test, ip_version):
         """Setup the test topology.
@@ -205,6 +251,18 @@ class TestVPPInterfacesQemu:
         3. Enable desired vif features such as GSO & GRO.
         3. Cross-Connect interfaces in VPP using L2 or L3.
         """
+
+        # Initialize teardown state before any setup operation can fail.
+        self.tap_interfaces = []
+        self.memif_interfaces = []
+        self.ingress_if_idxes = []
+        self.egress_if_idxes = []
+        self.vpp_interfaces = []
+        self.linux_interfaces = []
+        self.iprf_client_host_interface_on_linux = None
+        self.iprf_client_host_interface_on_vpp = None
+        self.iprf_server_host_interface_on_linux = None
+        self.iprf_server_host_interface_on_vpp = None
 
         # Need to support multiple interface types as the memif interface
         # in VPP is connected to the iPerf client & server by x-connecting
@@ -241,9 +299,7 @@ class TestVPPInterfacesQemu:
         )
         vpp_server_nexthop = str(ip_interface(vpp_server_prefix).ip)
         # Create unique namespaces for iperf client & iperf server to
-        # prevent conflicts when TEST_JOBS > 1
-        self.client_namespace = test_config["client_namespace"] + str(test["id"])
-        self.server_namespace = test_config["server_namespace"] + str(test["id"])
+        # prevent conflicts with parallel or interrupted test runs.
         self.ns_history_file = (
             f"{config.tmp_dir}/vpp-unittest-{self.__class__.__name__}/history_ns.txt"
         )
@@ -251,44 +307,35 @@ class TestVPPInterfacesQemu:
             f"{config.tmp_dir}/vpp-unittest-{self.__class__.__name__}/history_if.txt"
         )
         delete_all_namespaces(self.ns_history_file)
-        create_namespace(
-            self.ns_history_file, ns=[self.client_namespace, self.server_namespace]
+        self.client_namespace = create_namespace(
+            self.ns_history_file, prefix=test_config["client_namespace"]
+        )
+        self.server_namespace = create_namespace(
+            self.ns_history_file, prefix=test_config["server_namespace"]
         )
         # Set a unique iPerf port for parallel server and client runs
         self.iperf_port = 5000 + test["id"]
-        # IPerf client & server ingress/egress interface indexes in VPP
-        self.tap_interfaces = []
-        self.memif_interfaces = []
-        self.ingress_if_idxes = []
-        self.egress_if_idxes = []
-        self.vpp_interfaces = []
-        self.linux_interfaces = []
         enable_client_if_gso = test.get("client_if_gso", 0)
         enable_server_if_gso = test.get("server_if_gso", 0)
         enable_client_if_gro = test.get("client_if_gro", 0)
         enable_server_if_gro = test.get("server_if_gro", 0)
         enable_client_if_checksum_offload = test.get("client_if_checksum_offload", 0)
         enable_server_if_checksum_offload = test.get("server_if_checksum_offload", 0)
+        enable_client_if_multi_buffer = test.get("client_if_multi_buffer", 0)
+        enable_server_if_multi_buffer = test.get("server_if_multi_buffer", 0)
+        client_if_busy_poll_usecs = test.get("client_if_busy_poll_usecs", 0)
+        server_if_busy_poll_usecs = test.get("server_if_busy_poll_usecs", 0)
+        client_if_busy_poll_budget = test.get("client_if_busy_poll_budget", 0)
+        server_if_busy_poll_budget = test.get("server_if_busy_poll_budget", 0)
 
-        # Create unique host interfaces in Linux and VPP for connecting to iperf
-        # client & iperf server to prevent conflicts when TEST_JOBS > 1
-        self.iprf_client_host_interface_on_linux = af_packet_config[
-            "iprf_client_interface_on_linux"
-        ] + str(test["id"])
-        self.iprf_client_host_interface_on_vpp = af_packet_config[
-            "iprf_client_interface_on_vpp"
-        ] + str(test["id"])
-        self.iprf_server_host_interface_on_linux = af_packet_config[
-            "iprf_server_interface_on_linux"
-        ] + str(test["id"])
-        self.iprf_server_host_interface_on_vpp = af_packet_config[
-            "iprf_server_interface_on_vpp"
-        ] + str(test["id"])
         # Handle client interface types
         delete_all_host_interfaces(self.if_history_name)
         for client_if_type in client_if_types:
             if client_if_type == "af_packet":
-                create_host_interface(
+                (
+                    self.iprf_client_host_interface_on_linux,
+                    self.iprf_client_host_interface_on_vpp,
+                ) = create_host_interface(
                     self.if_history_name,
                     self.client_namespace,
                     (
@@ -301,8 +348,6 @@ class TestVPPInterfacesQemu:
                         if x_connect_mode == "L2"
                         else layer3["client_ip6_prefix"]
                     ),
-                    vpp_if_name=self.iprf_client_host_interface_on_vpp,
-                    host_if_name=self.iprf_client_host_interface_on_linux,
                 )
                 self.ingress_if_idx = self.create_af_packet(
                     version=client_if_version,
@@ -388,6 +433,9 @@ class TestVPPInterfacesQemu:
                         else layer3["client_ip6_prefix"]
                     ),
                     version=client_if_version,
+                    multi_buffer=enable_client_if_multi_buffer,
+                    busy_poll_usecs=client_if_busy_poll_usecs,
+                    busy_poll_budget=client_if_busy_poll_budget,
                 )
             else:
                 print(
@@ -397,13 +445,14 @@ class TestVPPInterfacesQemu:
                 sys.exit(1)
         for server_if_type in server_if_types:
             if server_if_type == "af_packet":
-                create_host_interface(
+                (
+                    self.iprf_server_host_interface_on_linux,
+                    self.iprf_server_host_interface_on_vpp,
+                ) = create_host_interface(
                     self.if_history_name,
                     self.server_namespace,
                     server_ip4_prefix,
                     server_ip6_prefix,
-                    vpp_if_name=self.iprf_server_host_interface_on_vpp,
-                    host_if_name=self.iprf_server_host_interface_on_linux,
                 )
                 self.egress_if_idx = self.create_af_packet(
                     version=server_if_version,
@@ -471,6 +520,9 @@ class TestVPPInterfacesQemu:
                     ip4_prefix=server_ip4_prefix,
                     ip6_prefix=server_ip6_prefix,
                     version=server_if_version,
+                    multi_buffer=enable_server_if_multi_buffer,
+                    busy_poll_usecs=server_if_busy_poll_usecs,
+                    busy_poll_budget=server_if_busy_poll_budget,
                 )
             else:
                 print(
@@ -575,13 +627,13 @@ class TestVPPInterfacesQemu:
         # Delete VRF tables
         try:
             self.vapi.ip_table_add_del_v2(
-                is_add=0, table={"table_id": layer3["ip4_vrf"]}
+                is_add=0, table={"table_id": layer3["ip4_vrf"], "is_ip6": 0}
             )
         except Exception:
             pass
         try:
             self.vapi.ip_table_add_del_v2(
-                is_add=0, table={"table_id": layer3["ip6_vrf"]}
+                is_add=0, table={"table_id": layer3["ip6_vrf"], "is_ip6": 1}
             )
         except Exception:
             pass
@@ -828,7 +880,16 @@ class TestVPPInterfacesQemu:
             return False
 
     def create_af_xdp(
-        self, namespace, host_side_name, vpp_side_name, ip4_prefix, ip6_prefix, version
+        self,
+        namespace,
+        host_side_name,
+        vpp_side_name,
+        ip4_prefix,
+        ip6_prefix,
+        version,
+        multi_buffer=0,
+        busy_poll_usecs=0,
+        busy_poll_budget=0,
     ):
         """Create an AF_XDP interface and configure it in VPP and Linux."""
         try:
@@ -918,9 +979,14 @@ class TestVPPInterfacesQemu:
             # Add delay to ensure host interface is fully initialized
             time.sleep(1)
 
+            af_xdp_flags = VppEnum.vl_api_af_xdp_flag_t
+            flags = 0
+            if multi_buffer:
+                flags |= af_xdp_flags.AF_XDP_API_FLAGS_MULTI_BUFFER
             api_args = {
                 "host_if": unique_vpp_side_name,
                 "rxq_num": 1,
+                "flags": flags,
             }
 
             # Clean any stale XDP sockets
@@ -940,6 +1006,12 @@ class TestVPPInterfacesQemu:
                         result = self.vapi.af_xdp_create_v2(**api_args)
                     elif version == 3:
                         result = self.vapi.af_xdp_create_v3(**api_args)
+                    elif version == 4:
+                        result = self.vapi.af_xdp_create_v4(
+                            **api_args,
+                            busy_poll_usecs=busy_poll_usecs,
+                            busy_poll_budget=busy_poll_budget,
+                        )
                     else:
                         raise ValueError(f"Unsupported AF_XDP version: {version}")
                     break
@@ -956,6 +1028,15 @@ class TestVPPInterfacesQemu:
                 )
 
             sw_if_index = result.sw_if_index
+
+            if busy_poll_usecs or busy_poll_budget:
+                expected_usecs = busy_poll_usecs or 20
+                expected_budget = busy_poll_budget or 64
+                hardware = self.vapi.cli(f"show hardware-interfaces {sw_if_index}")
+                self.assertIn(
+                    f"busy-poll usecs {expected_usecs} budget {expected_budget}",
+                    hardware,
+                )
 
             # Set interface up
             self.vapi.sw_interface_set_flags(sw_if_index=sw_if_index, flags=1)

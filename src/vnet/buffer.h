@@ -208,9 +208,10 @@ typedef struct
 		u8 save_rewrite_length;
 		u8 ip_proto;	/* protocol in ip header */
 		u8 icmp_type_or_tcp_flags;
+		u8 is_fragment : 1;
 		u8 is_non_first_fragment : 1;
 		u8 l4_hdr_truncated : 1;
-		u8 unused : 6;
+		u8 unused : 5;
 		u32 tcp_seq_number;
 	      };
 	      /* full reassembly output variables */
@@ -458,7 +459,6 @@ typedef struct
     /* cnat session */
     struct
     {
-      u64 generic_flow_id : 24; /* unique identifier for the flow */
       u64 rrw_next_index : 24;	/* next adj-index to be used for reverse flow */
       u64 rrw_next_node : 8;	/* next-node to be used for reverse flow */
       u64 state : 4;		/* new flow / return / etc... */
@@ -532,12 +532,12 @@ STATIC_ASSERT (sizeof (vnet_buffer_opaque2_t) ==
    vnet_buffer (b)->l4_hdr_offset - vnet_buffer (b)->l3_hdr_offset +          \
    gso_mtu_tunnel_size (b))
 
-format_function_t format_vnet_buffer_no_chain;
+__clib_export format_function_t format_vnet_buffer_no_chain;
 format_function_t format_vnet_buffer;
 format_function_t format_vnet_buffer_offload;
-format_function_t format_vnet_buffer_flags;
-format_function_t format_vnet_buffer_opaque;
-format_function_t format_vnet_buffer_opaque2;
+__clib_export format_function_t format_vnet_buffer_flags;
+__clib_export format_function_t format_vnet_buffer_opaque;
+__clib_export format_function_t format_vnet_buffer_opaque2;
 
 static_always_inline void
 vnet_buffer_offload_flags_set (vlib_buffer_t *b, vnet_buffer_oflags_t oflags)

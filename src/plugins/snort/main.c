@@ -55,6 +55,34 @@ snort_instance_get_index_by_name (vlib_main_t *vm, const char *name,
 }
 
 __clib_export int
+snort_instance_disconnect_all (vlib_main_t *vm, u32 instance_index)
+{
+  snort_main_t *sm = &snort_main;
+  snort_client_t *c = 0;
+  snort_client_qpair_t *qp;
+
+  if (instance_index == ~0)
+    {
+      return 0;
+    }
+
+  pool_foreach (c, sm->clients)
+    {
+      u32 client_index = c - sm->clients;
+      vec_foreach (qp, c->qpairs)
+	{
+	  if (qp->instance_index == instance_index)
+	    {
+	      snort_client_disconnect (vm, client_index);
+	      break;
+	    }
+	}
+    }
+
+  return 0;
+}
+
+__clib_export int
 snort_instance_create (vlib_main_t *vm, snort_instance_create_args_t *args,
 		       char *fmt, ...)
 
@@ -142,6 +170,7 @@ snort_instance_create (vlib_main_t *vm, snort_instance_create_args_t *args,
   si->drop_on_disconnect = args->drop_on_disconnect;
   si->qpairs_per_thread = qpairs_per_thread;
   si->ip4_hash_fn = vnet_hash_default_function (VNET_HASH_FN_TYPE_IP4);
+  si->ip6_hash_fn = vnet_hash_default_function (VNET_HASH_FN_TYPE_IP6);
 
   index = si - sm->instances;
   hash_set_mem (sm->instance_by_name, si->name, index);
@@ -192,12 +221,6 @@ snort_instance_create (vlib_main_t *vm, snort_instance_create_args_t *args,
       si->dequeue_node_index =
 	vlib_register_node (vm, &snort_deq_reg, "snort-deq-%s", si->name);
     }
-
-  si->ip4_input_dequeue_node_next_index = vlib_node_add_named_next (
-    vm, si->dequeue_node_index, "snort-ip4-input-next");
-  si->ip4_output_dequeue_node_next_index = vlib_node_add_named_next (
-    vm, si->dequeue_node_index, "snort-ip4-output-next");
-  vlib_worker_thread_node_runtime_update ();
 
   log_debug ("instnce '%s' created with fd %d at %p, len %u", name, fd, base,
 	     size);
@@ -326,6 +349,20 @@ snort_instance_delete (vlib_main_t *vm, snort_instance_index_t instance_index)
   pool_put (sm->instances, si);
 
   return rv;
+}
+
+__clib_export int
+snort_set_drop_bitmap (vlib_main_t *vm, snort_instance_index_t instance_index, u8 drop_bitmap)
+{
+  snort_instance_t *si;
+
+  si = snort_get_instance_by_index (instance_index);
+  if (!si)
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+
+  si->drop_bitmap = drop_bitmap;
+
+  return 0;
 }
 
 static clib_error_t *

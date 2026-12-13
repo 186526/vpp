@@ -91,7 +91,8 @@ legacy_get_log2_default_hugepage_size (void)
 void
 clib_mem_main_init (void)
 {
-  unsigned long nodemask = 0, maxnode = CLIB_MAX_NUMAS;
+  unsigned long nodemask[1024 / (sizeof (unsigned long) * 8)] = {};
+  unsigned long maxnode = sizeof (nodemask) * 8;
   unsigned long flags = MPOL_F_MEMS_ALLOWED;
   clib_mem_main_t *mm = &clib_mem_main;
   long sysconf_page_size;
@@ -123,8 +124,8 @@ clib_mem_main_init (void)
   mm->log2_sys_default_hugepage_sz = mm->log2_default_hugepage_sz;
 
   /* numa nodes */
-  if (syscall (__NR_get_mempolicy, &mode, &nodemask, maxnode, va, flags) == 0)
-    mm->numa_node_bitmap = nodemask;
+  if (syscall (__NR_get_mempolicy, &mode, nodemask, maxnode, va, flags) == 0)
+    mm->numa_node_bitmap = (u64) nodemask[0];
 }
 
 __clib_export u64
@@ -310,6 +311,7 @@ clib_mem_vm_map_internal (void *base, clib_mem_page_sz_t log2_page_sz,
 {
   clib_mem_main_t *mm = &clib_mem_main;
   clib_mem_vm_map_hdr_t *hdr;
+  void *reserved_base;
   uword sys_page_sz = 1ULL << mm->log2_page_sz;
   int mmap_flags = MAP_FIXED, is_huge = 0;
 
@@ -352,21 +354,21 @@ clib_mem_vm_map_internal (void *base, clib_mem_page_sz_t log2_page_sz,
 
   size = round_pow2 (size, 1ULL << log2_page_sz);
 
-  base = (void *) clib_mem_vm_reserve ((uword) base, size,
-				       clib_max (log2_page_sz, log2_align));
+  reserved_base = (void *) clib_mem_vm_reserve (
+    (uword) base, size, clib_max (log2_page_sz, log2_align));
 
-  if (base == (void *) ~0)
+  if (reserved_base == (void *) ~0)
     return CLIB_MEM_VM_MAP_FAILED;
 
-  base = mmap (base, size, PROT_READ | PROT_WRITE, mmap_flags, fd, offset);
+  base = mmap (reserved_base, size, PROT_READ | PROT_WRITE, mmap_flags, fd,
+	       offset);
 
   if (base == MAP_FAILED)
-    return CLIB_MEM_VM_MAP_FAILED;
+    goto error;
 
   if (is_huge && (mlock (base, size) != 0))
     {
-      munmap (base, size);
-      return CLIB_MEM_VM_MAP_FAILED;
+      goto error;
     }
 
   hdr = mmap (base - sys_page_sz, sys_page_sz, PROT_READ | PROT_WRITE,
@@ -374,11 +376,20 @@ clib_mem_vm_map_internal (void *base, clib_mem_page_sz_t log2_page_sz,
 
   if (hdr != base - sys_page_sz)
     {
-      munmap (base, size);
-      return CLIB_MEM_VM_MAP_FAILED;
+      goto error;
     }
 
   map_lock ();
+
+  clib_mem_unpoison (hdr, sys_page_sz);
+  hdr->next = 0;
+  hdr->prev = mm->last_map;
+  snprintf (hdr->name, CLIB_VM_MAP_HDR_NAME_MAX_LEN - 1, "%s", (char *) name);
+  hdr->base_addr = (uword) base;
+  hdr->log2_page_sz = log2_page_sz;
+  hdr->num_pages = size >> log2_page_sz;
+  hdr->fd = fd;
+  hdr->name[CLIB_VM_MAP_HDR_NAME_MAX_LEN - 1] = 0;
 
   if (mm->last_map)
     {
@@ -389,23 +400,18 @@ clib_mem_vm_map_internal (void *base, clib_mem_page_sz_t log2_page_sz,
   else
     mm->first_map = hdr;
 
-  clib_mem_unpoison (hdr, sys_page_sz);
-  hdr->next = 0;
-  hdr->prev = mm->last_map;
-  snprintf (hdr->name, CLIB_VM_MAP_HDR_NAME_MAX_LEN - 1, "%s", (char *) name);
   mm->last_map = hdr;
 
-  hdr->base_addr = (uword) base;
-  hdr->log2_page_sz = log2_page_sz;
-  hdr->num_pages = size >> log2_page_sz;
-  hdr->fd = fd;
-  hdr->name[CLIB_VM_MAP_HDR_NAME_MAX_LEN - 1] = 0;
   mprotect (hdr, sys_page_sz, PROT_NONE);
 
   map_unlock ();
 
   clib_mem_unpoison (base, size);
   return base;
+
+error:
+  munmap (reserved_base - sys_page_sz, size + sys_page_sz);
+  return CLIB_MEM_VM_MAP_FAILED;
 }
 
 __clib_export int

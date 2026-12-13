@@ -117,7 +117,7 @@ ip6_set_solicited_node_multicast_address (ip6_address_t * a, u32 id)
   a->as_u16[0] = clib_host_to_net_u16 (0xff02);
   a->as_u8[11] = 1;
   ASSERT ((id >> 24) == 0);
-  id |= 0xff << 24;
+  id |= 0xffU << 24;
   a->as_u32[3] = clib_host_to_net_u32 (id);
 }
 
@@ -528,11 +528,17 @@ vlib_object_within_buffer_data (vlib_main_t * vm, vlib_buffer_t * b,
   return 1;
 }
 
-/* Returns the number of bytes left in buffer from p. */
+/* Returns the number of bytes left in buffer from p, or 0 when p lies before
+ * the current data pointer. Without that bound the subtraction returns a
+ * large positive number for such a pointer, which reads as a full allowance. */
 static inline u32
 vlib_bytes_left_in_buffer (vlib_buffer_t *b, void *obj)
 {
-  return b->current_length - (((u8 *) obj - b->data) - b->current_data);
+  u8 *o = obj;
+  u8 *current = vlib_buffer_get_current (b);
+  if (o < current)
+    return 0;
+  return b->current_length - (o - current);
 }
 
 always_inline void *
@@ -544,12 +550,16 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
   void *res = 0;
   if (ip6_ext_hdr (cur_nh))
     {
+      if (*offset + sizeof (ip6_ext_header_t) > max_offset)
+	return 0;
       hdrlen = ip6_ext_header_len (hdr);
       new_nh = ((ip6_ext_header_t *) hdr)->next_hdr;
       res = hdr + hdrlen;
     }
   else if (cur_nh == IP_PROTOCOL_IPV6_FRAGMENTATION)
     {
+      if (*offset + sizeof (ip6_frag_hdr_t) > max_offset)
+	return 0;
       ip6_frag_hdr_t *frag_hdr = (ip6_frag_hdr_t *) hdr;
       if (ip6_frag_hdr_offset (frag_hdr) > 0)
 	*last = true;
@@ -559,6 +569,8 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
     }
   else if (cur_nh == IP_PROTOCOL_IPSEC_AH)
     {
+      if (*offset + sizeof (ip6_ext_header_t) > max_offset)
+	return 0;
       new_nh = ((ip6_ext_header_t *) hdr)->next_hdr;
       hdrlen = ip6_ext_authhdr_len (hdr);
       res = hdr + hdrlen;
@@ -568,7 +580,7 @@ ip6_ext_next_header_s (ip_protocol_t cur_nh, void *hdr, u32 max_offset,
       ;
     }
 
-  if (res && (*offset + hdrlen) >= max_offset)
+  if (res && (*offset + hdrlen) > max_offset)
     {
       return 0;
     }
@@ -596,6 +608,9 @@ typedef struct
  *
  * The complete header chain (up to the terminating header) is
  * returned in res.
+ * A fragment header is only reported when all 8 bytes of it lie inside
+ * those bounds. Lengths of other headers are not checked here, including
+ * the terminating header that is returned as the last entry.
  * Returns the index of the find_hdr_type if > 0. Otherwise
  * it returns the index of the last header.
  */
@@ -622,6 +637,14 @@ ip6_ext_header_walk (vlib_buffer_t *b, ip6_header_t *ip, int find_hdr_type,
   bool last = false;
   while (next_header)
     {
+      /* A fragment header carries 8 bytes, and the recorded offset alone does
+       * not prove they all exist: the preceding header can end exactly on the
+       * bound, leaving offset <= max_offset < offset + 8. Reporting it would
+       * let a caller read and copy the 8 bytes past the end of the buffer.
+       */
+      if (next_proto == IP_PROTOCOL_IPV6_FRAGMENTATION && offset <= max_offset &&
+	  max_offset < offset + sizeof (ip6_frag_hdr_t))
+	break;
       /* Move on to next header */
       res->eh[i].offset = offset;
       res->eh[i].protocol = next_proto;

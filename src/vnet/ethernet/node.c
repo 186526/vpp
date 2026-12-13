@@ -13,6 +13,7 @@
 #include <vppinfra/sparse_vec.h>
 #include <vnet/l2/l2_bvi.h>
 #include <vnet/classify/pcap_classify.h>
+#include <vnet/span/span.h>
 
 #define foreach_ethernet_input_next		\
   _ (PUNT, "error-punt")			\
@@ -69,11 +70,8 @@ typedef enum
 
 // Parse the ethernet header to extract vlan tags and innermost ethertype
 static_always_inline void
-parse_header (ethernet_input_variant_t variant,
-	      vlib_buffer_t * b0,
-	      u16 * type,
-	      u16 * orig_type,
-	      u16 * outer_id, u16 * inner_id, u32 * match_flags)
+parse_header (ethernet_input_variant_t variant, vlib_buffer_t *b0, u16 *type, u16 *orig_type,
+	      u16 *outer_id, u16 *inner_id, u32 *match_flags, u8 *error0)
 {
   u8 vlan_count;
 
@@ -119,6 +117,15 @@ parse_header (ethernet_input_variant_t variant,
       ethernet_vlan_header_t *h0;
       u16 tag;
 
+      /* The ethertype only says a vlan header follows. Stop here if the
+	 frame ends before it: the advances below would wrap the unsigned
+	 current_length. */
+      if (PREDICT_FALSE (b0->current_length < sizeof (h0[0])))
+	{
+	  *error0 = ETHERNET_ERROR_RUNT_FRAME;
+	  return;
+	}
+
       *match_flags = SUBINT_CONFIG_VALID | SUBINT_CONFIG_MATCH_1_TAG;
 
       h0 = vlib_buffer_get_current (b0);
@@ -139,6 +146,12 @@ parse_header (ethernet_input_variant_t variant,
 	  // Double tagged packet
 	  *match_flags = SUBINT_CONFIG_VALID | SUBINT_CONFIG_MATCH_2_TAG;
 
+	  if (PREDICT_FALSE (b0->current_length < sizeof (h0[0])))
+	    {
+	      *error0 = ETHERNET_ERROR_RUNT_FRAME;
+	      return;
+	    }
+
 	  h0 = vlib_buffer_get_current (b0);
 
 	  tag = clib_net_to_host_u16 (h0->priority_cfi_and_id);
@@ -153,6 +166,12 @@ parse_header (ethernet_input_variant_t variant,
 	    {
 	      // More than double tagged packet
 	      *match_flags = SUBINT_CONFIG_VALID | SUBINT_CONFIG_MATCH_3_TAG;
+
+	      if (PREDICT_FALSE (b0->current_length < sizeof (h0[0])))
+		{
+		  *error0 = ETHERNET_ERROR_RUNT_FRAME;
+		  return;
+		}
 
 	      vlib_buffer_advance (b0, sizeof (h0[0]));
 	      vlan_count = 3;	// "unknown" number, aka, 3-or-more
@@ -567,6 +586,16 @@ eth_input_tag_lookup (vlib_main_t * vm, vnet_main_t * vnm,
 	}
     }
 
+  /* A frame can end before the vlan headers its ethertype chain claims.
+     l->adv is the number of header bytes still to consume; a shorter buffer
+     would wrap its unsigned current_length in the advance below. */
+  if (PREDICT_FALSE (l->adv > 0 && b->current_length < l->adv))
+    {
+      b->error = node->errors[ETHERNET_ERROR_RUNT_FRAME];
+      next[0] = ETHERNET_INPUT_NEXT_DROP;
+      return;
+    }
+
   if (check_dmac && l->adv > 0 && dmac_bad)
     {
       l->err = ETHERNET_ERROR_L3_MAC_MISMATCH;
@@ -582,8 +611,14 @@ eth_input_tag_lookup (vlib_main_t * vm, vnet_main_t * vnm,
 
   if (l->err == ETHERNET_ERROR_NONE)
     {
+      u32 old_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
+
       vnet_buffer (b)->sw_if_index[VLIB_RX] = l->sw_if_index;
       ethernet_buffer_set_vlan_count (b, l->n_tags);
+
+      /* A vlan subinterface source is only known here, after the lookup */
+      if (l->sw_if_index != old_sw_if_index && PREDICT_FALSE (span_device_rx_span (l->sw_if_index)))
+	span_mirror_rx_subif (vm, b);
     }
   else
     b->error = node->errors[l->err];
@@ -790,6 +825,48 @@ eth_input_process_frame_dmac_check (vnet_hw_interface_t * hi,
     }
 }
 
+/* Drop frames shorter than an ethernet header. current_length is unsigned,
+   so the fixed header advance below would wrap it, and the ethertype of such
+   a frame must not be read at all. The dropped frames are enqueued to the
+   drop node, and the surviving frames are compacted, in order, to the head of
+   buffer_indices and bufs. Returns the number of survivors. */
+static_always_inline u32
+eth_input_drop_runt_frames (vlib_main_t *vm, vlib_node_runtime_t *node, u32 *buffer_indices,
+			    vlib_buffer_t **bufs, u32 n_packets, u16 *nexts)
+{
+  u32 runts[VLIB_FRAME_SIZE];
+  u32 n_runt = 0, n_keep = 0;
+  u32 i;
+
+  for (i = 0; i < n_packets; i++)
+    {
+      if (PREDICT_TRUE (bufs[i]->current_length >= sizeof (ethernet_header_t)))
+	{
+	  if (n_keep != i)
+	    {
+	      buffer_indices[n_keep] = buffer_indices[i];
+	      bufs[n_keep] = bufs[i];
+	    }
+	  n_keep++;
+	}
+      else
+	runts[n_runt++] = buffer_indices[i];
+    }
+
+  if (n_runt == 0)
+    return n_packets;
+
+  for (i = 0; i < n_runt; i++)
+    {
+      vlib_get_buffer (vm, runts[i])->error = node->errors[ETHERNET_ERROR_RUNT_FRAME];
+      nexts[i] = ETHERNET_INPUT_NEXT_DROP;
+    }
+
+  vlib_buffer_enqueue_to_next (vm, node, runts, nexts, n_runt);
+
+  return n_keep;
+}
+
 /* process frame of buffers, store ethertype into array and update
    buffer metadata fields depending on interface being l2 or l3 assuming that
    packets are untagged. For tagged packets those fields are updated later.
@@ -824,6 +901,11 @@ eth_input_process_frame (vlib_main_t * vm, vlib_node_runtime_t * node,
   ethernet_interface_t *ei = ethernet_get_interface (em, hi->hw_if_index);
 
   vlib_get_buffers (vm, buffer_indices, b, n_left);
+
+  n_left = eth_input_drop_runt_frames (vm, node, buffer_indices, bufs, n_left, nexts);
+  if (n_left == 0)
+    return;
+  n_packets = n_left;
 
   while (n_left >= 20)
     {
@@ -1232,6 +1314,12 @@ ethernet_input_inline (vlib_main_t * vm,
 	  u64 dmacs[2];
 	  u8 dmacs_bad[2];
 
+	  /* Runt frames are dropped one at a time by the single packet
+	     loop below, before their ethertype is read. */
+	  if (PREDICT_FALSE (b[0]->current_length < sizeof (ethernet_header_t) ||
+			     b[1]->current_length < sizeof (ethernet_header_t)))
+	    break;
+
 	  /* Prefetch next iteration. */
 	  {
 	    vlib_prefetch_buffer_header (b[2], STORE);
@@ -1311,7 +1399,7 @@ ethernet_input_inline (vlib_main_t * vm,
 		}
 	      else
 		{
-		  if (ei && (ei->flags & ETHERNET_INTERFACE_FLAG_STATUS_L3))
+		  if (!ei || (ei->flags & ETHERNET_INTERFACE_FLAG_STATUS_L3))
 		    goto skip_dmac_check01;
 
 		  dmacs[0] = *(u64 *) e0;
@@ -1348,15 +1436,11 @@ ethernet_input_inline (vlib_main_t * vm,
 
 	  /* Slow-path for the tagged case */
 	slowpath:
-	  parse_header (variant,
-			b0,
-			&type0,
-			&orig_type0, &outer_id0, &inner_id0, &match_flags0);
+	  parse_header (variant, b0, &type0, &orig_type0, &outer_id0, &inner_id0, &match_flags0,
+			&error0);
 
-	  parse_header (variant,
-			b1,
-			&type1,
-			&orig_type1, &outer_id1, &inner_id1, &match_flags1);
+	  parse_header (variant, b1, &type1, &orig_type1, &outer_id1, &inner_id1, &match_flags1,
+			&error1);
 
 	  old_sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
 	  old_sw_if_index1 = vnet_buffer (b1)->sw_if_index[VLIB_RX];
@@ -1402,6 +1486,17 @@ ethernet_input_inline (vlib_main_t * vm,
 	  vnet_buffer (b1)->sw_if_index[VLIB_RX] =
 	    error1 !=
 	    ETHERNET_ERROR_NONE ? old_sw_if_index1 : new_sw_if_index1;
+
+	  /* A vlan subinterface source is only known here */
+	  if (variant != ETHERNET_INPUT_VARIANT_ETHERNET_TYPE)
+	    {
+	      if (error0 == ETHERNET_ERROR_NONE && new_sw_if_index0 != old_sw_if_index0 &&
+		  PREDICT_FALSE (span_device_rx_span (new_sw_if_index0)))
+		span_mirror_rx_subif (vm, b0);
+	      if (error1 == ETHERNET_ERROR_NONE && new_sw_if_index1 != old_sw_if_index1 &&
+		  PREDICT_FALSE (span_device_rx_span (new_sw_if_index1)))
+		span_mirror_rx_subif (vm, b1);
+	    }
 
 	  // Check if there is a stat to take (valid and non-main sw_if_index for pkt 0 or pkt 1)
 	  if (((new_sw_if_index0 != ~0)
@@ -1515,6 +1610,16 @@ ethernet_input_inline (vlib_main_t * vm,
 	  b += 1;
 
 	  error0 = ETHERNET_ERROR_NONE;
+
+	  /* Drop runt frames before reading the ethertype and before the
+	     header advance, which would underflow current_length. */
+	  if (PREDICT_FALSE (b0->current_length < sizeof (ethernet_header_t)))
+	    {
+	      error0 = ETHERNET_ERROR_RUNT_FRAME;
+	      next0 = ETHERNET_INPUT_NEXT_DROP;
+	      goto ship_it0;
+	    }
+
 	  e0 = vlib_buffer_get_current (b0);
 	  type0 = clib_net_to_host_u16 (e0->type);
 
@@ -1584,10 +1689,8 @@ ethernet_input_inline (vlib_main_t * vm,
 	    }
 
 	  /* Slow-path for the tagged case */
-	  parse_header (variant,
-			b0,
-			&type0,
-			&orig_type0, &outer_id0, &inner_id0, &match_flags0);
+	  parse_header (variant, b0, &type0, &orig_type0, &outer_id0, &inner_id0, &match_flags0,
+			&error0);
 
 	  old_sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
 
@@ -1613,7 +1716,11 @@ ethernet_input_inline (vlib_main_t * vm,
 	    error0 !=
 	    ETHERNET_ERROR_NONE ? old_sw_if_index0 : new_sw_if_index0;
 
-	  // Increment subinterface stats
+	  /* A vlan subinterface source is only known here */
+	  if (variant != ETHERNET_INPUT_VARIANT_ETHERNET_TYPE && error0 == ETHERNET_ERROR_NONE &&
+	      new_sw_if_index0 != old_sw_if_index0 &&
+	      PREDICT_FALSE (span_device_rx_span (new_sw_if_index0)))
+	    span_mirror_rx_subif (vm, b0);
 	  // Note that interface-level counters have already been incremented
 	  // prior to calling this function. Thus only subinterface counters
 	  // are incremented here.
@@ -1706,6 +1813,8 @@ VLIB_NODE_FN (ethernet_input_node) (vlib_main_t * vm,
   else
     ethernet_input_inline (vm, node, from, n_packets,
 			   ETHERNET_INPUT_VARIANT_ETHERNET);
+
+  span_mirror_rx_flush ();
   return n_packets;
 }
 
@@ -1718,6 +1827,7 @@ VLIB_NODE_FN (ethernet_input_type_node) (vlib_main_t * vm,
   ethernet_input_trace (vm, node, from_frame);
   ethernet_input_inline (vm, node, from, n_packets,
 			 ETHERNET_INPUT_VARIANT_ETHERNET_TYPE);
+  span_mirror_rx_flush ();
   return n_packets;
 }
 
@@ -1730,18 +1840,15 @@ VLIB_NODE_FN (ethernet_input_not_l2_node) (vlib_main_t * vm,
   ethernet_input_trace (vm, node, from_frame);
   ethernet_input_inline (vm, node, from, n_packets,
 			 ETHERNET_INPUT_VARIANT_NOT_L2);
+  span_mirror_rx_flush ();
   return n_packets;
 }
 
-
-// Return the subinterface config struct for the given sw_if_index
-// Also return via parameter the appropriate match flags for the
-// configured number of tags.
-// On error (unsupported or not ethernet) return 0.
+// Return the subinterface config and its match flags for sw_if_index.
+// Allocate VLAN tables only when creating a match.
 static subint_config_t *
-ethernet_sw_interface_get_config (vnet_main_t * vnm,
-				  u32 sw_if_index,
-				  u32 * flags, u32 * unsupported)
+ethernet_sw_interface_get_config (vnet_main_t *vnm, u32 sw_if_index, bool is_create, u32 *flags,
+				  u32 *unsupported)
 {
   ethernet_main_t *em = &ethernet_main;
   vnet_hw_interface_t *hi;
@@ -1752,32 +1859,26 @@ ethernet_sw_interface_get_config (vnet_main_t * vnm,
   subint_config_t *subint = 0;
 
   hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
+  if (!hi || hi->hw_class_index != ethernet_hw_interface_class.index)
+    return 0;
 
-  if (!hi || (hi->hw_class_index != ethernet_hw_interface_class.index))
-    {
-      *unsupported = 0;
-      goto done;		// non-ethernet interface
-    }
-
-  // ensure there's an entry for the main intf (shouldn't really be necessary)
-  vec_validate (em->main_intfs, hi->hw_if_index);
+  if (is_create)
+    vec_validate (em->main_intfs, hi->hw_if_index);
+  else if (hi->hw_if_index >= vec_len (em->main_intfs))
+    return 0;
   main_intf = vec_elt_at_index (em->main_intfs, hi->hw_if_index);
 
-  // Locate the subint for the given ethernet config
   si = vnet_get_sw_interface (vnm, sw_if_index);
-
   if (si->type == VNET_SW_INTERFACE_TYPE_P2P)
     {
       p2p_ethernet_main_t *p2pm = &p2p_main;
-      u32 p2pe_sw_if_index =
-	p2p_ethernet_lookup (hi->hw_if_index, si->p2p.client_mac);
-      if (p2pe_sw_if_index == ~0)
+      if (is_create && p2p_ethernet_lookup (hi->hw_if_index, si->p2p.client_mac) == ~0)
 	{
-	  pool_get (p2pm->p2p_subif_pool, subint);
+	  pool_get_zero (p2pm->p2p_subif_pool, subint);
 	  si->p2p.pool_index = subint - p2pm->p2p_subif_pool;
 	}
-      else
-	subint = vec_elt_at_index (p2pm->p2p_subif_pool, si->p2p.pool_index);
+      else if (!pool_is_free_index (p2pm->p2p_subif_pool, si->p2p.pool_index))
+	subint = pool_elt_at_index (p2pm->p2p_subif_pool, si->p2p.pool_index);
       *flags = SUBINT_CONFIG_P2P;
     }
   else if (si->type == VNET_SW_INTERFACE_TYPE_PIPE)
@@ -1803,277 +1904,167 @@ ethernet_sw_interface_get_config (vnet_main_t * vnm,
     }
   else
     {
-      // one or two tags
-      // first get the vlan table
-      if (si->sub.eth.flags.dot1ad)
+      u16 *vlan_table_id =
+	si->sub.eth.flags.dot1ad ? &main_intf->dot1ad_vlans : &main_intf->dot1q_vlans;
+
+      if (si->sub.eth.flags.outer_vlan_id_any &&
+	  (si->sub.eth.flags.one_tag || si->sub.eth.flags.inner_vlan_id_any))
 	{
-	  if (main_intf->dot1ad_vlans == 0)
-	    {
-	      // Allocate a vlan table from the pool
-	      pool_get (em->vlan_pool, vlan_table);
-	      main_intf->dot1ad_vlans = vlan_table - em->vlan_pool;
-	    }
-	  else
-	    {
-	      // Get ptr to existing vlan table
-	      vlan_table =
-		vec_elt_at_index (em->vlan_pool, main_intf->dot1ad_vlans);
-	    }
-	}
-      else
-	{			// dot1q
-	  if (main_intf->dot1q_vlans == 0)
-	    {
-	      // Allocate a vlan table from the pool
-	      pool_get (em->vlan_pool, vlan_table);
-	      main_intf->dot1q_vlans = vlan_table - em->vlan_pool;
-	    }
-	  else
-	    {
-	      // Get ptr to existing vlan table
-	      vlan_table =
-		vec_elt_at_index (em->vlan_pool, main_intf->dot1q_vlans);
-	    }
+	  *unsupported = 1;
+	  goto done;
 	}
 
+      if (*vlan_table_id == 0)
+	{
+	  if (!is_create)
+	    goto done;
+	  pool_get_zero (em->vlan_pool, vlan_table);
+	  *vlan_table_id = vlan_table - em->vlan_pool;
+	}
+      else
+	vlan_table = vec_elt_at_index (em->vlan_pool, *vlan_table_id);
+
+      vlan_intf_t *vlan = &vlan_table->vlans[si->sub.eth.outer_vlan_id];
       if (si->sub.eth.flags.one_tag)
 	{
-	  *flags = si->sub.eth.flags.exact_match ?
-	    SUBINT_CONFIG_MATCH_1_TAG :
-	    (SUBINT_CONFIG_MATCH_1_TAG |
-	     SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG);
+	  *flags = SUBINT_CONFIG_MATCH_1_TAG;
+	  if (!si->sub.eth.flags.exact_match)
+	    *flags |= SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG;
+	  return &vlan->single_tag_subint;
+	}
 
-	  if (si->sub.eth.flags.outer_vlan_id_any)
-	    {
-	      // not implemented yet
-	      *unsupported = 1;
-	      goto done;
-	    }
-	  else
-	    {
-	      // a single vlan, a common case
-	      subint =
-		&vlan_table->vlans[si->sub.eth.
-				   outer_vlan_id].single_tag_subint;
-	    }
+      *flags = SUBINT_CONFIG_MATCH_2_TAG;
+      if (!si->sub.eth.flags.exact_match)
+	*flags |= SUBINT_CONFIG_MATCH_3_TAG;
+      if (si->sub.eth.flags.inner_vlan_id_any)
+	return &vlan->inner_any_subint;
 
+      if (vlan->qinqs == 0)
+	{
+	  if (!is_create)
+	    return 0;
+	  pool_get_zero (em->qinq_pool, qinq_table);
+	  vlan->qinqs = qinq_table - em->qinq_pool;
 	}
       else
-	{
-	  // Two tags
-	  *flags = si->sub.eth.flags.exact_match ?
-	    SUBINT_CONFIG_MATCH_2_TAG :
-	    (SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG);
+	qinq_table = vec_elt_at_index (em->qinq_pool, vlan->qinqs);
 
-	  if (si->sub.eth.flags.outer_vlan_id_any
-	      && si->sub.eth.flags.inner_vlan_id_any)
-	    {
-	      // not implemented yet
-	      *unsupported = 1;
-	      goto done;
-	    }
-
-	  if (si->sub.eth.flags.inner_vlan_id_any)
-	    {
-	      // a specific outer and "any" inner
-	      // don't need a qinq table for this
-	      subint = &vlan_table->vlans[si->sub.eth.outer_vlan_id].inner_any_subint;
-	    }
-	  else
-	    {
-	      // a specific outer + specific innner vlan id, a common case
-
-	      // get the qinq table
-	      if (vlan_table->vlans[si->sub.eth.outer_vlan_id].qinqs == 0)
-		{
-		  // Allocate a qinq table from the pool
-		  pool_get (em->qinq_pool, qinq_table);
-		  vlan_table->vlans[si->sub.eth.outer_vlan_id].qinqs =
-		    qinq_table - em->qinq_pool;
-		}
-	      else
-		{
-		  // Get ptr to existing qinq table
-		  qinq_table =
-		    vec_elt_at_index (em->qinq_pool,
-				      vlan_table->vlans[si->sub.
-							eth.outer_vlan_id].
-				      qinqs);
-		}
-	      subint = &qinq_table->vlans[si->sub.eth.inner_vlan_id].subint;
-	    }
-	}
+      return &qinq_table->vlans[si->sub.eth.inner_vlan_id].subint;
     }
 
 done:
   return subint;
 }
 
-static clib_error_t *
-ethernet_sw_interface_up_down (vnet_main_t * vnm, u32 sw_if_index, u32 flags)
+static bool
+ethernet_sw_interface_owns_config (const subint_config_t *subint, u32 sw_if_index)
 {
-  subint_config_t *subint;
-  u32 placeholder_flags;
-  u32 placeholder_unsup;
-  clib_error_t *error = 0;
+  return subint && (subint->flags & SUBINT_CONFIG_VALID) &&
+	 subint->owner_sw_if_index == sw_if_index;
+}
 
-  // Find the config for this subinterface
-  subint =
-    ethernet_sw_interface_get_config (vnm, sw_if_index, &placeholder_flags,
-				      &placeholder_unsup);
+static subint_config_t *
+ethernet_sw_interface_get_owned_config (vnet_main_t *vnm, u32 sw_if_index)
+{
+  u32 match_flags, unsupported = 0;
+  subint_config_t *subint =
+    ethernet_sw_interface_get_config (vnm, sw_if_index, false, &match_flags, &unsupported);
 
-  if (subint == 0)
-    {
-      // not implemented yet or not ethernet
-      goto done;
-    }
+  return ethernet_sw_interface_owns_config (subint, sw_if_index) ? subint : 0;
+}
 
-  subint->sw_if_index =
-    ((flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) ? sw_if_index : ~0);
+static clib_error_t *
+ethernet_sw_interface_up_down (vnet_main_t *vnm, u32 sw_if_index, u32 flags)
+{
+  subint_config_t *subint = ethernet_sw_interface_get_owned_config (vnm, sw_if_index);
 
-done:
-  return error;
+  if (!subint)
+    return 0;
+
+  subint->admin_down = !(flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP);
+
+  return 0;
 }
 
 VNET_SW_INTERFACE_ADMIN_UP_DOWN_FUNCTION (ethernet_sw_interface_up_down);
 
-
 #ifndef CLIB_MARCH_VARIANT
-// Set the L2/L3 mode for the subinterface
 void
-ethernet_sw_interface_set_l2_mode (vnet_main_t * vnm, u32 sw_if_index, u32 l2)
+ethernet_sw_interface_set_l2_mode (vnet_main_t *vnm, u32 sw_if_index, u32 l2)
 {
-  subint_config_t *subint;
-  u32 placeholder_flags;
-  u32 placeholder_unsup;
-  int is_port;
+  subint_config_t *subint = ethernet_sw_interface_get_owned_config (vnm, sw_if_index);
   vnet_sw_interface_t *sw = vnet_get_sw_interface (vnm, sw_if_index);
+  bool is_port = sw->type != VNET_SW_INTERFACE_TYPE_SUB;
 
-  is_port = !(sw->type == VNET_SW_INTERFACE_TYPE_SUB);
-
-  // Find the config for this subinterface
-  subint =
-    ethernet_sw_interface_get_config (vnm, sw_if_index, &placeholder_flags,
-				      &placeholder_unsup);
-
-  if (subint == 0)
-    {
-      // unimplemented or not ethernet
-      goto done;
-    }
-
-  // Double check that the config we found is for our interface (or the interface is down)
-  ASSERT ((subint->sw_if_index == sw_if_index) | (subint->sw_if_index == ~0));
+  if (!subint)
+    return;
 
   if (l2)
     {
       subint->flags |= SUBINT_CONFIG_L2;
       if (is_port)
-	subint->flags |=
-	  SUBINT_CONFIG_MATCH_0_TAG | SUBINT_CONFIG_MATCH_1_TAG
-	  | SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG;
+	subint->flags |= SUBINT_CONFIG_MATCH_0_TAG | SUBINT_CONFIG_MATCH_1_TAG |
+			 SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG;
     }
   else
     {
       subint->flags &= ~SUBINT_CONFIG_L2;
       if (is_port)
 	subint->flags &=
-	  ~(SUBINT_CONFIG_MATCH_1_TAG | SUBINT_CONFIG_MATCH_2_TAG
-	    | SUBINT_CONFIG_MATCH_3_TAG);
+	  ~(SUBINT_CONFIG_MATCH_1_TAG | SUBINT_CONFIG_MATCH_2_TAG | SUBINT_CONFIG_MATCH_3_TAG);
     }
-
-done:
-  return;
 }
 
-/*
- * Set the L2/L3 mode for the subinterface regardless of port
- */
 void
-ethernet_sw_interface_set_l2_mode_noport (vnet_main_t * vnm,
-					  u32 sw_if_index, u32 l2)
+ethernet_sw_interface_set_l2_mode_noport (vnet_main_t *vnm, u32 sw_if_index, u32 l2)
 {
-  subint_config_t *subint;
-  u32 placeholder_flags;
-  u32 placeholder_unsup;
+  subint_config_t *subint = ethernet_sw_interface_get_owned_config (vnm, sw_if_index);
 
-  /* Find the config for this subinterface */
-  subint =
-    ethernet_sw_interface_get_config (vnm, sw_if_index, &placeholder_flags,
-				      &placeholder_unsup);
-
-  if (subint == 0)
-    {
-      /* unimplemented or not ethernet */
-      goto done;
-    }
-
-  /*
-   * Double check that the config we found is for our interface (or the
-   * interface is down)
-   */
-  ASSERT ((subint->sw_if_index == sw_if_index) | (subint->sw_if_index == ~0));
+  if (!subint)
+    return;
 
   if (l2)
-    {
-      subint->flags |= SUBINT_CONFIG_L2;
-    }
+    subint->flags |= SUBINT_CONFIG_L2;
   else
-    {
-      subint->flags &= ~SUBINT_CONFIG_L2;
-    }
-
-done:
-  return;
+    subint->flags &= ~SUBINT_CONFIG_L2;
 }
 #endif
 
 static clib_error_t *
-ethernet_sw_interface_add_del (vnet_main_t * vnm,
-			       u32 sw_if_index, u32 is_create)
+ethernet_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_create)
 {
-  clib_error_t *error = 0;
   subint_config_t *subint;
   u32 match_flags;
   u32 unsupported = 0;
 
-  // Find the config for this subinterface
-  subint =
-    ethernet_sw_interface_get_config (vnm, sw_if_index, &match_flags,
-				      &unsupported);
-
-  if (subint == 0)
-    {
-      // not implemented yet or not ethernet
-      if (unsupported)
-	{
-	  // this is the NYI case
-	  error = clib_error_return (0, "not implemented yet");
-	}
-      goto done;
-    }
-
   if (!is_create)
     {
-      subint->flags = 0;
-      return error;
+      subint = ethernet_sw_interface_get_owned_config (vnm, sw_if_index);
+      if (subint)
+	{
+	  vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, sw_if_index);
+
+	  *subint = (subint_config_t) {};
+
+	  if (si->type == VNET_SW_INTERFACE_TYPE_P2P)
+	    pool_put_index (p2p_main.p2p_subif_pool, si->p2p.pool_index);
+	}
+      return 0;
     }
 
-  // Initialize the subint
+  subint = ethernet_sw_interface_get_config (vnm, sw_if_index, true, &match_flags, &unsupported);
+  if (!subint)
+    return unsupported ? clib_error_return (0, "not implemented yet") : 0;
+
   if (subint->flags & SUBINT_CONFIG_VALID)
-    {
-      // Error vlan already in use
-      error = clib_error_return (0, "vlan is already in use");
-    }
-  else
-    {
-      // Note that config is L3 by default
-      subint->flags = SUBINT_CONFIG_VALID | match_flags;
-      subint->sw_if_index = ~0;	// because interfaces are initially down
-    }
+    return clib_error_return (0, "vlan is already in use");
 
-done:
-  return error;
+  *subint = (subint_config_t) {
+    .owner_sw_if_index = sw_if_index,
+    .flags = SUBINT_CONFIG_VALID | match_flags,
+    .admin_down = true,
+  };
+  return 0;
 }
 
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION (ethernet_sw_interface_add_del);

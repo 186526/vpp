@@ -3,12 +3,16 @@
 import unittest
 
 from scapy.packet import Raw
-from scapy.layers.l2 import Ether
+from scapy.layers.l2 import ARP, Ether
 from scapy.layers.inet import IP, UDP
+from scapy.layers.inet6 import ICMPv6ND_NA
+
 
 from framework import VppTestCase
 from asfframework import VppTestRunner
 from vpp_bond_interface import VppBondInterface
+from vpp_pg_interface import is_ipv6_misc
+
 from vpp_papi import MACAddress, VppEnum
 from config import config
 
@@ -43,6 +47,67 @@ class TestBondInterface(VppTestCase):
 
     def show_commands_at_teardown(self):
         self.logger.info(self.vapi.ppcli("show interface"))
+
+    def test_bond_active_backup_traffic(self):
+        """Send UDP via the preferred member, fail over, and restore preference."""
+        preferred, backup, ingress = self.pg1, self.pg0, self.pg2
+        bond = VppBondInterface(
+            self, mode=VppEnum.vl_api_bond_mode_t.BOND_API_MODE_ACTIVE_BACKUP
+        )
+        bond.add_vpp_config()
+        self.addCleanup(bond.remove_vpp_config)
+        for member, weight in ((backup, 10), (preferred, 20)):
+            bond.add_member_vpp_bond_interface(sw_if_index=member.sw_if_index)
+            self.vapi.sw_interface_set_bond_weight(
+                sw_if_index=member.sw_if_index, weight=weight
+            )
+        bond.admin_up()
+        self.vapi.sw_interface_add_del_address(
+            sw_if_index=bond.sw_if_index, prefix="10.10.10.1/24"
+        )
+        ingress.config_ip4()
+        self.addCleanup(ingress.unconfig_ip4)
+        dst_ip = "10.10.10.12"
+        dst_mac = "02:00:00:00:00:12"
+        self.vapi.cli(f"set ip neighbor static {bond.name} {dst_ip} {dst_mac}")
+
+        def filter_control(packet):
+            return ARP in packet or ICMPv6ND_NA in packet or is_ipv6_misc(packet)
+
+        self.addCleanup(preferred.admin_up)
+        for phase, selected, idle in (
+            ("preferred", preferred, backup),
+            ("failover", backup, preferred),
+            ("restored", preferred, backup),
+        ):
+            with self.subTest(phase=phase):
+                if phase == "failover":
+                    preferred.admin_down()
+                elif phase == "restored":
+                    preferred.admin_up()
+                payloads = [
+                    f"{phase}:{seq:04d}".encode().ljust(64, b"\x00")
+                    for seq in range(17)
+                ]
+                ingress.add_stream(
+                    [
+                        Ether(src=ingress.remote_mac, dst=ingress.local_mac)
+                        / IP(src=ingress.remote_ip4, dst=dst_ip)
+                        / UDP(sport=1234, dport=5678)
+                        / Raw(payload)
+                        for payload in payloads
+                    ]
+                )
+                self.pg_enable_capture([preferred, backup])
+                self.pg_start()
+                capture = selected.get_capture(
+                    len(payloads), filter_out_fn=filter_control
+                )
+                self.assertEqual([bytes(pkt[UDP].payload) for pkt in capture], payloads)
+                for pkt in capture:
+                    self.assertEqual(pkt[Ether].dst, dst_mac)
+                    self.assertEqual(pkt[IP].dst, dst_ip)
+                idle.assert_nothing_captured(filter_out_fn=filter_control)
 
     def test_bond_traffic(self):
         """Bond traffic test"""
@@ -422,6 +487,101 @@ class TestBondInterface(VppTestCase):
         # delete BondEthernet0
         self.logger.info("Deleting BondEthernet0")
         bond0.remove_vpp_config()
+
+    @unittest.skipIf(
+        "unittest" in config.excluded_plugins, "Exclude tests requiring unittest plugin"
+    )
+    def test_bond_l34_hash_tagged_ipv6(self):
+        """Tagged IPv6 must hash on the IP header the tags hide, as untagged."""
+        # The bond load-balances with hash-eth-l34, whose L34 result folds the
+        # IP addresses and ports of every frame it is handed. `test hash check`
+        # of unittest_plugin.so, enabled by the harness, drives both
+        # hash-eth-l23 and hash-eth-l34 with an untagged IPv6 UDP flow and its
+        # single-VLAN, QinQ, hop-by-hop and payload-length variants, and fails
+        # on the first flow that hashes differently from its untagged form.
+        reply = self.vapi.cli("test hash check")
+        self.assertIn("all hash-eth header checks passed", reply)
+
+
+class TestBondRecreate(VppTestCase):
+    """Bond lifecycle with a worker thread"""
+
+    vpp_worker_count = 1
+
+    def test_bond_recreate_with_attached_members(self):
+        """Delete a populated bond, reuse its ID, and forward with one member."""
+        member, idle, ingress = self.create_pg_interfaces(range(3))
+        for interface in self.pg_interfaces:
+            interface.admin_up()
+
+        mode = VppEnum.vl_api_bond_mode_t.BOND_API_MODE_ACTIVE_BACKUP
+        bond_id = 42
+        bond = VppBondInterface(self, mode=mode, id=bond_id)
+        bond.add_vpp_config()
+        try:
+            bond.admin_up()
+            for interface in (member, idle):
+                bond.add_member_vpp_bond_interface(sw_if_index=interface.sw_if_index)
+            self.assertCountEqual(
+                [
+                    entry.sw_if_index
+                    for entry in self.vapi.sw_member_interface_dump(bond.sw_if_index)
+                ],
+                [member.sw_if_index, idle.sw_if_index],
+            )
+        finally:
+            bond.remove_vpp_config()
+
+        self.assertFalse(
+            bond.is_interface_config_in_dump(
+                self.vapi.sw_bond_interface_dump(sw_if_index=0xFFFFFFFF)
+            )
+        )
+        recreated = VppBondInterface(self, mode=mode, id=bond_id)
+        recreated.add_vpp_config()
+        self.addCleanup(recreated.remove_vpp_config)
+        self.assertEqual(recreated.name, f"BondEthernet{bond_id}")
+        self.assertFalse(self.vapi.sw_member_interface_dump(recreated.sw_if_index))
+        recreated.add_member_vpp_bond_interface(sw_if_index=member.sw_if_index)
+        self.assertEqual(
+            [
+                entry.sw_if_index
+                for entry in self.vapi.sw_member_interface_dump(recreated.sw_if_index)
+            ],
+            [member.sw_if_index],
+        )
+
+        recreated.admin_up()
+        ingress.config_ip4()
+        self.addCleanup(ingress.unconfig_ip4)
+        self.vapi.sw_interface_add_del_address(
+            sw_if_index=recreated.sw_if_index, prefix="10.10.42.1/24"
+        )
+        dst_ip = "10.10.42.2"
+        dst_mac = "02:00:00:00:00:42"
+        self.vapi.cli(f"set ip neighbor static {recreated.name} {dst_ip} {dst_mac}")
+        payload = b"after bond recreation"
+        packet = (
+            Ether(src=ingress.remote_mac, dst=ingress.local_mac)
+            / IP(src=ingress.remote_ip4, dst=dst_ip)
+            / UDP(sport=1234, dport=5678)
+            / Raw(payload)
+        )
+
+        def filter_control(packet):
+            return ARP in packet or ICMPv6ND_NA in packet or is_ipv6_misc(packet)
+
+        capture = self.send_and_expect(
+            ingress,
+            [packet],
+            member,
+            worker=0,
+            filter_out_fn=filter_control,
+        )
+        idle.assert_nothing_captured(filter_out_fn=filter_control)
+        self.assertEqual(capture[0][Ether].dst, dst_mac)
+        self.assertEqual(capture[0][IP].dst, dst_ip)
+        self.assertEqual(bytes(capture[0][UDP].payload), payload)
 
 
 if __name__ == "__main__":

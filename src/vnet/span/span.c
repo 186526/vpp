@@ -38,6 +38,140 @@ span_dst_set (span_mirror_t * sm, u32 dst_sw_if_index, int enable)
   return last;
 }
 
+/*
+ * Does dst_sw_if_index exist, and does its hardware interface have an
+ * interface output node? The mirrored frames go to that node; without one,
+ * they would go to node 0, null-node, and crash VPP. Whether the node can
+ * send an Ethernet frame is not checked, as the hardware interface doesn't
+ * tell: L2 tunnels such as L2-only MPLS tunnels and L2TPv3 sessions are not
+ * Ethernet class, and neither is a memif in IP mode or a tun. Such an
+ * interface sends the copies out like any other packet: a useless SPAN, but
+ * not a crash.
+ */
+static int
+span_dst_has_output_node (vnet_main_t *vnm, u32 dst_sw_if_index)
+{
+  vnet_hw_interface_t *hi;
+
+  if (!vnet_sw_interface_is_valid (vnm, dst_sw_if_index))
+    return 0;
+
+  hi = vnet_get_sup_hw_interface (vnm, dst_sw_if_index);
+  return hi->output_node_index != 0;
+}
+
+static __thread vlib_frame_t **span_rx_mirror_frames;
+static __thread u32 *span_rx_mirror_pending;
+
+vlib_frame_t *
+span_mirror_port (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b0, u32 sw_if_index0,
+		  u32 dst_sw_if_index, vlib_frame_t *mirror_frame, span_feat_t sf,
+		  word l2_hdr_offset)
+{
+  vlib_buffer_t *c0;
+  u32 *to_mirror_next;
+
+  /* This can fail */
+  c0 = vlib_buffer_copy (vm, b0);
+  if (PREDICT_FALSE (c0 == 0))
+    return mirror_frame;
+
+  /*
+   * ethernet-input has advanced past the ethernet header, which the copy
+   * does not include: copy those bytes back and rewind the copy, so that the
+   * destination gets a whole frame.
+   */
+  if (l2_hdr_offset >= 0 && l2_hdr_offset < c0->current_data)
+    {
+      clib_memcpy_fast (c0->data + l2_hdr_offset, b0->data + l2_hdr_offset,
+			c0->current_data - l2_hdr_offset);
+      vlib_buffer_advance (c0, l2_hdr_offset - c0->current_data);
+    }
+
+  vnet_buffer (c0)->sw_if_index[VLIB_TX] = dst_sw_if_index;
+  c0->flags |= VNET_BUFFER_F_SPAN_CLONE;
+  if (sf == SPAN_FEAT_L2)
+    vnet_buffer (c0)->l2.feature_bitmap = L2OUTPUT_FEAT_OUTPUT;
+
+  if (mirror_frame == 0)
+    {
+      if (sf == SPAN_FEAT_L2)
+	mirror_frame = vlib_get_frame_to_node (vm, l2output_node.index);
+      else
+	mirror_frame = vnet_get_frame_to_sw_interface (vnet_get_main (), dst_sw_if_index);
+    }
+
+  to_mirror_next = vlib_frame_vector_args (mirror_frame);
+  to_mirror_next += mirror_frame->n_vectors;
+  to_mirror_next[0] = vlib_get_buffer_index (vm, c0);
+  mirror_frame->n_vectors++;
+
+  if (node != 0 && PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
+    {
+      span_trace_t *t = vlib_add_trace (vm, node, b0, sizeof (*t));
+      t->src_sw_if_index = sw_if_index0;
+      t->mirror_sw_if_index = dst_sw_if_index;
+    }
+
+  return mirror_frame;
+}
+
+void
+span_mirror_rx_subif (vlib_main_t *vm, vlib_buffer_t *b0)
+{
+  span_main_t *sm = &span_main;
+  u32 new_sw_if_index = vnet_buffer (b0)->sw_if_index[VLIB_RX];
+  span_mirror_t *sm0;
+  word l2_hdr_offset;
+  u32 i;
+
+  if (!span_device_rx_span (new_sw_if_index))
+    return;
+
+  /* Don't do it again */
+  if (PREDICT_FALSE (b0->flags & VNET_BUFFER_F_SPAN_CLONE))
+    return;
+
+  sm0 = &vec_elt_at_index (sm->interfaces, new_sw_if_index)->mirror_rxtx[SPAN_FEAT_DEVICE][VLIB_RX];
+
+  l2_hdr_offset =
+    (b0->flags & VNET_BUFFER_F_L2_HDR_OFFSET_VALID) ? vnet_buffer (b0)->l2_hdr_offset : -1;
+
+  clib_bitmap_foreach (i, sm0->mirror_ports)
+    {
+      vlib_frame_t *f0;
+
+      vec_validate_aligned (span_rx_mirror_frames, i, CLIB_CACHE_LINE_BYTES);
+      f0 = span_rx_mirror_frames[i];
+      /*
+       * No span trace here: it would be stored in the trace of the
+       * ethernet-input node, which formats its own trace data.
+       */
+      span_rx_mirror_frames[i] =
+	span_mirror_port (vm, 0, b0, new_sw_if_index, i, f0, SPAN_FEAT_DEVICE, l2_hdr_offset);
+      if (f0 == 0 && span_rx_mirror_frames[i] != 0)
+	vec_add1 (span_rx_mirror_pending, i);
+    }
+}
+
+void
+span_mirror_rx_flush (void)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 *i;
+
+  if (PREDICT_TRUE (vec_len (span_rx_mirror_pending) == 0))
+    return;
+
+  vec_foreach (i, span_rx_mirror_pending)
+    {
+      vnet_put_frame_to_sw_interface (vnm, *i, span_rx_mirror_frames[*i]);
+      span_rx_mirror_frames[*i] = 0;
+    }
+
+  vec_reset_length (span_rx_mirror_pending);
+}
+
 int
 span_add_delete_entry (vlib_main_t * vm,
 		       u32 src_sw_if_index, u32 dst_sw_if_index, u8 state,
@@ -51,6 +185,14 @@ span_add_delete_entry (vlib_main_t * vm,
   if ((src_sw_if_index == ~0) || (dst_sw_if_index == ~0 && state > 0)
       || (src_sw_if_index == dst_sw_if_index))
     return VNET_API_ERROR_INVALID_INTERFACE;
+
+  /*
+   * The mirrored frames, Ethernet header included, go to the destination's
+   * interface output node. L3-only interfaces, such as L3 GRE, IPIP or L3
+   * MPLS tunnels, have none.
+   */
+  if (state > 0 && !span_dst_has_output_node (sm->vnet_main, dst_sw_if_index))
+    return VNET_API_ERROR_INVALID_SW_IF_INDEX_2;
 
   vec_validate_aligned (sm->interfaces, src_sw_if_index,
 			CLIB_CACHE_LINE_BYTES);
@@ -70,6 +212,18 @@ span_add_delete_entry (vlib_main_t * vm,
   int disable_rx = last_rx_ports_count > 0 && rxm->num_mirror_ports == 0;
   int enable_tx = last_tx_ports_count == 0 && txm->num_mirror_ports == 1;
   int disable_tx = last_tx_ports_count > 0 && txm->num_mirror_ports == 0;
+
+  /*
+   * The ethernet node mirrors the traffic of a vlan subinterface that
+   * span-input never sees: keep the count of such sources for it.
+   */
+  if (sf == SPAN_FEAT_DEVICE)
+    {
+      if (enable_rx)
+	sm->n_device_rx_spans++;
+      else if (disable_rx)
+	sm->n_device_rx_spans--;
+    }
 
   switch (sf)
     {
@@ -99,6 +253,59 @@ span_add_delete_entry (vlib_main_t * vm,
 
   return 0;
 }
+
+static clib_error_t *
+span_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
+{
+  span_main_t *sm = &span_main;
+  span_interface_t *si;
+  u32 sf, rxtx;
+
+  if (is_add)
+    return 0;
+
+  /*
+   * The interface is going away: its own device rx span, which the ethernet
+   * node reads by sw_if_index, must not mirror a later interface that gets
+   * the same index.
+   */
+  if (sw_if_index < vec_len (sm->interfaces))
+    {
+      span_mirror_t *rxm =
+	&vec_elt_at_index (sm->interfaces, sw_if_index)->mirror_rxtx[SPAN_FEAT_DEVICE][VLIB_RX];
+
+      if (rxm->num_mirror_ports > 0)
+	{
+	  span_dst_set (rxm, ~0, 0);
+	  sm->n_device_rx_spans--;
+	}
+    }
+
+  if (sw_if_index >= vec_len (sm->interfaces))
+    return 0;
+
+  vec_foreach (si, sm->interfaces)
+    {
+      for (sf = 0; sf < SPAN_FEAT_N; sf++)
+	for (rxtx = 0; rxtx < VLIB_N_RX_TX; rxtx++)
+	  {
+	    span_mirror_t *sm0 = &si->mirror_rxtx[sf][rxtx];
+
+	    if (sm0->num_mirror_ports == 0)
+	      continue;
+
+	    span_dst_set (sm0, sw_if_index, 0);
+
+	    /* The source loses its last device rx destination */
+	    if (sf == SPAN_FEAT_DEVICE && rxtx == VLIB_RX && sm0->num_mirror_ports == 0)
+	      sm->n_device_rx_spans--;
+	  }
+    }
+
+  return 0;
+}
+
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION (span_sw_interface_add_del);
 
 static uword
 unformat_span_state (unformat_input_t * input, va_list * args)
@@ -153,6 +360,11 @@ set_interface_span_command_fn (vlib_main_t * vm,
     span_add_delete_entry (vm, src_sw_if_index, dst_sw_if_index, state, sf);
   if (rv == VNET_API_ERROR_INVALID_INTERFACE)
     return clib_error_return (0, "Invalid interface");
+  if (rv == VNET_API_ERROR_INVALID_SW_IF_INDEX_2)
+    return clib_error_return (0,
+			      "%U can't be a SPAN destination: it has no "
+			      "output node for the mirrored frames",
+			      format_vnet_sw_if_index_name, sm->vnet_main, dst_sw_if_index);
   return 0;
 }
 

@@ -3,6 +3,8 @@
 
 import unittest
 import random
+import re
+import time
 
 from config import config
 from scapy.packet import Raw
@@ -16,7 +18,12 @@ from util import Host, ppp
 from ipaddress import IPv4Network, IPv6Network
 
 from vpp_lo_interface import VppLoInterface
-from vpp_acl import AclRule, VppAcl, VppAclInterface, VppEtypeWhitelist
+from vpp_acl import (
+    AclRule,
+    VppAcl,
+    VppAclInterface,
+    VppEtypeWhitelist,
+)
 from vpp_ip import INVALID_INDEX
 
 
@@ -1620,6 +1627,549 @@ class TestACLplugin(VppTestCase):
         intf[0].remove_vpp_config()
 
         self.logger.info("ACLP_TEST_FINISH_0315")
+
+    PERMIT_REFLECT = 2
+
+    # fa_conn_list_head[] is printed for every index of enum acl_timeout_e
+    # (src/plugins/acl/acl.h): 1 is UDP_IDLE, 2 is TCP_IDLE, 3 is
+    # TCP_TRANSIENT
+    _TCP_TRANSIENT_LIST = 3
+    # FA_SESSION_BOGUS_INDEX, which ends a list and fills an empty one
+    _BOGUS_SESSION = 0xFFFFFFFF
+    # how many workers the search for a session's detail block tries before
+    # giving up; a worker past the last one rejects the command
+    _MAX_WORKERS = 100
+
+    def _recreate_pg0(self, index):
+        """Create pg0 again for the sw_if_index the deleted interface had.
+
+        The scenarios that delete pg0 give its index back to the pool, and the
+        pool hands out its lowest free slot, so the next packet-generator
+        interface takes the same index. `setUpClass` keys `hosts_by_pg_idx` by
+        `sw_if_index`, and that map still describes the index, which is what
+        the scenarios read for their hosts. `flows` is keyed by the interface
+        object instead, so a re-created pg0 is not found there; no scenario on
+        these paths reads it. The packet sizes are the same for every
+        interface, so `pg_if_packet_sizes` carries over as it is. The interface
+        is put up and back into the bridge domain, since a frame on a down
+        interface never reaches the ACL node.
+        """
+        # `create_pg_interfaces` replaces the class list with what it created,
+        # so the interfaces that stay have to be read before the call. Reading
+        # them after it loses every one of them, which costs pg1 its capture on
+        # every later send and leaves the scenarios reading a stale pcap.
+        staying = [pg_if for pg_if in self.pg_interfaces if pg_if is not self.pg0]
+        pg0 = self.create_pg_interfaces([self.pg0.pg_index])[0]
+        pg0.admin_up()
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=pg0.sw_if_index, bd_id=self.bd_id
+        )
+        type(self).pg_interfaces = [pg0] + staying
+        return pg0
+
+    def _apply_acl(self, sw_if_index, rules, tag):
+        """Apply an ACL to the input of an interface.
+
+        A scenario that applies a second list to an interface replaces the one
+        it applied there, so the registration of the earlier list goes first.
+        The registry keys an interface's list by its sw_if_index and drops a
+        second registration under the same key, which would keep the entry of
+        the list that is no longer applied and place it where the teardown
+        runs. The teardown removes the registrations in reverse, so the list
+        of an interface has to come after the ACL it applies; otherwise the
+        ACL is deleted while the interface still applies it and `acl_del`
+        answers `VNET_API_ERROR_ACL_IN_USE_INBOUND`.
+        """
+        self.registry.unregister("acl-if-list-%d" % sw_if_index, self.logger)
+        acl = VppAcl(self, rules, tag=tag)
+        acl.add_vpp_config()
+        acl_if = VppAclInterface(self, sw_if_index=sw_if_index, n_input=1, acls=[acl])
+        acl_if.add_vpp_config()
+        return acl_if
+
+    def _permit_reflect_rules(self):
+        return [
+            self.create_rule(self.IPV4, self.PERMIT_REFLECT, self.PORTS_ALL, 0),
+            self.create_rule(self.IPV4, self.DENY, self.PORTS_ALL, 0),
+        ]
+
+    def _deny_rules(self):
+        return [self.create_rule(self.IPV4, self.DENY, self.PORTS_ALL, 0)]
+
+    def _show_sessions(self, thread_index=None, session_index=None):
+        """Show the session table, or one session's detail block.
+
+        `show acl-plugin sessions` prints a `session index` block with the
+        interface and the links of a session only for the worker named with
+        `thread %u index %u`, and for no worker when that argument is absent.
+        """
+        command = "show acl-plugin sessions"
+        if thread_index is not None and session_index is not None:
+            command += " thread %d index %d" % (thread_index, session_index)
+        return self.vapi.cli(command)
+
+    def _sessions_by_interface(self):
+        """Sum the add and del figures every worker printed, per interface.
+
+        `show acl-plugin sessions` prints one block per worker, each repeating
+        the same sw_if_index, and lists only the interfaces that still exist.
+        The figures are cumulative for the lifetime of the test run.
+        """
+        sessions = {}
+        for line in self._show_sessions().splitlines():
+            match = re.search(r"sw_if_index (\d+): add (\d+) - del (\d+)", line)
+            if match:
+                sw_if_index, adds, dels = (int(g) for g in match.groups())
+                previous = sessions.get(sw_if_index, (0, 0))
+                sessions[sw_if_index] = (previous[0] + adds, previous[1] + dels)
+        return sessions
+
+    def _session_adds_delta(self, before, sw_if_index):
+        """Count the sessions that appeared on an interface since a snapshot."""
+        after = self._sessions_by_interface().get(sw_if_index, (0, 0))
+        return after[0] - before.get(sw_if_index, (0, 0))[0]
+
+    def _sessions_snapshot(self):
+        """Record the figures every existing interface shows right now."""
+        return self._sessions_by_interface()
+
+    def _session_at_list_head(self, list_id):
+        """Wait for one session on a list and return its index.
+
+        The head of a list names the session that joined it first, and the
+        clear walk from the tail reaches it last. An empty head prints as -1.
+        """
+        for _ in range(100):
+            output = self._show_sessions()
+            match = re.search(r"fa_conn_list_head\[%d\]: (\d+)" % list_id, output)
+            if match:
+                return int(match.group(1))
+            self.sleep(0.05)
+        self.fail("no session on list %d:\n%s" % (list_id, self._show_sessions()))
+
+    def _session_detail(self, session_index):
+        """Return the detail block `show acl-plugin sessions` prints for one session.
+
+        The block appears under the worker that owns the session, and only
+        when that worker is named in the command. Ask each worker in turn and
+        return the first block that names the session. Nothing is kept from
+        one call to the next: `link next index` and `link prev index` name the
+        sessions around this one on its timeout list, and a session that joins
+        the list sets the next link of the session that was its tail, so a
+        block read before that join reports a link the list no longer has.
+        Session indices also come back into use once a session is reclaimed,
+        so a block kept under an index can describe a session that is gone.
+        """
+        block = None
+        for thread_index in range(self._MAX_WORKERS):
+            block = self._show_sessions(thread_index, session_index)
+            if re.search(r"^  session index %d:$" % session_index, block, re.M):
+                return block
+        self.fail(
+            "no worker printed a detail block for session %d, last answer:\n%s"
+            % (session_index, block)
+        )
+
+    def _session_link(self, session_index, label):
+        """Return the index the given session's detail block prints after `label`."""
+        block = self._session_detail(session_index)
+        match = re.search(r"^\s+%s: (\d+)$" % label, block, re.M)
+        self.assertIsNotNone(
+            match,
+            "no `%s` for session %d in its block:\n%s" % (label, session_index, block),
+        )
+        return int(match.group(1))
+
+    def _list_sessions(self, list_id):
+        """Return the sessions one list head is followed by, in list order.
+
+        Every worker prints `fa_conn_list_head[]` for each of its lists, so
+        walk from that head along `link next index` towards the tail until the
+        list ends. The link counts only for a session whose detail block names
+        the same list, which keeps another worker's head from being read as
+        this list's.
+        """
+        head = self._session_at_list_head(list_id)
+        sessions = [head]
+        while True:
+            if self._session_link(head, "link list id") != list_id:
+                self.fail(
+                    "session %d is not on list %d:\n%s"
+                    % (head, list_id, self._session_detail(head))
+                )
+            following = self._session_link(head, "link next index")
+            if following == self._BOGUS_SESSION:
+                return sessions
+            sessions.append(following)
+            head = following
+
+    def _session_behind(self, session_index):
+        """Return the session the given one has towards its list head."""
+        return self._session_link(session_index, "link prev index")
+
+    def _tcp_packet(self, src_host, dst_host, sport, dport, payload, src_mac=None):
+        pkt = (
+            Ether(dst=dst_host.mac, src=src_mac or src_host.mac)
+            / IP(src=src_host.ip4, dst=dst_host.ip4)
+            / TCP(sport=sport, dport=dport)
+            / Raw(payload)
+        )
+        self.extend_packet(pkt, 64)
+        return pkt
+
+    def _send_packets(self, pg_if, pkts, receiver, forwarded):
+        """Inject the packets, wait for the generator to drain, count the captures.
+
+        `pg_send` returns once the generator was enabled, not once it drained,
+        so the session table may still be empty right after it. The receiving
+        interface writes its capture file only after it processed the stream,
+        and reading that file with an explicit count waits for this. `forwarded`
+        is the number of packets the ACL lets through to `receiver`; a packet
+        the ACL drops never reaches it.
+        """
+        self.pg_send(pg_if, pkts, trace=False)
+        receiver.get_capture(forwarded)
+
+    def _forget_acl_interface(self, sw_if_index):
+        """Drop an interface's ACL list from the registry.
+
+        Called after the interface is gone. The deletion path resets the ACL
+        lists itself, so applying an empty list through the API with the
+        closed index would be rejected; removing the entry by hand keeps the
+        teardown walk from querying an interface that no longer exists.
+        """
+        self.registry.unregister("acl-if-list-%d" % sw_if_index, self.logger)
+
+    def _active_sessions(self, output=None):
+        """Return the number of sessions no one has deactivated yet.
+
+        `show acl-plugin sessions` reports this process-wide figure, so it
+        covers every worker and every interface, including the ones that no
+        longer exist. Deactivating a session takes it out of the lookup hashes
+        right away and keeps it, with its list slot held, until the reclaim
+        that waits for the purge timeout, so this figure drops as soon as the
+        worker deactivated it. A session of a deleted interface that nothing
+        deactivated keeps the figure up.
+        """
+        output = output if output is not None else self._show_sessions()
+        match = re.search(r"Sessions active: add \d+ - deact \d+ = (\d+)", output)
+        if match is None:
+            self.fail("no session figures in `show acl-plugin sessions`:\n%s" % output)
+        return int(match.group(1))
+
+    def _wait_for_active_sessions(self, expected, timeout=5.0):
+        """Wait until no more than `expected` sessions are active.
+
+        Deleting an interface only asks the workers to deactivate its
+        sessions; each of them does so on the interrupt that follows. Poll
+        instead of sleeping for a fixed time, and report what the table still
+        holds when the timeout passes.
+        """
+        deadline = time.time() + timeout
+        while True:
+            output = self._show_sessions()
+            if self._active_sessions(output) <= expected:
+                return
+            if time.time() > deadline:
+                self.fail(
+                    "expected at most %d active sessions within %ss, found:\n%s"
+                    % (expected, timeout, output)
+                )
+            self.sleep(0.05)
+
+    def test_0400_sessions_cleared_on_intf_delete(self):
+        """deleting an interface drops its sessions before the index is reused"""
+        self.logger.info("ACLP_TEST_START_0400")
+
+        pg0_index = self.pg0.sw_if_index
+        pg1_index = self.pg1.sw_if_index
+        src_host = self.hosts_by_pg_idx[pg0_index][0]
+        dst_host = self.hosts_by_pg_idx[pg1_index][0]
+        sport, dport = self.tcp_sport_from, self.tcp_dport_from
+        pg1 = self.pg1
+
+        # 1. pg0 with permit+reflect: one TCP SYN creates a session
+        before = self._sessions_snapshot()
+        baseline = self._active_sessions()
+        self._apply_acl(pg0_index, self._permit_reflect_rules(), "permit+reflect")
+        self._send_packets(
+            self.pg0,
+            [self._tcp_packet(src_host, dst_host, sport, dport, "a")],
+            self.pg1,
+            forwarded=1,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg0_index), 1)
+        self.assertEqual(self._session_adds_delta(before, pg1_index), 0)
+        self.assertEqual(self._active_sessions(), baseline + 1)
+
+        # 2. deleting the interface drops the session with it. The ACL list is
+        #    still applied here: if applying an empty list were what cleared
+        #    the session, this delete would clear nothing.
+        self.pg0.remove_vpp_config()
+        self._forget_acl_interface(pg0_index)
+        self._wait_for_active_sessions(baseline)
+
+        # 3. the new interface takes the same sw_if_index and a deny ACL.
+        #    Nothing else allocates a software interface in between, and the
+        #    pool hands out its lowest free slot, so this is deterministic and
+        #    is the premise of the assertion below.
+        new_pg0 = self._recreate_pg0(pg0_index)
+        # hosts_by_pg_idx is keyed by sw_if_index and holds the hosts of the
+        # deleted interface, which the pool hands to the new one
+        self.assertEqual(new_pg0.sw_if_index, pg0_index)
+        deny_rules = [self.create_rule(self.IPV4, self.DENY, self.PORTS_ALL, 0)]
+        acl_if = self._apply_acl(new_pg0.sw_if_index, deny_rules, "deny")
+        self.assertEqual(len(acl_if.current_acl_indexes()), 1)
+
+        # 4. the same 5-tuple again: a leftover permit+reflect session of the
+        #    deleted interface would let it through, and an interface with a
+        #    deny ACL creates no session of its own. The counters are
+        #    cumulative for a sw_if_index, so the snapshot is taken now that
+        #    the re-created interface is live and lists its inherited figure.
+        before = self._sessions_snapshot()
+        self._send_packets(
+            new_pg0,
+            [self._tcp_packet(src_host, dst_host, sport, dport, "a")],
+            pg1,
+            forwarded=0,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg0_index), 0)
+        self.assertEqual(self._session_adds_delta(before, pg1_index), 0)
+
+        self.logger.info("ACLP_TEST_FINISH_0400")
+
+    def test_0401_sessions_cleared_on_intf_delete_only(self):
+        """deleting an interface drops only its sessions, not those of another
+
+        The scenario uses two packet-generator interfaces rather than a
+        loopback: a frame injected on one of them keeps that interface in
+        `VLIB_RX` through the ACL nodes, whereas only the bridge domain input
+        path (a BVI) rewrites it. A loopback belongs to no bridge domain here,
+        so no frame could reach it and no session could name it.
+        """
+        self.logger.info("ACLP_TEST_START_0401")
+
+        pg0_index = self.pg0.sw_if_index
+        pg1_index = self.pg1.sw_if_index
+        pg0_host = self.hosts_by_pg_idx[pg0_index][0]
+        pg1_host = self.hosts_by_pg_idx[pg1_index][0]
+        pg1 = self.pg1
+
+        # a permit+reflect ACL on pg0, and a session sourced from pg0
+        before = self._sessions_snapshot()
+        baseline = self._active_sessions()
+        self._apply_acl(pg0_index, self._permit_reflect_rules(), "pg0")
+        self._send_packets(
+            self.pg0,
+            [
+                self._tcp_packet(
+                    pg0_host, pg1_host, self.tcp_sport_from, self.tcp_dport_from, "b"
+                )
+            ],
+            pg1,
+            forwarded=1,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg0_index), 1)
+
+        # a second session, sourced from pg1. Its session is enqueued after
+        # pg0's, so it sits at the tail of the list the cleanup walks, and a
+        # cleanup that stops at the first session of another interface finds
+        # it and nothing else.
+        self._apply_acl(pg1_index, self._permit_reflect_rules(), "pg1")
+        self._send_packets(
+            pg1,
+            [
+                self._tcp_packet(
+                    pg1_host,
+                    pg0_host,
+                    self.tcp_sport_from_2,
+                    self.tcp_dport_from_2,
+                    "c",
+                )
+            ],
+            self.pg0,
+            forwarded=1,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg1_index), 1)
+        self.assertEqual(self._session_adds_delta(before, pg0_index), 1)
+        self.assertEqual(self._active_sessions(), baseline + 2)
+
+        # both interfaces hold a session now; remember pg1's exact figures so
+        # the assertion below covers both a new session and a deletion
+        pg1_sessions = self._sessions_by_interface()[pg1_index]
+
+        # pg0 goes away, taking its own session and only that one. Its ACL
+        # list is still applied, so nothing but the interface deletion can
+        # clear the session.
+        self.pg0.remove_vpp_config()
+        self._forget_acl_interface(pg0_index)
+        type(self).pg_interfaces = [self.pg1]
+        self._wait_for_active_sessions(baseline + 1)
+
+        self.assertNotIn(pg0_index, self._sessions_by_interface())
+        self.assertEqual(self._sessions_by_interface()[pg1_index], pg1_sessions)
+
+        # hand the next scenario the interface it reads for its host: this one
+        # ends by deleting pg0, and 0402 applies its ACL list to the index it
+        # reads before it sends anything. `_recreate_pg0` puts pg1 back into
+        # `pg_interfaces`, which the deletion above narrowed to pg1 alone.
+        self._recreate_pg0(pg0_index)
+
+        self.logger.info("ACLP_TEST_FINISH_0401")
+
+    def test_0402_sessions_cleared_past_a_foreign_session(self):
+        """deleting an interface reaches its session with another one ahead
+
+        The clear walk reads a timeout list from its tail and follows
+        `link_prev_idx` towards the head, and a session that joins a list
+        becomes its tail (`session_inlines.h`, acl_fa_conn_list_add_session).
+        So the session that joined last is the one the walk meets first, and
+        the one the walk is after is reached only after stepping over the
+        sessions ahead of it.
+
+        This scenario gives pg1, which stays, the session that joined last,
+        and pg0, which is deleted, the session that joined before it, one
+        step towards the head. The walk meets pg1's session, has no clear for
+        it, and has to go on to pg0's.
+
+        The bridge domain never sends a frame back out of the interface it
+        came in on: `l2_fwd.c` drops the frame (`REFLECT_DROP`) when the
+        lookup resolves to the receiving interface, and `l2_flood.c` leaves
+        that interface out of the flood members. So each session here is
+        created by a SYN that arrives on its interface and leaves through the
+        other one, and each session sees the SYN alone and stays on the
+        transient list.
+
+        Two assertions follow the deletion. The count of active sessions
+        drops when a worker deactivates a session, and deactivation keeps the
+        session, with its list slot held, until the reclaim that waits for
+        the purge timeout; the unfixed walk never reaches pg0's session, so
+        that count stays one above the baseline this scenario took until the
+        wait gives up. That is the assertion that fails first. The transient
+        list that remains then names pg1's session alone, so the walk stepped
+        over it and took pg0's off the list. The per-interface figures of a
+        deleted interface are no longer printed, because `show acl-plugin
+        sessions` lists the counters of the interfaces in the pool, so the
+        list is what reports the deletion.
+        """
+        self.logger.info("ACLP_TEST_START_0402")
+
+        pg0_index = self.pg0.sw_if_index
+        pg1_index = self.pg1.sw_if_index
+        pg0_host = self.hosts_by_pg_idx[pg0_index][0]
+        pg1_host = self.hosts_by_pg_idx[pg1_index][0]
+
+        # a session the suite left behind on one of these two interfaces sits
+        # at a list tail, where the walk meets it before the sessions this
+        # scenario adds. An interface with a deny ACL creates no session, and
+        # traffic through it after the ACL is applied takes its old session
+        # off the list.
+        self._apply_acl(pg0_index, self._deny_rules(), "pg0")
+        self._apply_acl(pg1_index, self._deny_rules(), "pg1")
+        self._send_packets(
+            self.pg0,
+            [
+                self._tcp_packet(
+                    pg0_host, pg1_host, self.tcp_sport_from, self.tcp_dport_from, "a"
+                )
+            ],
+            self.pg1,
+            forwarded=0,
+        )
+        self._send_packets(
+            self.pg1,
+            [
+                self._tcp_packet(
+                    pg1_host,
+                    pg0_host,
+                    self.tcp_sport_from_2,
+                    self.tcp_dport_from_2,
+                    "a",
+                )
+            ],
+            self.pg0,
+            forwarded=0,
+        )
+        # the count has to reach zero here: this waits only while a worker
+        # still has to act, and the deny ACL clears what the suite left on
+        # these two interfaces, so a graph holding their sessions of a deleted
+        # interface fails this wait rather than the comparisons below
+        self._wait_for_active_sessions(0)
+        baseline = self._active_sessions()
+
+        # the deleted interface's session first, so it sits towards the head
+        before = self._sessions_snapshot()
+        self._apply_acl(pg0_index, self._permit_reflect_rules(), "pg0")
+        self._send_packets(
+            self.pg0,
+            [
+                self._tcp_packet(
+                    pg0_host, pg1_host, self.tcp_sport_from, self.tcp_dport_from, "b"
+                )
+            ],
+            self.pg1,
+            forwarded=1,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg0_index), 1)
+        # pg0's session is the only one on the transient list, so it is both
+        # its head and its tail. The frame the next step sends leaves through
+        # pg0 and the packet generator only records it there, so no packet
+        # comes back into pg0's input and the session stays where it is.
+        sessions = self._list_sessions(self._TCP_TRANSIENT_LIST)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(self._session_link(sessions[0], "sw_if_index"), pg0_index)
+
+        # the surviving interface's session last, so it is the tail the walk
+        # meets first. pg1 sends a SYN to pg0, and its own ACL sees that SYN on
+        # the way in; the frame leaves through pg0 and never comes back, so the
+        # session never sees a SYN|ACK and stays on the transient list
+        before = self._sessions_snapshot()
+        self._apply_acl(pg1_index, self._permit_reflect_rules(), "pg1")
+        self._send_packets(
+            self.pg1,
+            [
+                self._tcp_packet(
+                    pg1_host,
+                    pg0_host,
+                    self.tcp_sport_from_2,
+                    self.tcp_dport_from_2,
+                    "c",
+                )
+            ],
+            self.pg0,
+            forwarded=1,
+        )
+        self.assertEqual(self._session_adds_delta(before, pg1_index), 1)
+
+        # both sessions are on the transient list, pg0's first towards the
+        # head and pg1's last, which is its tail; pg1's session has pg0's one
+        # step behind it
+        pg0_session, pg1_session = self._list_sessions(self._TCP_TRANSIENT_LIST)
+        self.assertEqual(self._session_link(pg0_session, "sw_if_index"), pg0_index)
+        self.assertEqual(self._session_link(pg1_session, "sw_if_index"), pg1_index)
+        self.assertEqual(self._session_behind(pg1_session), pg0_session)
+        self.assertEqual(self._active_sessions(), baseline + 2)
+
+        # pg0 goes away. The walk meets pg1's session, which it does not
+        # clear, and reaches pg0's behind it; pg1's session stays
+        pg1_sessions = self._sessions_by_interface()[pg1_index]
+        self.pg0.remove_vpp_config()
+        self._forget_acl_interface(pg0_index)
+        type(self).pg_interfaces = [self.pg1]
+        # the count drops only once a worker deactivated pg0's session, so
+        # reaching the baseline is what tells a walk that stopped at pg1's
+        # session from one that went on to pg0's
+        self._wait_for_active_sessions(baseline + 1)
+
+        self.assertNotIn(pg0_index, self._sessions_by_interface())
+        self.assertEqual(self._sessions_by_interface()[pg1_index], pg1_sessions)
+        # pg0's session left the list, and only pg1's is still on it, since
+        # the walk had no clear for that one and kept it
+        remaining = self._list_sessions(self._TCP_TRANSIENT_LIST)
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(self._session_link(remaining[0], "sw_if_index"), pg1_index)
+
+        self.logger.info("ACLP_TEST_FINISH_0402")
 
 
 if __name__ == "__main__":

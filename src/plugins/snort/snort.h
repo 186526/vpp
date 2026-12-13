@@ -61,8 +61,7 @@ typedef struct
   snort_qpair_t **qpairs;
   u8 *name;
   vnet_hash_fn_t ip4_hash_fn;
-  u16 ip4_input_dequeue_node_next_index;
-  u16 ip4_output_dequeue_node_next_index;
+  vnet_hash_fn_t ip6_hash_fn;
   u16 qpairs_per_thread;
 } snort_instance_t;
 
@@ -118,16 +117,23 @@ typedef struct
 
 extern snort_main_t snort_main;
 
+#define foreach_snort_enq_next                                                                     \
+  _ (DROP, "error-drop")                                                                           \
+  _ (IP4_INPUT, "snort-ip4-input-next")                                                            \
+  _ (IP6_INPUT, "snort-ip6-input-next")                                                            \
+  _ (IP4_OUTPUT, "snort-ip4-output-next")                                                          \
+  _ (IP6_OUTPUT, "snort-ip6-output-next")
+
 typedef enum
 {
-  SNORT_ENQ_NEXT_DROP,
-  SNORT_ENQ_N_NEXT_NODES,
+#define _(sym, name) SNORT_ENQ_NEXT_##sym,
+  foreach_snort_enq_next
+#undef _
+    SNORT_ENQ_N_NEXT_NODES,
 } snort_enq_next_t;
 
-#define SNORT_ENQ_NEXT_NODES                                                  \
-  {                                                                           \
-    [SNORT_ENQ_NEXT_DROP] = "error-drop",                                     \
-  }
+u32 snort_client_get_instance (const snort_client_t *client);
+int snort_set_drop_bitmap (vlib_main_t *vm, snort_instance_index_t instance_index, u8 drop_bitmap);
 
 /* interface.c */
 int snort_interface_enable_disable (vlib_main_t *vm, char *instance_name,
@@ -136,6 +142,7 @@ int snort_interface_enable_disable (vlib_main_t *vm, char *instance_name,
 int snort_interface_disable_all (vlib_main_t *vm, u32 sw_if_index);
 int snort_strip_instance_interfaces (vlib_main_t *vm,
 				     snort_instance_t *instance);
+int snort_instance_disconnect_all (vlib_main_t *vm, u32 instance_index);
 
 /* socket.c */
 int snort_client_disconnect (vlib_main_t *vm, u32 client_index);
@@ -271,12 +278,12 @@ snort_qpair_empty_buf_alloc_buffers (vlib_main_t *vm, snort_qpair_t *qp)
       daq_vpp_empty_buf_desc_t *empty_buf_desc =
 	&qp->empty_buf_ring[head & mask];
       vlib_buffer_t *b = vlib_get_buffer (vm, qp->empty_buffers[head & mask]);
+      u8 buffer_pool = b->buffer_pool_index;
       b->current_data = 0;
       *empty_buf_desc = (daq_vpp_empty_buf_desc_t){
-	.buffer_pool = b->buffer_pool_index,
+	.buffer_pool = buffer_pool,
 	.length = vlib_buffer_get_default_data_size (vm),
-	.offset = (u8 *) b->data -
-		  sm->buffer_pool_base_addrs[empty_buf_desc->buffer_pool],
+	.offset = (u8 *) b->data - sm->buffer_pool_base_addrs[buffer_pool],
       };
       head++;
       i++;

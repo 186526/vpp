@@ -29,6 +29,26 @@ vl (void *p)
 
 vlib_worker_thread_t *vlib_worker_threads;
 vlib_thread_main_t vlib_thread_main;
+static f64 barrier_sync_timeout = BARRIER_SYNC_TIMEOUT;
+
+/*
+ * The barrier timeout is a second or more, so a deadline read once every
+ * BARRIER_SPIN_CLOCK_SAMPLES spins detects a deadlock just as reliably as a
+ * read on every spin, while keeping the rdtsc out of the spin loop. The
+ * added detection delay is the time of BARRIER_SPIN_CLOCK_SAMPLES pauses.
+ * BARRIER_SPIN_CLOCK_SAMPLES must be a power of two, it is used as a mask.
+ */
+#define BARRIER_SPIN_CLOCK_SAMPLES 64
+
+static inline u8
+barrier_spin_deadline_reached (vlib_main_t *vm, u32 *spin_count, f64 deadline, f64 *now)
+{
+  if ((*spin_count)++ & (BARRIER_SPIN_CLOCK_SAMPLES - 1))
+    return 0;
+
+  *now = vlib_time_now (vm);
+  return *now > deadline;
+}
 
 void
 vlib_worker_thread_register_one_time_release_fn (vlib_worker_thread_one_time_release_fn_t *fn,
@@ -46,6 +66,21 @@ vlib_worker_thread_register_one_time_release_fn (vlib_worker_thread_one_time_rel
   };
 
   elt->next = __atomic_exchange_n (&vgm->worker_thread_one_time_release_fns, elt, __ATOMIC_ACQ_REL);
+}
+
+static void
+vlib_worker_thread_call_one_time_release_fns (vlib_main_t *vm, vlib_global_main_t *vgm)
+{
+  vlib_worker_thread_one_time_release_fn_elt_t *rfn, *rfn_next;
+  rfn = vgm->worker_thread_one_time_release_fns;
+  vgm->worker_thread_one_time_release_fns = 0;
+  while (rfn)
+    {
+      rfn_next = rfn->next;
+      rfn->fn (vm, rfn->arg);
+      clib_mem_free (rfn);
+      rfn = rfn_next;
+    }
 }
 
 /*
@@ -325,11 +360,6 @@ vlib_thread_init (vlib_main_t * vm)
       tr->first_index = first_index;
       first_index += tr->count;
       n_vlib_mains += (tr->no_data_structure_clone == 0) ? tr->count : 0;
-      if (n_vlib_mains >= FRAME_QUEUE_MAX_NELTS)
-	return clib_error_return (0,
-				  "configured amount of workers %u is"
-				  " greater than VPP_MAX_WORKERS (%u)",
-				  n_vlib_mains, FRAME_QUEUE_MAX_NELTS);
 
       /* construct coremask */
       if (tr->use_pthreads || !tr->count)
@@ -403,26 +433,6 @@ vlib_thread_init (vlib_main_t * vm)
   return 0;
 }
 
-vlib_frame_queue_t *
-vlib_frame_queue_alloc (int nelts)
-{
-  vlib_frame_queue_t *fq;
-
-  fq = clib_mem_alloc_aligned (sizeof (*fq), CLIB_CACHE_LINE_BYTES);
-  clib_memset (fq, 0, sizeof (*fq));
-  fq->nelts = nelts;
-  fq->vector_threshold = 2 * VLIB_FRAME_SIZE;
-  vec_validate_aligned (fq->elts, nelts - 1, CLIB_CACHE_LINE_BYTES);
-
-  if (nelts & (nelts - 1))
-    {
-      fformat (stderr, "FATAL: nelts MUST be a power of 2\n");
-      abort ();
-    }
-
-  return (fq);
-}
-
 void vl_msg_api_handler_no_free (void *) __attribute__ ((weak));
 void
 vl_msg_api_handler_no_free (void *v)
@@ -473,7 +483,7 @@ vlib_worker_thread_init (vlib_worker_thread_t * w)
       clib_atomic_fetch_add (vlib_worker_threads->workers_at_barrier, 1);
 
       while (*vlib_worker_threads->wait_at_barrier)
-	;
+	CLIB_PAUSE ();
 
       clib_atomic_fetch_add (vlib_worker_threads->workers_at_barrier, -1);
     }
@@ -602,8 +612,7 @@ start_workers (vlib_main_t * vm)
     clib_mem_alloc_aligned (CLIB_CACHE_LINE_BYTES, CLIB_CACHE_LINE_BYTES);
   vgm->elog_main->lock[0] = 0;
 
-  clib_callback_data_init (&vm->vlib_node_runtime_perf_callbacks,
-			   &vm->worker_thread_main_loop_callback_lock);
+  vlib_node_runtime_perf_callbacks_init (vm, &vm->worker_thread_main_loop_callback_lock);
 
   vec_validate_aligned (vgm->vlib_mains, n_vlib_mains - 1,
 			CLIB_CACHE_LINE_BYTES);
@@ -694,10 +703,8 @@ start_workers (vlib_main_t * vm)
 			   sizeof (vm_clone->random_buffer));
 	      clib_spinlock_init
 		(&vm_clone->worker_thread_main_loop_callback_lock);
-	      clib_callback_data_init
-		(&vm_clone->vlib_node_runtime_perf_callbacks,
-		 &vm_clone->worker_thread_main_loop_callback_lock);
-
+	      vlib_node_runtime_perf_callbacks_init (
+		vm_clone, &vm_clone->worker_thread_main_loop_callback_lock);
 	      nm = &vlib_get_first_main ()->node_main;
 	      nm_clone = &vm_clone->node_main;
 	      /* fork next frames array, preserving node runtime indices */
@@ -1137,6 +1144,8 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
 	;
       else if (unformat (input, "main-core %u", &tm->main_lcore))
 	;
+      else if (unformat (input, "barrier-timeout %f", &barrier_sync_timeout))
+	;
       else if (unformat (input, "skip-cores %u", &tm->skip_cores))
 	;
       else if (unformat (input, "relative"))
@@ -1199,6 +1208,9 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
   if (use_corelist && tm->main_lcore == ~0)
     return clib_error_return (0, "main-core must be specified when using "
 				 "corelist-* or coremask-* attribute");
+
+  if (barrier_sync_timeout <= 0)
+    return clib_error_return (0, "barrier-timeout must be greater than zero");
 
   if (tm->skip_cores != 0 && tm->main_lcore == ~0)
     return clib_error_return (
@@ -1292,16 +1304,17 @@ vlib_worker_thread_initial_barrier_sync_and_release (vlib_main_t * vm)
   f64 deadline;
   f64 now = vlib_time_now (vm);
   u32 count = vlib_get_n_threads () - 1;
+  u32 spin_count = 0;
 
   /* No worker threads? */
   if (count == 0)
     return;
 
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  deadline = now + barrier_sync_timeout;
   *vlib_worker_threads->wait_at_barrier = 1;
   while (*vlib_worker_threads->workers_at_barrier != count)
     {
-      if ((now = vlib_time_now (vm)) > deadline)
+      if (barrier_spin_deadline_reached (vm, &spin_count, deadline, &now))
 	{
 	  fformat (stderr, "%s: worker thread deadlock\n", __func__);
 	  os_panic ();
@@ -1333,6 +1346,7 @@ vlib_worker_thread_barrier_sync_int (vlib_main_t * vm, const char *func_name)
   f64 t_closed;
   f64 max_vector_rate;
   u32 count;
+  u32 spin_count = 0;
   int i;
 
   if (vlib_get_n_threads () < 2)
@@ -1395,13 +1409,14 @@ vlib_worker_thread_barrier_sync_int (vlib_main_t * vm, const char *func_name)
 		 (vm->barrier_no_close_before - now));
 	      break;
 	    }
+	  CLIB_PAUSE ();
 	}
     }
   /* Record time of closure */
   t_open = now - vm->barrier_epoch;
   vm->barrier_epoch = now;
 
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  deadline = now + barrier_sync_timeout;
 
   __atomic_store_n (vlib_worker_threads->wait_at_barrier, 1, __ATOMIC_RELEASE);
 
@@ -1410,12 +1425,16 @@ vlib_worker_thread_barrier_sync_int (vlib_main_t * vm, const char *func_name)
 
   while (*vlib_worker_threads->workers_at_barrier != count)
     {
-      if ((now = vlib_time_now (vm)) > deadline)
+      if (barrier_spin_deadline_reached (vm, &spin_count, deadline, &now))
 	{
 	  fformat (stderr, "%s: worker thread deadlock\n", __func__);
 	  os_panic ();
 	}
+      CLIB_PAUSE ();
     }
+
+  /* The loop above samples the clock, so refresh it after the last spin. */
+  now = vlib_time_now (vm);
 
   t_closed = now - vm->barrier_epoch;
 
@@ -1433,10 +1452,14 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
   f64 t_entry;
   f64 t_closed_total;
   f64 t_update_main = 0.0;
+  u32 spin_count = 0;
   int refork_needed = 0;
 
   if (vlib_get_n_threads () < 2)
-    return;
+    {
+      vlib_worker_thread_call_one_time_release_fns (vm, vgm);
+      return;
+    }
 
   ASSERT (vlib_get_thread_index () == 0);
 
@@ -1472,23 +1495,9 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
       t_update_main = now - vm->barrier_epoch;
     }
 
-  if (PREDICT_FALSE (vgm->worker_thread_one_time_release_fns != 0))
-    {
-      vlib_worker_thread_one_time_release_fn_elt_t *rfn, *rfn_next;
+  vlib_worker_thread_call_one_time_release_fns (vm, vgm);
 
-      rfn = vgm->worker_thread_one_time_release_fns;
-      vgm->worker_thread_one_time_release_fns = 0;
-
-      while (rfn)
-	{
-	  rfn_next = rfn->next;
-	  rfn->fn (vm, rfn->arg);
-	  clib_mem_free (rfn);
-	  rfn = rfn_next;
-	}
-    }
-
-  deadline = now + BARRIER_SYNC_TIMEOUT;
+  deadline = now + barrier_sync_timeout;
 
   /*
    * Note when we let go of the barrier.
@@ -1501,29 +1510,37 @@ vlib_worker_thread_barrier_release (vlib_main_t * vm)
 
   while (*vlib_worker_threads->workers_at_barrier > 0)
     {
-      if ((now = vlib_time_now (vm)) > deadline)
+      if (barrier_spin_deadline_reached (vm, &spin_count, deadline, &now))
 	{
 	  fformat (stderr, "%s: worker thread deadlock\n", __func__);
 	  os_panic ();
 	}
+      CLIB_PAUSE ();
     }
+
+  /* The loop above samples the clock, so refresh it after the last spin. */
+  now = vlib_time_now (vm);
 
   /* Wait for reforks before continuing */
   if (refork_needed)
     {
       now = vlib_time_now (vm);
 
-      deadline = now + BARRIER_SYNC_TIMEOUT;
+      deadline = now + barrier_sync_timeout;
+      spin_count = 0;
 
       while (*vlib_worker_threads->node_reforks_required > 0)
 	{
-	  if ((now = vlib_time_now (vm)) > deadline)
+	  if (barrier_spin_deadline_reached (vm, &spin_count, deadline, &now))
 	    {
 	      fformat (stderr, "%s: worker thread refork deadlock\n",
 		       __func__);
 	      os_panic ();
 	    }
+	  CLIB_PAUSE ();
 	}
+      /* Keep the reported close time fresh for the hold-down computation. */
+      now = vlib_time_now (vm);
       vlib_stats_segment_unlock ();
     }
 
@@ -1572,14 +1589,14 @@ vlib_workers_sync (void)
 
   /* Wait until main thread asks for barrier */
   while (!(*vlib_worker_threads->wait_at_barrier))
-    ;
+    CLIB_PAUSE ();
 
   /* Stop before barrier and make sure all threads are either
    * at worker barrier or the barrier before it */
   clib_atomic_fetch_add (&vlib_worker_threads->workers_before_barrier, 1);
   while (vlib_num_workers () > (*vlib_worker_threads->workers_at_barrier +
 				vlib_worker_threads->workers_before_barrier))
-    ;
+    CLIB_PAUSE ();
 }
 
 void
@@ -1593,7 +1610,7 @@ vlib_workers_continue (void)
   /* Wait until all workers are done with work before barrier */
   while (vlib_worker_threads->done_work_before_barrier <
 	 vlib_worker_threads->workers_before_barrier)
-    ;
+    CLIB_PAUSE ();
 
   clib_atomic_fetch_add (&vlib_worker_threads->done_work_before_barrier, -1);
   clib_atomic_fetch_add (&vlib_worker_threads->workers_before_barrier, -1);
@@ -1652,56 +1669,6 @@ vlib_worker_flush_pending_rpc_requests (vlib_main_t *vm)
   vec_append (vm_global->pending_rpc_requests, vm->pending_rpc_requests);
   vec_reset_length (vm->pending_rpc_requests);
   clib_spinlock_unlock_if_init (&vm_global->pending_rpc_lock);
-}
-
-extern clib_march_fn_registration
-  *vlib_frame_queue_dequeue_with_aux_fn_march_fn_registrations;
-extern clib_march_fn_registration
-  *vlib_frame_queue_dequeue_fn_march_fn_registrations;
-u32
-vlib_frame_queue_main_init (u32 node_index, u32 frame_queue_nelts)
-{
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
-  vlib_main_t *vm = vlib_get_main ();
-  vlib_frame_queue_main_t *fqm;
-  vlib_frame_queue_t *fq;
-  vlib_node_t *node;
-  int i;
-  u32 num_threads;
-
-  if (frame_queue_nelts == 0)
-    frame_queue_nelts = FRAME_QUEUE_MAX_NELTS;
-
-  num_threads = 1 /* main thread */  + tm->n_threads;
-  ASSERT (frame_queue_nelts >= 8 + num_threads);
-
-  vec_add2 (tm->frame_queue_mains, fqm, 1);
-
-  node = vlib_get_node (vm, fqm->node_index);
-  ASSERT (node);
-  if (node->aux_offset)
-    {
-      fqm->frame_queue_dequeue_fn =
-	CLIB_MARCH_FN_VOID_POINTER (vlib_frame_queue_dequeue_with_aux_fn);
-    }
-  else
-    {
-      fqm->frame_queue_dequeue_fn =
-	CLIB_MARCH_FN_VOID_POINTER (vlib_frame_queue_dequeue_fn);
-    }
-
-  fqm->node_index = node_index;
-  fqm->frame_queue_nelts = frame_queue_nelts;
-
-  vec_validate (fqm->vlib_frame_queues, tm->n_vlib_mains - 1);
-  vec_set_len (fqm->vlib_frame_queues, 0);
-  for (i = 0; i < tm->n_vlib_mains; i++)
-    {
-      fq = vlib_frame_queue_alloc (frame_queue_nelts);
-      vec_add1 (fqm->vlib_frame_queues, fq);
-    }
-
-  return (fqm - tm->frame_queue_mains);
 }
 
 void

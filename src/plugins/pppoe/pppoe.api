@@ -39,6 +39,41 @@ define pppoe_add_del_session
   option vat_help = "client-addr <client-addr> session-id <nn> [encap-if-index <nn>] [decap-next [ip4|ip6|node <name>]] local-mac <local-mac> client-mac <client-mac> [del]";
 };
 
+/** \brief Set or delete an PPPOE session, naming the port to the client
+    The fields are the ones of pppoe_add_del_session, plus encap_if_index and
+    disable_fib.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param is_add - add address if non-zero, else delete
+    @param session_id - PPPoE session ID
+    @param client_ip - PPPOE session's client address.
+    @param decap_vrf_id - the vrf index for pppoe decaped packet
+    @param client_mac - the client ethernet address
+    @param encap_if_index - the interface towards the client, 0xFFFFFFFF to
+                            learn it from the received frames of the client
+    @param disable_fib - leave the reverse route for client_ip, the IPv4
+                         client address of this request, to whoever owns it.
+                         An IPv6 client address the session already holds
+                         has its reverse route removed as well; this message
+                         carries no IPv6 address, so it cannot say who owns
+                         that one, and the route is not restored by this call.
+*/
+define pppoe_add_del_session_v2
+{
+  option in_progress;
+
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u16 session_id;
+  vl_api_address_t client_ip;
+  u32 decap_vrf_id;
+  vl_api_mac_address_t client_mac;
+  vl_api_interface_index_t encap_if_index [default=0xFFFFFFFF];
+  bool disable_fib;
+  option vat_help = "client-addr <client-addr> session-id <nn> [encap-if-index <intfc>] [decap-next [ip4|ip6|node <name>]] local-mac <local-mac> client-mac <client-mac> [disable_fib] [del]";
+};
+
 /** \brief reply for set or delete an PPPOE session
     @param context - sender context, to match reply w/ request
     @param retval - return code
@@ -46,6 +81,20 @@ define pppoe_add_del_session
 */
 define pppoe_add_del_session_reply
 {
+  u32 context;
+  i32 retval;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** \brief reply for set or delete an PPPOE session naming the port
+    @param context - sender context, to match reply w/ request
+    @param retval - return code
+    @param sw_if_index - software index of the interface
+*/
+define pppoe_add_del_session_v2_reply
+{
+  option in_progress;
+
   u32 context;
   i32 retval;
   vl_api_interface_index_t sw_if_index;
@@ -108,6 +157,66 @@ define pppoe_add_del_cp_reply
 {
   u32 context;
   i32 retval;
+};
+
+/** \brief Create PPPOE control plane interface, naming both interfaces
+    pppoe_add_del_cp names one index, which cannot say which pair a binding
+    is between. This message carries both indexes of the pair.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param dp_sw_if_index - data plane software index of the interface
+    @param cp_sw_if_index - control plane software index of the interface
+    @param is_add - to create or to delete
+*/
+define pppoe_add_del_cp_v2
+{
+  option in_progress;
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t dp_sw_if_index;
+  vl_api_interface_index_t cp_sw_if_index;
+  u8 is_add;
+  option vat_help = "[ dp-if-index <intfc> cp-if-index <intfc> is_add <bool> ]";
+};
+
+/** \brief reply for create PPPOE control plane interface
+    @param retval - return code
+*/
+define pppoe_add_del_cp_v2_reply
+{
+  u32 context;
+  i32 retval;
+};
+
+/** \brief Dump the control plane to data plane bindings of PPPoE
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param sw_if_index - control plane or data plane software index of the interface, ~0 for every binding
+*/
+define pppoe_cp_binding_dump
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index [default=0xFFFFFFFF];
+  option vat_help = "[sw_if_index <nn>]";
+};
+
+/** \brief Dump details of a control plane to data plane binding of PPPoE
+    One pppoe_cp_binding_details is sent per binding. A dump with no
+    matching bindings sends no pppoe_cp_binding_details at all and ends with
+    the client's control_ping reply, as pppoe_session_dump does; the absence
+    of a details message before control_ping means no binding matched.
+    @param context - sender context, to match reply w/ request
+    @param retval - 0 when the dump names the interface of a binding, otherwise VNET_API_ERROR_INVALID_INTERFACE
+    @param dp_sw_if_index - data plane software index of the interface
+    @param cp_sw_if_index - control plane software index of the interface
+*/
+define pppoe_cp_binding_details
+{
+  u32 context;
+  i32 retval;
+  vl_api_interface_index_t dp_sw_if_index;
+  vl_api_interface_index_t cp_sw_if_index;
 };
 
 /*

@@ -142,115 +142,6 @@ app_listener_lookup (application_t * app, session_endpoint_cfg_t * sep_ext)
   return 0;
 }
 
-int
-app_listener_alloc_and_init (application_t * app,
-			     session_endpoint_cfg_t * sep,
-			     app_listener_t ** listener)
-{
-  app_listener_t *app_listener;
-  transport_connection_t *tc;
-  u32 al_index, table_index;
-  session_handle_t lh;
-  session_type_t st;
-  session_t *ls = 0;
-  int rv;
-
-  app_listener = app_listener_alloc (app);
-  al_index = app_listener->al_index;
-  st = session_type_from_proto_and_ip (sep->transport_proto, sep->is_ip4);
-
-  /*
-   * Add session endpoint to local session table. Only binds to "inaddr_any"
-   * (i.e., zero address) are added to local scope table.
-   */
-  if (application_has_local_scope (app)
-      && session_endpoint_is_local ((session_endpoint_t *) sep))
-    {
-      session_type_t local_st;
-
-      local_st =
-	session_type_from_proto_and_ip (TRANSPORT_PROTO_CT, sep->is_ip4);
-      ls = listen_session_alloc (0, local_st);
-      ls->app_wrk_index = sep->app_wrk_index;
-      lh = session_handle (ls);
-
-      if ((rv = session_listen (ls, sep)))
-	{
-	  ls = session_get_from_handle (lh);
-	  session_free (ls);
-	  app_listener_free (app, app_listener);
-	  return rv;
-	}
-
-      ls = session_get_from_handle (lh);
-      app_listener = app_listener_get (al_index);
-      app_listener->local_index = ls->session_index;
-      app_listener->ls_handle = lh;
-      ls->al_index = al_index;
-
-      table_index = application_local_session_table (app);
-      session_lookup_add_session_endpoint (table_index,
-					   (session_endpoint_t *) sep, lh);
-    }
-
-  if (application_has_global_scope (app))
-    {
-      /*
-       * Start listening on local endpoint for requested transport and scope.
-       * Creates a stream session with state LISTENING to be used in session
-       * lookups, prior to establishing connection. Requests transport to
-       * build it's own specific listening connection.
-       */
-      ls = listen_session_alloc (0, st);
-      ls->app_wrk_index = sep->app_wrk_index;
-
-      /* Listen pool can be reallocated if the transport is
-       * recursive (tls) */
-      lh = listen_session_get_handle (ls);
-
-      if ((rv = session_listen (ls, sep)))
-	{
-	  ls = listen_session_get_from_handle (lh);
-	  app_listener = app_listener_get (al_index);
-	  session_free (ls);
-	  app_listener_cleanup (app_listener);
-	  return rv;
-	}
-      ls = listen_session_get_from_handle (lh);
-      app_listener = app_listener_get (al_index);
-      app_listener->session_index = ls->session_index;
-      app_listener->ls_handle = lh;
-      ls->al_index = al_index;
-
-      /* Add to the global lookup table after transport was initialized.
-       * Lookup table needs to be populated only now because sessions
-       * with cut-through transport are are added to app local tables that
-       * are not related to network fibs, i.e., cannot be added as
-       * connections */
-      tc = session_get_transport (ls);
-      if (!(tc->flags & TRANSPORT_CONNECTION_F_NO_LOOKUP))
-	{
-	  fib_protocol_t fib_proto;
-	  fib_proto = session_endpoint_fib_proto ((session_endpoint_t *) sep);
-	  /* Assume namespace vetted previously so make sure table exists */
-	  table_index = session_lookup_get_or_alloc_index_for_fib (
-	    fib_proto, sep->fib_index);
-	  session_lookup_add_session_endpoint (table_index,
-					       (session_endpoint_t *) sep,
-					       lh);
-	}
-    }
-
-  if (!ls)
-    {
-      app_listener_free (app, app_listener);
-      return -1;
-    }
-
-  *listener = app_listener;
-  return 0;
-}
-
 void
 app_listener_cleanup (app_listener_t * al)
 {
@@ -588,6 +479,9 @@ app_rx_mqs_epoll_add (application_t *app, app_rx_mq_elt_t *mqe)
   template.file_descriptor = fd;
   template.private_data = handle.as_u64;
   template.polling_thread_index = thread_index;
+  /* the eventfd belongs to the message queue and is closed by
+     svm_msg_q_cleanup (); the file registration must not close it too */
+  template.dont_close = 1;
   template.description =
     format (0, "app-%u-rx-mq-%u", app->app_index, thread_index);
   mqe->file_index = clib_file_add (&file_main, &template);
@@ -660,9 +554,14 @@ app_rx_mqs_alloc (application_t *app)
       app->rx_mqs[i].mq = fifo_segment_msg_q_alloc (eqs, i, cfg);
       if (svm_msg_q_alloc_eventfd (app->rx_mqs[i].mq))
 	{
+	  int j;
 	  clib_warning ("eventfd returned");
+	  /* unwind epoll regs and the mq vector before the segment is freed */
+	  for (j = 0; j < i; j++)
+	    app_rx_mqs_epoll_del (app, &app->rx_mqs[j]);
 	  fifo_segment_cleanup (eqs);
 	  ssvm_delete (&eqs->ssvm);
+	  vec_free (app->rx_mqs);
 	  return SESSION_E_EVENTFD_ALLOC;
 	}
       app_rx_mqs_epoll_add (app, &app->rx_mqs[i]);
@@ -1109,10 +1008,14 @@ application_alloc_worker_and_init (application_t * app, app_worker_t ** wrk)
    */
   sm = segment_manager_alloc ();
   sm->app_wrk_index = app_wrk->wrk_index;
+  /* Link the segment manager to the worker before init so a failed
+     init_first is fully rolled back by app_worker_free () below. */
+  app_wrk->connects_seg_manager = segment_manager_index (sm);
 
   if ((rv = segment_manager_init_first (sm)))
     {
       app_worker_free (app_wrk);
+      app_worker_map_free (app, wrk_map);
       return rv;
     }
   sm->first_is_protected = 1;
@@ -1121,7 +1024,6 @@ application_alloc_worker_and_init (application_t * app, app_worker_t ** wrk)
   /*
    * Setup app worker
    */
-  app_wrk->connects_seg_manager = segment_manager_index (sm);
   app_wrk->listeners_table = hash_create (0, sizeof (u64));
   app_wrk->event_queue = segment_manager_event_queue (sm);
   app_wrk->app_is_builtin = application_is_builtin (app);
@@ -1259,16 +1161,28 @@ vnet_application_attach (vnet_app_attach_args_t *a)
       secret = a->options[APP_OPTIONS_NAMESPACE_SECRET];
       if ((rv = app_validate_namespace (a->namespace_id, secret,
 					&app_ns_index)))
-	return rv;
+	goto done;
       a->options[APP_OPTIONS_NAMESPACE] = app_ns_index;
     }
 
   if ((rv = application_alloc_and_init ((app_init_args_t *) a)))
-    return rv;
+    goto done;
 
   app = application_get (a->app_index);
   if ((rv = application_alloc_worker_and_init (app, &app_wrk)))
-    return rv;
+    {
+      /*
+       * Undo application_alloc_and_init: drop the api-table entry (added
+       * only for non-builtin apps) and clear the proxy flag. The proxy is
+       * set up only after worker init, so application_free () must not run
+       * proxy teardown on this worker-less app.
+       */
+      if (!application_is_builtin (app))
+	application_api_table_del (a->api_client_index);
+      app->flags &= ~APP_OPTIONS_FLAGS_IS_PROXY;
+      application_free (app);
+      goto done;
+    }
 
   a->app_evt_q = app_wrk->event_queue;
   app_wrk->api_client_index = a->api_client_index;
@@ -1292,6 +1206,7 @@ vnet_application_attach (vnet_app_attach_args_t *a)
   if (!application_is_builtin (app) && application_use_private_rx_mqs ())
     rv = app_rx_mqs_alloc (app);
 
+done:
   vec_free (app_name);
   return rv;
 }
@@ -1406,29 +1321,22 @@ vnet_listen (vnet_listen_args_t *a)
   if (!session_endpoint_in_ns (&a->sep_ext))
     return SESSION_E_INVALID_NS;
 
-  /*
-   * Check if we already have an app listener
-   */
   app_listener = app_listener_lookup (app, &a->sep_ext);
   if (app_listener)
     {
       if (app_listener->app_index != app->app_index)
 	return SESSION_E_ALREADY_LISTENING;
-      if ((rv = app_worker_start_listen (app_wrk, app_listener)))
-	return rv;
-      a->handle = app_listener_handle (app_listener);
-      return 0;
+    }
+  else
+    {
+      app_listener = app_listener_alloc (app);
     }
 
-  /*
-   * Create new app listener
-   */
-  if ((rv = app_listener_alloc_and_init (app, &a->sep_ext, &app_listener)))
-    return rv;
-
-  if ((rv = app_worker_start_listen (app_wrk, app_listener)))
+  if ((rv = app_worker_start_listen (app_wrk, &app_listener, &a->sep_ext)))
     {
-      app_listener_cleanup (app_listener);
+      /* No app workers mapped to listener, clean up */
+      if (clib_bitmap_is_zero (app_listener->workers))
+	app_listener_cleanup (app_listener);
       return rv;
     }
 
@@ -1656,30 +1564,17 @@ application_change_listener_owner (session_t * s, app_worker_t * app_wrk)
 {
   app_worker_t *old_wrk = app_worker_get (s->app_wrk_index);
   app_listener_t *app_listener;
-  application_t *app;
   int rv;
 
   if (!old_wrk)
     return SESSION_E_INVALID_APPWRK;
 
-  hash_unset (old_wrk->listeners_table, listen_session_get_handle (s));
-  if (session_transport_service_type (s) == TRANSPORT_SERVICE_CL
-      && s->rx_fifo)
-    segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
-
-  app = application_get (old_wrk->app_index);
-  if (!app)
-    return SESSION_E_NOAPP;
-
   app_listener = app_listener_get (s->al_index);
-
-  /* Only remove from lb for now */
-  app_listener->workers = clib_bitmap_set (app_listener->workers,
-					   old_wrk->wrk_map_index, 0);
-
-  if ((rv = app_worker_start_listen (app_wrk, app_listener)))
+  rv = app_worker_start_listen (app_wrk, &app_listener, 0 /* sep listened on already */);
+  if (rv)
     return rv;
 
+  app_worker_stop_listen (old_wrk, app_listener);
   s->app_wrk_index = app_wrk->wrk_index;
 
   return 0;
@@ -1733,6 +1628,7 @@ application_start_stop_proxy_fib_proto (application_t * app, u8 fib_proto,
   app_listener_t *al;
   session_t *s;
   u32 flags;
+  int rv;
 
   /* TODO decide if we want proxy to be enabled for all workers */
   app_wrk = application_get_default_worker (app);
@@ -1750,10 +1646,17 @@ application_start_stop_proxy_fib_proto (application_t * app, u8 fib_proto,
 	  /* force global scope listener */
 	  flags = app->flags;
 	  app->flags &= ~APP_OPTIONS_FLAGS_USE_LOCAL_SCOPE;
-	  app_listener_alloc_and_init (app, &sep, &al);
-	  app->flags = flags;
+	  al = app_listener_alloc (app);
 
-	  app_worker_start_listen (app_wrk, al);
+	  rv = app_worker_start_listen (app_wrk, &al, &sep);
+	  app->flags = flags;
+	  if (rv)
+	    {
+	      if (clib_bitmap_is_zero (al->workers))
+		app_listener_cleanup (al);
+	      return clib_error_return (0, "proxy listen returned %d", rv);
+	    }
+
 	  s = listen_session_get (al->session_index);
 	  s->flags |= SESSION_F_PROXY;
 	}
@@ -1817,15 +1720,25 @@ void
 application_start_stop_proxy (application_t * app,
 			      transport_proto_t transport_proto, u8 is_start)
 {
+  clib_error_t *error;
+
   if (application_has_local_scope (app))
     application_start_stop_proxy_local_scope (app, transport_proto, is_start);
 
   if (application_has_global_scope (app))
     {
-      application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP4,
-					      transport_proto, is_start);
-      application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP6,
-					      transport_proto, is_start);
+      error =
+	application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP4, transport_proto, is_start);
+      if (error)
+	{
+	  clib_error_report (error);
+	  return;
+	}
+
+      error =
+	application_start_stop_proxy_fib_proto (app, FIB_PROTOCOL_IP6, transport_proto, is_start);
+      if (error)
+	clib_error_report (error);
     }
 }
 
@@ -1914,6 +1827,51 @@ application_format_connects (application_t * app, int verbose)
   }
 }
 
+static const char *app_options_flags_str[] = {
+#define _(sym, str) [APP_OPTIONS_##sym] = str,
+  foreach_app_options_flags
+#undef _
+};
+
+static u8 *
+format_app_options_flags (u8 *s, va_list *args)
+{
+  u32 flags = va_arg (*args, u32);
+  const char *sep = "";
+  int i;
+
+  for (i = 0; i < ARRAY_LEN (app_options_flags_str); i++)
+    {
+      if (!app_options_flags_str[i])
+	continue;
+      if (!(flags & (1U << i)))
+	continue;
+      s = format (s, "%s%s", sep, app_options_flags_str[i]);
+      sep = ", ";
+    }
+
+  if (!sep[0])
+    s = format (s, "none");
+
+  return s;
+}
+
+static const char *
+app_segment_type_str (ssvm_segment_type_t segment_type)
+{
+  switch (segment_type)
+    {
+    case SSVM_SEGMENT_SHM:
+      return "shm";
+    case SSVM_SEGMENT_MEMFD:
+      return "memfd";
+    case SSVM_SEGMENT_PRIVATE:
+      return "private";
+    default:
+      return "unknown";
+    }
+}
+
 u8 *
 format_application (u8 * s, va_list * args)
 {
@@ -1923,12 +1881,23 @@ format_application (u8 * s, va_list * args)
   const u8 *app_ns_name, *app_name;
   app_worker_map_t *wrk_map;
   app_worker_t *app_wrk;
-  u32 indent = 2;
+  application_t *elt;
+  u32 indent = 2, name_width = 20, ns_width = 40;
+
+  /* A name is an identifier, so a column wider than its minimum grows to fit
+   * instead of truncating a longer name into the next one. */
+  if (!verbose)
+    pool_foreach (elt, app_main.app_pool)
+      {
+	name_width = clib_max (name_width, vec_len (app_get_name (elt)));
+	ns_width = clib_max (ns_width, vec_len (app_namespace_id_from_index (elt->ns_index)));
+      }
 
   if (app == 0)
     {
       if (!verbose)
-	s = format (s, "%-10s%-20s%-40s", "Index", "Name", "Namespace");
+	s = format (s, "%-10s%-*s %-*s", "Index", (int) name_width, "Name", (int) ns_width,
+		    "Namespace");
       return s;
     }
 
@@ -1937,19 +1906,28 @@ format_application (u8 * s, va_list * args)
   props = application_segment_manager_properties (app);
   if (!verbose)
     {
-      s = format (s, "%-10u%-20v%-40v", app->app_index, app_name,
+      s = format (s, "%-10u%-*v %-*v", app->app_index, (int) name_width, app_name, (int) ns_width,
 		  app_ns_name);
       return s;
     }
 
-  s = format (s, "app-name %v app-index %u ns-index %u seg-size %U\n",
-	      app_name, app->app_index, app->ns_index,
-	      format_memory_size, props->add_segment_size);
-  s =
-    format (s, "rx-fifo-size %U tx-fifo-size %U max-fifo-memory %U workers:\n",
-	    format_memory_size, props->rx_fifo_size, format_memory_size,
-	    props->tx_fifo_size, format_memory_size,
-	    props->max_segments * props->segment_size);
+  s = format (s, "app:\t %v app-index %u ns %u:%v\n", app_name, app->app_index, app->ns_index,
+	      app_ns_name);
+  s = format (s, "flags:\t %U\n", format_app_options_flags, (u32) app->flags);
+  s = format (s, "runtime: tls-engine %U evt-collector %u\n", format_crypto_engine,
+	      app->crypto_ctx.tls_engine, app->evt_collector_index);
+  s = format (s, "memory:\t seg-size %U add-seg-size %U mq-size %u max-segments %u\n",
+	      format_memory_size, props->segment_size, format_memory_size, props->add_segment_size,
+	      props->evt_q_size, props->max_segments);
+  s = format (s, "\t rx-fifo-size %U tx-fifo-size %U max-fifo-size %U\n", format_memory_size,
+	      (u64) props->rx_fifo_size, format_memory_size, (u64) props->tx_fifo_size,
+	      format_memory_size, (uword) props->max_fifo_size);
+  s = format (s, "\t segment-type %s prealloc-fifos %u prealloc-fifo-hdrs %u\n",
+	      app_segment_type_str (props->segment_type), props->prealloc_fifos,
+	      props->prealloc_fifo_hdrs);
+  s = format (s, "\t high-watermark %u low-watermark %u pct-first-alloc %u\n",
+	      props->high_watermark, props->low_watermark, props->pct_first_alloc);
+  s = format (s, "workers:\n");
 
   pool_foreach (wrk_map, app->worker_maps)  {
       app_wrk = app_worker_get (wrk_map->wrk_index);

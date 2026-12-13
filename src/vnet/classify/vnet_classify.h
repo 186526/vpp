@@ -15,8 +15,8 @@
 #include <vppinfra/crc32.h>
 #include <vppinfra/xxhash.h>
 
-extern vlib_node_registration_t ip4_classify_node;
-extern vlib_node_registration_t ip6_classify_node;
+__clib_export extern vlib_node_registration_t ip4_classify_node;
+__clib_export extern vlib_node_registration_t ip6_classify_node;
 
 #define CLASSIFY_TRACE 0
 
@@ -46,17 +46,52 @@ typedef enum vnet_classify_action_t_
   CLASSIFY_ACTION_SET_IP4_FIB_INDEX = 1,
   CLASSIFY_ACTION_SET_IP6_FIB_INDEX = 2,
   CLASSIFY_ACTION_SET_METADATA = 3,
+  CLASSIFY_ACTION_MARK_FLOW = 4,
 } __clib_packed vnet_classify_action_t;
 
 struct _vnet_classify_main;
 typedef struct _vnet_classify_main vnet_classify_main_t;
 
-#define foreach_size_in_u32x4                   \
-_(1)                                            \
-_(2)                                            \
-_(3)                                            \
-_(4)                                            \
-_(5)
+/* Largest number of 16-byte vectors in a skip or match key.  The limit is
+   the size of the table mask below, which holds this many match vectors,
+   and of the vector masks an equal check loads by, two bits per vector.
+   The dataplane also reads the key from the packet, so a table may not
+   move the key any further out. */
+#define VNET_CLASSIFY_MAX_N_VECTORS 8
+
+/* A packet is hashed over its match_n_vectors vectors alone, but a session
+   is added by hashing the entry with skip_n_vectors ahead of its key, and
+   the entry itself has only match_n_vectors.  So the two counts may sum to
+   at most VNET_CLASSIFY_MAX_N_VECTORS: past that the entry cannot carry
+   the vectors its own hash starts at, and the session could never be
+   found.  vnet_classify_add_del_session enforces this; a table alone may
+   hold a key further out than that. */
+#define VNET_CLASSIFY_SKIP_MATCH_FIT(skip, match) ((skip) + (match) <= VNET_CLASSIFY_MAX_N_VECTORS)
+
+/* Number of vectors a packet hash loads: its mask, from the current
+   position on. */
+static_always_inline u32
+vnet_classify_match_window (const u32 match_n_vectors)
+{
+  return match_n_vectors;
+}
+
+/* Bits of a vector mask, two per vector loaded. */
+static_always_inline u16
+vnet_classify_window_mask (const u32 window)
+{
+  return pow2_mask (window * 2);
+}
+
+#define foreach_size_in_u32x4                                                                      \
+  _ (1)                                                                                            \
+  _ (2)                                                                                            \
+  _ (3)                                                                                            \
+  _ (4)                                                                                            \
+  _ (5)                                                                                            \
+  _ (6)                                                                                            \
+  _ (7)                                                                                            \
+  _ (8)
 
 typedef struct _vnet_classify_entry
 {
@@ -230,13 +265,13 @@ struct _vnet_classify_main
   vnet_main_t *vnet_main;
 };
 
-extern vnet_classify_main_t vnet_classify_main;
+__clib_export extern vnet_classify_main_t vnet_classify_main;
 
 u8 *format_classify_entry (u8 *s, va_list *args);
 u8 *format_classify_table (u8 * s, va_list * args);
 u8 *format_vnet_classify_table (u8 *s, va_list *args);
 
-u32 vnet_classify_hash_packet (const vnet_classify_table_t *t, u8 *h);
+__clib_export u32 vnet_classify_hash_packet (const vnet_classify_table_t *t, u8 *h);
 
 static_always_inline vnet_classify_table_t *
 vnet_classify_table_get (u32 table_index)
@@ -255,7 +290,7 @@ vnet_classify_hash_packet_inline (const vnet_classify_table_t *t, const u8 *h)
 
 #if defined(CLIB_HAVE_VEC512) && defined(CLIB_HAVE_VEC512_MASK_LOAD_STORE)
   u64x8 xor_sum_x8, *mask = (u64x8 *) t->mask;
-  u16 load_mask = t->load_mask;
+  u16 load_mask = vnet_classify_window_mask (vnet_classify_match_window (t->match_n_vectors));
   u64x8u *data = (u64x8u *) h;
 
   xor_sum_x8 = u64x8_mask_load_zero (data, load_mask) & mask[0];
@@ -268,7 +303,7 @@ vnet_classify_hash_packet_inline (const vnet_classify_table_t *t, const u8 *h)
   xor_sum = xor_sum_x8[0] ^ xor_sum_x8[1];
 #elif defined(CLIB_HAVE_VEC256) && defined(CLIB_HAVE_VEC256_MASK_LOAD_STORE)
   u64x4 xor_sum_x4, *mask = (u64x4 *) t->mask;
-  u16 load_mask = t->load_mask;
+  u16 load_mask = vnet_classify_window_mask (vnet_classify_match_window (t->match_n_vectors));
   u64x4u *data = (u64x4u *) h;
 
   xor_sum_x4 = u64x4_mask_load_zero (data, load_mask) & mask[0];
@@ -276,6 +311,10 @@ vnet_classify_hash_packet_inline (const vnet_classify_table_t *t, const u8 *h)
 
   if (PREDICT_FALSE (load_mask >> 8))
     xor_sum_x4 ^= u64x4_mask_load_zero (data + 2, load_mask >> 8) & mask[2];
+
+  /* Bits 12 to 15 cover the seventh and eighth vectors. */
+  if (PREDICT_FALSE (load_mask >> 12))
+    xor_sum_x4 ^= u64x4_mask_load_zero (data + 3, load_mask >> 12) & mask[3];
 
   xor_sum_x4 ^= u64x4_align_right (xor_sum_x4, xor_sum_x4, 2);
   xor_sum = xor_sum_x4[0] ^ xor_sum_x4[1];
@@ -288,6 +327,15 @@ vnet_classify_hash_packet_inline (const vnet_classify_table_t *t, const u8 *h)
 
   switch (t->match_n_vectors)
     {
+    case 8:
+      xor_sum_x2 ^= data[7] & mask[7];
+      /* FALLTHROUGH */
+    case 7:
+      xor_sum_x2 ^= data[6] & mask[6];
+      /* FALLTHROUGH */
+    case 6:
+      xor_sum_x2 ^= data[5] & mask[5];
+      /* FALLTHROUGH */
     case 5:
       xor_sum_x2 ^= data[4] & mask[4];
       /* FALLTHROUGH */
@@ -314,6 +362,15 @@ vnet_classify_hash_packet_inline (const vnet_classify_table_t *t, const u8 *h)
 
   switch (t->match_n_vectors)
     {
+    case 8:
+      xor_sum ^= (data[14] & mask[14]) ^ (data[15] & mask[15]);
+      /* FALLTHROUGH */
+    case 7:
+      xor_sum ^= (data[12] & mask[12]) ^ (data[13] & mask[13]);
+      /* FALLTHROUGH */
+    case 6:
+      xor_sum ^= (data[10] & mask[10]) ^ (data[11] & mask[11]);
+      /* FALLTHROUGH */
     case 5:
       xor_sum ^= (data[8] & mask[8]) ^ (data[9] & mask[9]);
       /* FALLTHROUGH */
@@ -414,21 +471,19 @@ vnet_classify_prefetch_entry (vnet_classify_table_t * t, u64 hash)
   clib_prefetch_load (e);
 }
 
-vnet_classify_entry_t *
-vnet_classify_find_entry (const vnet_classify_table_t *t, u8 *h, u32 hash,
-			  f64 now);
+__clib_export vnet_classify_entry_t *vnet_classify_find_entry (const vnet_classify_table_t *t,
+							       u8 *h, u32 hash, f64 now);
 
 static_always_inline int
-vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m,
-			      u32 match_n_vectors, u16 load_mask)
+vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m, u32 match_n_vectors,
+			      u16 load_mask)
 {
 #if defined(CLIB_HAVE_VEC512) && defined(CLIB_HAVE_VEC512_MASK_LOAD_STORE)
   u64x8 r, *mask = (u64x8 *) m;
   u64x8u *data = (u64x8u *) d;
   u64x8 *key = (u64x8 *) v->key;
 
-  r = (u64x8_mask_load_zero (data, load_mask) & mask[0]) ^
-      u64x8_mask_load_zero (key, load_mask);
+  r = (u64x8_mask_load_zero (data, load_mask) & mask[0]) ^ u64x8_mask_load_zero (key, load_mask);
   load_mask >>= 8;
 
   if (PREDICT_FALSE (load_mask))
@@ -443,8 +498,7 @@ vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m,
   u64x4u *data = (u64x4u *) d;
   u64x4 *key = (u64x4 *) v->key;
 
-  r = (u64x4_mask_load_zero (data, load_mask) & mask[0]) ^
-      u64x4_mask_load_zero (key, load_mask);
+  r = (u64x4_mask_load_zero (data, load_mask) & mask[0]) ^ u64x4_mask_load_zero (key, load_mask);
   load_mask >>= 4;
 
   r |= (u64x4_mask_load_zero (data + 1, load_mask) & mask[1]) ^
@@ -454,6 +508,11 @@ vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m,
   if (PREDICT_FALSE (load_mask))
     r |= (u64x4_mask_load_zero (data + 2, load_mask) & mask[2]) ^
 	 u64x4_mask_load_zero (key + 2, load_mask);
+  load_mask >>= 4;
+
+  if (PREDICT_FALSE (load_mask))
+    r |= (u64x4_mask_load_zero (data + 3, load_mask) & mask[3]) ^
+	 u64x4_mask_load_zero (key + 3, load_mask);
 
   if (u64x4_is_all_zero (r))
     return 1;
@@ -467,6 +526,15 @@ vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m,
   r = (data[0] & mask[0]) ^ key[0];
   switch (match_n_vectors)
     {
+    case 8:
+      r |= (data[7] & mask[7]) ^ key[7];
+      /* fall through */
+    case 7:
+      r |= (data[6] & mask[6]) ^ key[6];
+      /* fall through */
+    case 6:
+      r |= (data[5] & mask[5]) ^ key[5];
+      /* fall through */
     case 5:
       r |= (data[4] & mask[4]) ^ key[4];
       /* fall through */
@@ -497,6 +565,15 @@ vnet_classify_entry_is_equal (vnet_classify_entry_t *v, const u8 *d, u8 *m,
   r = ((data[0] & mask[0]) ^ key[0]) | ((data[1] & mask[1]) ^ key[1]);
   switch (match_n_vectors)
     {
+    case 8:
+      r |= ((data[14] & mask[14]) ^ key[14]) | ((data[15] & mask[15]) ^ key[15]);
+      /* fall through */
+    case 7:
+      r |= ((data[12] & mask[12]) ^ key[12]) | ((data[13] & mask[13]) ^ key[13]);
+      /* fall through */
+    case 6:
+      r |= ((data[10] & mask[10]) ^ key[10]) | ((data[11] & mask[11]) ^ key[11]);
+      /* fall through */
     case 5:
       r |= ((data[8] & mask[8]) ^ key[8]) | ((data[9] & mask[9]) ^ key[9]);
       /* fall through */
@@ -529,7 +606,7 @@ vnet_classify_find_entry_inline (const vnet_classify_table_t *t, const u8 *h,
   vnet_classify_entry_t *v;
   vnet_classify_bucket_t *b;
   u32 bucket_index, limit, pages, match_n_vectors = t->match_n_vectors;
-  u16 load_mask = t->load_mask;
+  u16 load_mask = vnet_classify_window_mask (match_n_vectors);
   u8 *mask = (u8 *) t->mask;
   int i;
 
@@ -557,8 +634,7 @@ vnet_classify_find_entry_inline (const vnet_classify_table_t *t, const u8 *h,
 
   for (i = 0; i < limit; i++)
     {
-      if (vnet_classify_entry_is_equal (v, h, mask, match_n_vectors,
-					load_mask))
+      if (vnet_classify_entry_is_equal (v, h, mask, match_n_vectors, load_mask))
 	{
 	  if (PREDICT_TRUE (now))
 	    {
@@ -578,17 +654,16 @@ vnet_classify_table_t *vnet_classify_new_table (vnet_classify_main_t *cm,
 						u32 skip_n_vectors,
 						u32 match_n_vectors);
 
-int vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
-				   const u8 *match, u16 hit_next_index,
-				   u32 opaque_index, i32 advance, u8 action,
-				   u32 metadata, int is_add);
+__clib_export int vnet_classify_add_del_session (vnet_classify_main_t *cm, u32 table_index,
+						 const u8 *match, u16 hit_next_index,
+						 u32 opaque_index, i32 advance, u8 action,
+						 u32 metadata, int is_add);
 
-int vnet_classify_add_del_table (vnet_classify_main_t *cm, const u8 *mask,
-				 u32 nbuckets, u32 memory_size, u32 skip,
-				 u32 match, u32 next_table_index,
-				 u32 miss_next_index, u32 *table_index,
-				 u8 current_data_flag, i16 current_data_offset,
-				 int is_add, int del_chain);
+__clib_export int vnet_classify_add_del_table (vnet_classify_main_t *cm, const u8 *mask,
+					       u32 nbuckets, u32 memory_size, u32 skip, u32 match,
+					       u32 next_table_index, u32 miss_next_index,
+					       u32 *table_index, u8 current_data_flag,
+					       i16 current_data_offset, int is_add, int del_chain);
 void vnet_classify_delete_table_index (vnet_classify_main_t *cm,
 				       u32 table_index, int del_chain);
 
@@ -601,11 +676,11 @@ unformat_function_t unformat_l2_next_index;
 unformat_function_t unformat_ip_next_index;
 unformat_function_t unformat_ip4_match;
 unformat_function_t unformat_ip6_match;
-unformat_function_t unformat_l3_match;
-unformat_function_t unformat_l4_match;
+__clib_export unformat_function_t unformat_l3_match;
+__clib_export unformat_function_t unformat_l4_match;
 unformat_function_t unformat_vlan_tag;
-unformat_function_t unformat_l2_match;
-unformat_function_t unformat_classify_match;
+__clib_export unformat_function_t unformat_l2_match;
+__clib_export unformat_function_t unformat_classify_match;
 
 void vnet_classify_register_unformat_ip_next_index_fn
   (unformat_function_t * fn);
@@ -616,11 +691,9 @@ void vnet_classify_register_unformat_l2_next_index_fn
 void vnet_classify_register_unformat_acl_next_index_fn
   (unformat_function_t * fn);
 
-void vnet_classify_register_unformat_policer_next_index_fn
-  (unformat_function_t * fn);
+__clib_export void vnet_classify_register_unformat_policer_next_index_fn (unformat_function_t *fn);
 
-void vnet_classify_register_unformat_opaque_index_fn (unformat_function_t *
-						      fn);
+__clib_export void vnet_classify_register_unformat_opaque_index_fn (unformat_function_t *fn);
 
 u32 classify_get_pcap_chain (vnet_classify_main_t * cm, u32 sw_if_index);
 void classify_set_pcap_chain (vnet_classify_main_t * cm,

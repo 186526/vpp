@@ -120,6 +120,14 @@ compile_commands.json
 # vppctl command list
 /src/scripts/vppctl-cmd-list
 
+# Version synthesised by the workflows when no v* tag describes the commit.
+# Untracked on purpose: src/scripts/version reads it in preference to
+# `git describe`, and nothing should commit it. Ignoring it keeps a
+# maintainer's local build from showing it as an untracked file. It has no
+# effect on the build decision, which is make's, not git's: `find` does not
+# read this file.
+/src/scripts/.version
+
 # No core files
 **/core
 
@@ -147,10 +155,12 @@ compile_commands.json
 /test/hs-test/http_server
 /test/hs-test/.build.ok
 /test/hs-test/.build.cov.ok
+/test/hs-test/.last_hst_run_id
 /test/hs-test/.last_hst_ppid
 /test/hs-test/summary/
 /test/hs-test/.last_state_hash
 /test/hs-test/.go_cache/
+/test/hs-test/hs-test.test
 
 # kube-test
 calicovppversion
@@ -169,6 +179,7 @@ calicovppversion
 
 # hs perf script
 /extras/scripts/host-stack/perf-tests/vpp_dpdk.cli
+/extras/scripts/host-stack/perf-tests/vpp_iavf.cli
 
 # ./configure
 /CMakeFiles
@@ -186,3 +197,7 @@ calicovppversion
 
 # log file archives
 /archives
+
+# Agent workspace metadata
+/.omo/
+/.sisyphus/

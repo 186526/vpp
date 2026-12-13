@@ -26,7 +26,7 @@ import struct
 import asyncio
 
 from .vpp_serializer import VPPType, VPPEnumType, VPPEnumFlagType, VPPUnionType
-from .vpp_serializer import VPPMessage, vpp_get_type, VPPTypeAlias
+from .vpp_serializer import vpp_get_type, VPPTypeAlias, get_message
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -88,18 +88,18 @@ def vpp_atexit(vpp_weakref):
 def add_convenience_methods():
     # provide convenience methods to IP[46]Address.vapi_af
     def _vapi_af(self):
-        if 6 == self._version:
+        if 6 == self.version:
             return VppEnum.vl_api_address_family_t.ADDRESS_IP6.value
-        if 4 == self._version:
+        if 4 == self.version:
             return VppEnum.vl_api_address_family_t.ADDRESS_IP4.value
-        raise ValueError("Invalid _version.")
+        raise ValueError(f"Invalid IP address family version: {self.version}")
 
     def _vapi_af_name(self):
-        if 6 == self._version:
+        if 6 == self.version:
             return "ip6"
-        if 4 == self._version:
+        if 4 == self.version:
             return "ip4"
-        raise ValueError("Invalid _version.")
+        raise ValueError(f"Invalid IP address family version: {self.version}")
 
     ipaddress._IPAddressBase.vapi_af = property(_vapi_af)
     ipaddress._IPAddressBase.vapi_af_name = property(_vapi_af_name)
@@ -243,7 +243,7 @@ class VPPApiJSONFiles:
         try:
             for m in api["messages"]:
                 try:
-                    messages[m[0]] = VPPMessage(m[0], m[1:])
+                    messages[m[0]] = get_message(m[0], m[1:])
                 except VPPNotImplementedError:
                     logger.error("Not implemented error for {}".format(m[0]))
         except KeyError:

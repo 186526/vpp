@@ -522,12 +522,12 @@ flow_report_process (vlib_main_t * vm,
       event_type = vlib_process_get_events (vm, &event_data);
       vec_reset_length (event_data);
       ipfix_exporter_t *exp;
+
+      /* 5s delay by default, possibly reduced by template intervals */
+      wait_time = def_wait_time;
+
       pool_foreach (exp, frm->exporters)
 	{
-
-	  /* 5s delay by default, possibly reduced by template intervals */
-	  wait_time = def_wait_time;
-
 	  vec_foreach (fr, exp->reports)
 	    {
 	      f64 next_template;
@@ -548,11 +548,14 @@ flow_report_process (vlib_main_t * vm,
 
 	      /*
 	       * decide if template should be sent sooner than current wait
-	       * time
+	       * time. a zero interval would schedule the next wakeup for
+	       * right now, so it must not contribute a deadline
 	       */
-	      next_template =
-		(fr->last_template_sent + exp->template_interval) - now;
-	      wait_time = clib_min (wait_time, next_template);
+	      if (exp->template_interval)
+		{
+		  next_template = (fr->last_template_sent + exp->template_interval) - now;
+		  wait_time = clib_min (wait_time, next_template);
+		}
 
 	      if (ip_addr_version (&exp->ipfix_collector) == AF_IP4)
 		{
@@ -727,7 +730,7 @@ vnet_stream_reset (ipfix_exporter_t *exp, u32 stream_index)
   exp->streams[stream_index].sequence_number = 0;
 
   vec_foreach (fr, exp->reports)
-    if (exp->reports->stream_index == stream_index)
+    if (fr->stream_index == stream_index)
       {
 	fr->update_rewrite = 1;
 	fr->last_template_sent = 0;

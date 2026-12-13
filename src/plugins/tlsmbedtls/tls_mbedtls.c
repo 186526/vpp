@@ -57,9 +57,8 @@ mbedtls_free_fn (void *ptr)
 #endif
 
 static u32
-mbedtls_ctx_alloc (void)
+mbedtls_ctx_alloc_w_thread (clib_thread_index_t thread_index)
 {
-  u8 thread_index = vlib_get_thread_index ();
   mbedtls_main_t *tm = &mbedtls_main;
   mbedtls_ctx_t **ctx;
 
@@ -75,23 +74,31 @@ mbedtls_ctx_alloc (void)
   return ((*ctx)->mbedtls_ctx_index);
 }
 
+static u32
+mbedtls_ctx_alloc (void)
+{
+  return mbedtls_ctx_alloc_w_thread (vlib_get_thread_index ());
+}
+
 static void
 mbedtls_ctx_free (tls_ctx_t * ctx)
 {
   mbedtls_ctx_t *mc = (mbedtls_ctx_t *) ctx;
 
-  if (mc->ssl.state == MBEDTLS_SSL_HANDSHAKE_OVER &&
-      !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
-    mbedtls_ssl_close_notify (&mc->ssl);
-  if (mc->ssl.conf->endpoint == MBEDTLS_SSL_IS_SERVER)
+  /* A migrated context was copied into the context that owns the handshake
+   * state, and both refer to the same hostname vector, so only the pool
+   * entry is released here. */
+  if (!(ctx->flags & TLS_CONN_F_MIGRATED))
     {
+      if (mc->ssl.state == MBEDTLS_SSL_HANDSHAKE_OVER && !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
+	mbedtls_ssl_close_notify (&mc->ssl);
       mbedtls_x509_crt_free (&mc->srvcert);
       mbedtls_pk_free (&mc->pkey);
+      mbedtls_ssl_free (&mc->ssl);
+      mbedtls_ssl_config_free (&mc->conf);
+      vec_free (ctx->srv_hostname);
     }
-  mbedtls_ssl_free (&mc->ssl);
-  mbedtls_ssl_config_free (&mc->conf);
 
-  vec_free (ctx->srv_hostname);
   pool_put_index (mbedtls_main.ctx_pool[ctx->c_thread_index],
 		  mc->mbedtls_ctx_index);
 }
@@ -567,6 +574,7 @@ mbedtls_reinit_ca_chain (void)
 
 const static tls_engine_vft_t mbedtls_engine = {
   .ctx_alloc = mbedtls_ctx_alloc,
+  .ctx_alloc_w_thread = mbedtls_ctx_alloc_w_thread,
   .ctx_free = mbedtls_ctx_free,
   .ctx_get = mbedtls_ctx_get,
   .ctx_get_w_thread = mbedtls_ctx_get_w_thread,
@@ -580,6 +588,11 @@ const static tls_engine_vft_t mbedtls_engine = {
   .ctx_transport_reset = mbedtls_transport_reset,
   .ctx_app_close = mbedtls_app_close,
   .ctx_reinit_cachain = mbedtls_reinit_ca_chain,
+  /* No ctx_detach/ctx_attach: this engine builds only
+   * MBEDTLS_SSL_TRANSPORT_STREAM contexts, so it cannot carry a dtls session,
+   * which the tls layer migrates to the worker that receives the first
+   * datagram. tls_start_listen () and dtls_connect () refuse dtls for an
+   * engine without these slots. */
 };
 
 int

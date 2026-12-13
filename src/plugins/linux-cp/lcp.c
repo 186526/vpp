@@ -16,7 +16,9 @@
 #include <plugins/linux-cp/lcp_interface.h>
 #include <plugins/osi/osi.h>
 
-lcp_main_t lcp_main;
+lcp_main_t lcp_main = {
+  .default_ns_fd = -1,
+};
 
 u8 *
 lcp_get_default_ns (void)
@@ -56,15 +58,17 @@ lcp_set_default_ns (u8 *ns)
   if (!p || *p == 0)
     {
       lcpm->default_namespace = NULL;
-      if (lcpm->default_ns_fd > 0)
+      if (lcpm->default_ns_fd >= 0)
 	close (lcpm->default_ns_fd);
-      lcpm->default_ns_fd = 0;
+      lcpm->default_ns_fd = -1;
       return 0;
     }
 
   vec_validate_init_c_string (lcpm->default_namespace, p,
 			      clib_strnlen (p, LCP_NS_LEN));
   s = format (0, "/var/run/netns/%s%c", (char *) lcpm->default_namespace, 0);
+  if (lcpm->default_ns_fd >= 0)
+    close (lcpm->default_ns_fd);
   lcpm->default_ns_fd = open ((char *) s, O_RDONLY);
   vec_free (s);
 

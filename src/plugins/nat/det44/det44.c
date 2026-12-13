@@ -70,6 +70,123 @@ det44_add_del_addr_to_fib (ip4_address_t * addr, u8 p_len, u32 sw_if_index,
     }
 }
 
+/*
+ * A map's session table is allocated from the main heap and holds
+ * DET44_SES_PER_USER sessions for each of the map's 2^(32 - in_plen) inside
+ * addresses. A session is 24 bytes, so each inside address costs 24000 bytes
+ * and the table doubles every time the inside prefix loses a bit. The heap is
+ * sized once at startup by memory { main-heap-size } and defaults to 1G, and
+ * clib_mem_alloc_aligned reaches os_out_of_memory, which panics, when the
+ * heap cannot serve a request, so a table that does not fit takes vpp down
+ * instead of failing the command.
+ *
+ * Session tables are held for the life of their map, so the limit has to
+ * cover all of them at once: maps that each fit can still exhaust the heap
+ * together. The budget for the sum is half the main heap, which also caps a
+ * single map at that half and leaves the other half for everything else.
+ * The share follows the configured heap size, so raising main-heap-size
+ * raises the largest map that is accepted. With the default 1G heap the
+ * budget is 512M, which admits an inside prefix of 18 bits (375M) and
+ * refuses 17 bits (750M).
+ */
+#define DET44_MAP_SESSION_BYTES_SHIFT 1
+
+/* Heap size assumed for the budget before the main heap exists. vpp creates
+ * it in main() before any CLI or API handler can run, so this only keeps the
+ * shift below well defined; it equals the default main-heap-size. */
+#define DET44_MAP_ASSUMED_HEAP_BYTES (1ULL << 30)
+
+static u64
+det44_map_session_bytes_budget (void)
+{
+  clib_mem_heap_t *heap = clib_mem_main.main_heap;
+
+  return (heap ? clib_mem_get_heap_size (heap) : DET44_MAP_ASSUMED_HEAP_BYTES) >>
+	 DET44_MAP_SESSION_BYTES_SHIFT;
+}
+
+static u64
+det44_map_session_bytes (u8 in_plen)
+{
+  return ((u64) DET44_SES_PER_USER << (32 - in_plen)) * sizeof (snat_det_session_t);
+}
+
+/*
+ * sharing_ratio is 2^(out_plen - in_plen) and ports_per_host is
+ * (65535 - 1023) / sharing_ratio, so both prefix lengths have to be
+ * ranged against each other before either division runs. An inside
+ * prefix longer than the outside prefix makes the exponent negative and
+ * the ratio zero; a range wider than 15 bits leaves no port per host,
+ * which the reverse lookup then divides by. A length above 32 indexes
+ * past ip4_main.fib_masks, and a length below 2 shifts the signed
+ * literal 1 by 31 or more.
+ *
+ * The session count is then bounded twice. snat_det_user_ses_offset
+ * returns the offset of a user's first session in u32, so the count has
+ * to stay below CLIB_U32_MAX for that arithmetic to name the whole table.
+ * Independently, the table has to fit the memory budget above, which
+ * det44_map_session_budget_check enforces on the add path.
+ */
+static int
+det44_map_prefix_lengths_check (u8 in_plen, u8 out_plen)
+{
+  u64 ses_count;
+
+  if (in_plen < 2 || out_plen > 32 || in_plen > out_plen || out_plen - in_plen > 15)
+    {
+      det44_log_err ("det44 map needs 2 <= in_plen <= out_plen <= 32 and "
+		     "out_plen - in_plen <= 15, got in_plen %u out_plen %u",
+		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  ses_count = (u64) DET44_SES_PER_USER << (32 - in_plen);
+  if (ses_count > CLIB_U32_MAX)
+    {
+      det44_log_err ("det44 map with in_plen %u out_plen %u sizes a session "
+		     "table a u32 offset cannot address",
+		     in_plen, out_plen);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  return 0;
+}
+
+/*
+ * A map's table is held until the map is deleted, so the budget covers the
+ * sum over every map rather than one table at a time: maps that each fit can
+ * still exhaust the heap together, and the first allocation that does not fit
+ * panics vpp. Only an add needs this. A delete frees its table, and any map
+ * that exists passed this check when it was added.
+ */
+static int
+det44_map_session_budget_check (u8 in_plen)
+{
+  det44_main_t *dm = &det44_main;
+  snat_det_map_t *mp;
+  u64 map_bytes, total, budget;
+
+  map_bytes = det44_map_session_bytes (in_plen);
+  budget = det44_map_session_bytes_budget ();
+  total = map_bytes;
+  pool_foreach (mp, dm->det_maps)
+    {
+      total += vec_bytes (mp->sessions);
+    }
+
+  if (total > budget)
+    {
+      det44_log_err ("det44 map with in_plen %u needs a %llu byte session table "
+		     "and brings the session tables to %llu bytes, above the %llu "
+		     "byte budget",
+		     in_plen, (unsigned long long) map_bytes, (unsigned long long) total,
+		     (unsigned long long) budget);
+      return VNET_API_ERROR_INVALID_PREFIX_LENGTH;
+    }
+
+  return 0;
+}
+
 /**
  * @brief Add/delete deterministic NAT mapping.
  *
@@ -93,6 +210,11 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
   det44_interface_t *i;
   snat_det_map_t *mp;
   u8 found = 0;
+  int rv;
+
+  rv = det44_map_prefix_lengths_check (in_plen, out_plen);
+  if (rv)
+    return rv;
 
   in_cmp.as_u32 = in_addr->as_u32 & ip4_main.fib_masks[in_plen];
   out_cmp.as_u32 = out_addr->as_u32 & ip4_main.fib_masks[out_plen];
@@ -118,6 +240,10 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
 
   if (is_add)
     {
+      rv = det44_map_session_budget_check (in_plen);
+      if (rv)
+	return rv;
+
       pool_get (dm->det_maps, mp);
       clib_memset (mp, 0, sizeof (*mp));
       mp->in_addr.as_u32 = in_cmp.as_u32;
@@ -127,9 +253,11 @@ snat_det_add_map (ip4_address_t * in_addr, u8 in_plen,
       mp->sharing_ratio = (1 << (32 - in_plen)) / (1 << (32 - out_plen));
       mp->ports_per_host = (65535 - 1023) / mp->sharing_ratio;
 
-      vec_validate_init_empty (mp->sessions,
-			       DET44_SES_PER_USER * (1 << (32 - in_plen)) -
-			       1, empty_snat_det_session);
+      /* The check above already bounded this count, so the index is formed
+	 in u64 to keep the shift and the expression that sizes the vector
+	 out of an int. */
+      vec_validate_init_empty (mp->sessions, ((u64) DET44_SES_PER_USER << (32 - in_plen)) - 1,
+			       empty_snat_det_session);
     }
   else
     {
@@ -178,7 +306,7 @@ det44_reset_timeouts ()
 }
 
 int
-det44_interface_add_del (u32 sw_if_index, u8 is_inside, int is_del)
+det44_interface_add_del (u32 sw_if_index, u8 is_inside_flag, int is_del)
 {
   det44_main_t *dm = &det44_main;
   det44_interface_t *tmp, *i = 0;
@@ -198,22 +326,25 @@ det44_interface_add_del (u32 sw_if_index, u8 is_inside, int is_del)
   }
 out:
 
-  feature_name = is_inside ? "det44-in2out" : "det44-out2in";
+  feature_name =
+    (is_inside_flag & DET44_INTERFACE_FLAG_IS_INSIDE) ? "det44-in2out" : "det44-out2in";
 
   if (is_del)
     {
       if (!i)
 	{
-	  det44_log_err ("det44 is not enabled on this interface");
-	  return VNET_API_ERROR_INVALID_VALUE;
+	  /* A delete of an interface that is not registered removes nothing,
+	     so it is a no-op rather than a failed request. The feature and the
+	     reassembly refcnt fall with the registration that added them. */
+	  det44_log_info ("det44 is not enabled on this interface");
+	  return 0;
 	}
 
-      rv = ip4_sv_reass_enable_disable_with_refcnt (sw_if_index, 0);
+      rv = vnet_feature_enable_disable ("ip4-unicast", feature_name, sw_if_index, 0, 0, 0);
       if (rv)
 	return rv;
 
-      rv = vnet_feature_enable_disable ("ip4-unicast", feature_name,
-					sw_if_index, 1, 0, 0);
+      rv = ip4_sv_reass_enable_disable_with_refcnt (sw_if_index, 0);
       if (rv)
 	return rv;
 
@@ -241,13 +372,13 @@ out:
 
       i->sw_if_index = sw_if_index;
 
-      if (is_inside)
+      if (is_inside_flag & DET44_INTERFACE_FLAG_IS_INSIDE)
 	i->flags |= DET44_INTERFACE_FLAG_IS_INSIDE;
       else
 	i->flags |= DET44_INTERFACE_FLAG_IS_OUTSIDE;
     }
 
-  if (!is_inside)
+  if (!(is_inside_flag & DET44_INTERFACE_FLAG_IS_INSIDE))
     {
       u32 fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4,
 							   sw_if_index);
@@ -322,7 +453,7 @@ det44_expire_walk_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
 	      // close expired sessions
 	      if (ses->in_port && (ses->expire < now))
 		{
-		  snat_det_ses_close (mp, ses);
+		  snat_det_ses_close_local (mp, ses);
 		}
 	    }
 	}
@@ -351,11 +482,11 @@ det44_plugin_enable (det44_config_t c)
 
   if (plugin_enabled () == 1)
     {
-      det44_log_err ("plugin already enabled!");
-      return 1;
+      det44_log_info ("plugin already enabled, skipping");
+      return 0;
     }
 
-  det44_log_err ("inside %u, outside %u", c.inside_vrf_id, c.outside_vrf_id);
+  det44_log_info ("inside %u, outside %u", c.inside_vrf_id, c.outside_vrf_id);
 
   dm->outside_fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP4,
 							     c.outside_vrf_id,
@@ -376,62 +507,79 @@ int
 det44_plugin_disable ()
 {
   det44_main_t *dm = &det44_main;
-  det44_interface_t *i, *interfaces;
+  det44_interface_t *i;
+  det44_identity_mapping_t *identity_mapping;
   snat_det_map_t *mp;
-  int rv = 0;
+  const char *feature_name;
+  det44_interface_t *interfaces;
 
   if (plugin_enabled () == 0)
     {
-      det44_log_err ("plugin already disabled!");
-      return 1;
+      det44_log_info ("plugin already disabled, skipping");
+      return 0;
     }
 
   dm->enabled = 0;
 
   // DET44 cleanup (order dependent)
   // 1) remove interfaces (det44_interface_add_del) removes map ranges from fib
-  // 2) free sessions
+  // 2) free sessions and identity mappings
   // 3) free maps
 
-  interfaces = vec_dup (dm->interfaces);
+  /* det44_interface_add_del frees the pool entry it removes, so the walk
+     runs over a copy of the registered entries instead of the pool. The
+     copy has to hold the entries themselves: vec_dup on a pool copies the
+     pool vector, whose freed slots no longer hold an interface. */
+  interfaces = 0;
+  pool_foreach (i, dm->interfaces)
+    vec_add1 (interfaces, *i);
+
   vec_foreach (i, interfaces)
   {
     vnet_main_t *vnm = vnet_get_main ();
+    u8 is_inside = (i->flags & DET44_INTERFACE_FLAG_IS_INSIDE) != 0;
 
-    if (i->flags & DET44_INTERFACE_FLAG_IS_INSIDE)
+    /* The disable completes whatever the delete of one interface reports:
+       the pool is freed below and every registered interface goes with it,
+       so a failure here is logged rather than turned into a failed disable. */
+    if (det44_interface_add_del (i->sw_if_index, i->flags, 1))
       {
-	rv = det44_interface_add_del (i->sw_if_index, i->flags, 1);
-	if (rv)
-	  {
-	    det44_log_err ("inside interface %U del failed",
-			   unformat_vnet_sw_interface, vnm, i->sw_if_index);
-	  }
-      }
-
-    if (i->flags & DET44_INTERFACE_FLAG_IS_OUTSIDE)
-      {
-	rv = det44_interface_add_del (i->sw_if_index, i->flags, 1);
-	if (rv)
-	  {
-	    det44_log_err ("outside interface %U del failed",
-			   unformat_vnet_sw_interface, vnm, i->sw_if_index);
-	  }
-
+	det44_log_err ("%s interface %U del failed", is_inside ? "inside" : "outside",
+		       format_vnet_sw_if_index_name, vnm, i->sw_if_index);
       }
   }
   vec_free (interfaces);
+
+  /* A delete that stopped early leaves its feature installed while the
+     interface entry is gone, and a later add would install a second copy of
+     it. Unset the feature each remaining interface still carries. */
+  pool_foreach (i, dm->interfaces)
+    {
+      feature_name = (i->flags & DET44_INTERFACE_FLAG_IS_INSIDE) ? "det44-in2out" : "det44-out2in";
+      if (vnet_feature_is_enabled ("ip4-unicast", feature_name, i->sw_if_index) == 1)
+	vnet_feature_enable_disable ("ip4-unicast", feature_name, i->sw_if_index, 0, 0, 0);
+    }
 
   pool_foreach (mp, dm->det_maps)
    {
     vec_free (mp->sessions);
   }
 
+  vec_foreach (identity_mapping, dm->identity_mappings)
+    {
+      vec_free (identity_mapping->tag);
+    }
+  vec_free (dm->identity_mappings);
+
   det44_reset_timeouts ();
 
   pool_free (dm->interfaces);
   pool_free (dm->det_maps);
 
-  return rv;
+  fib_table_unlock (dm->outside_fib_index, FIB_PROTOCOL_IP4, dm->fib_src_hi);
+  fib_table_unlock (dm->inside_fib_index, FIB_PROTOCOL_IP4, dm->fib_src_hi);
+
+  return 0;
 }
 
 static void

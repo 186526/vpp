@@ -1531,6 +1531,10 @@ recv (int fd, void *buf, size_t n, int flags)
   ldp_init_check ();
 
   vlsh = ldp_fd_to_vlsh (fd);
+
+  /* Strip ignorable flags */
+  flags &= ~(MSG_DONTWAIT | MSG_NOSIGNAL);
+
   if (vlsh != VLS_INVALID_HANDLE)
     {
       size = vls_recvfrom (vlsh, buf, n, flags, NULL);
@@ -1605,6 +1609,9 @@ ldp_vls_recvfrom (vls_handle_t vlsh, void *__restrict buf, size_t n, int flags,
   vppcom_endpt_t ep;
   ssize_t size;
   int rv;
+
+  /* Strip ignorable flags */
+  flags &= ~(MSG_DONTWAIT | MSG_NOSIGNAL);
 
   if (addr)
     {
@@ -2031,8 +2038,13 @@ getsockopt (int fd, int level, int optname,
 		rv = -EFAULT;
 	      break;
 	    case TCP_CONGESTION:
+	      if (*optlen < (socklen_t) sizeof ("cubic"))
+		{
+		  rv = -EINVAL;
+		  break;
+		}
+	      clib_memcpy_fast (optval, "cubic", sizeof ("cubic"));
 	      *optlen = strlen ("cubic");
-	      strncpy (optval, "cubic", *optlen + 1);
 	      rv = 0;
 	      break;
 	    default:
@@ -2079,7 +2091,8 @@ getsockopt (int fd, int level, int optname,
 	      break;
 	    case SO_PROTOCOL:
 	      rv = vls_attr (vlsh, VPPCOM_ATTR_GET_PROTOCOL, optval, optlen);
-	      *(int *) optval = *(int *) optval ? SOCK_DGRAM : SOCK_STREAM;
+	      if (rv == VPPCOM_OK && *optlen >= sizeof (int))
+		*(int *) optval = *(int *) optval ? SOCK_DGRAM : SOCK_STREAM;
 	      break;
 	    case SO_SNDBUF:
 	      rv = vls_attr (vlsh, VPPCOM_ATTR_GET_TX_FIFO_LEN,

@@ -5,15 +5,45 @@
 #ifndef __included_quic_h__
 #define __included_quic_h__
 
+#include <vlib/unix/plugin.h>
+#include <vnet/session/application.h>
 #include <vnet/session/application_interface.h>
 #include <vnet/session/session.h>
 
 #include <vppinfra/clib.h>
 #include <vppinfra/lock.h>
-#include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 #include <vppinfra/bihash_16_8.h>
 
 #include <vnet/crypto/crypto.h>
+
+#define QUIC_LOG2_TW_TIMERS_PER_OBJECT 1
+
+#undef TW_TIMER_WHEELS
+#undef TW_SLOTS_PER_RING
+#undef TW_RING_SHIFT
+#undef TW_RING_MASK
+#undef TW_TIMERS_PER_OBJECT
+#undef LOG2_TW_TIMERS_PER_OBJECT
+#undef TW_SUFFIX
+#undef TW_OVERFLOW_VECTOR
+#undef TW_FAST_WHEEL_BITMAP
+#undef TW_TIMER_ALLOW_DUPLICATE_STOP
+#undef TW_START_STOP_TRACE_SIZE
+
+#define TW_TIMER_WHEELS		      3
+#define TW_SLOTS_PER_RING	      1024
+#define TW_RING_SHIFT		      10
+#define TW_RING_MASK		      (TW_SLOTS_PER_RING - 1)
+#define TW_TIMERS_PER_OBJECT	      2
+#define LOG2_TW_TIMERS_PER_OBJECT     QUIC_LOG2_TW_TIMERS_PER_OBJECT
+#define TW_SUFFIX		      _quic_twslov
+#define TW_OVERFLOW_VECTOR	      1
+#define TW_FAST_WHEEL_BITMAP	      1
+#define TW_TIMER_ALLOW_DUPLICATE_STOP 1
+
+#include <vppinfra/tw_timer_template.h>
+
+typedef tw_timer_wheel_quic_twslov_t quic_timer_wheel_t;
 
 /* QUIC log levels
  * 1 - errors
@@ -29,7 +59,7 @@
 #define QUIC_MAX_PACKET_SIZE 1280
 
 #define QUIC_INT_MAX  0x3FFFFFFFFFFFFFFF
-#define QUIC_DEFAULT_FIFO_SIZE (64 << 10)
+#define QUIC_DEFAULT_FIFO_SIZE (512 << 10)
 
 #define QUIC_MAX_COALESCED_PACKET 4
 
@@ -98,6 +128,13 @@ typedef i64 quic_stream_id_t;
 
 typedef i64 quic_app_err_code_t;
 
+typedef struct transport_endpt_cfg_quic_
+{
+  u32 connection_timeout;
+  u32 max_streams_bidi;
+  u32 max_streams_uni;
+} transport_endpt_cfg_quic_t;
+
 typedef enum
 {
 #define quic_error(f, n, s, d) QUIC_ERROR_##f,
@@ -119,11 +156,10 @@ typedef enum quic_ctx_conn_state_ : u8
   QUIC_CONN_STATE_CLOSED,
 } quic_ctx_conn_state_t;
 
-typedef enum quic_packet_type_
+typedef enum quic_packet_type_ : u8
 {
   QUIC_PACKET_TYPE_NONE,
   QUIC_PACKET_TYPE_RECEIVE,
-  QUIC_PACKET_TYPE_MIGRATE,
   QUIC_PACKET_TYPE_ACCEPT,
   QUIC_PACKET_TYPE_RESET,
   QUIC_PACKET_TYPE_DROP,
@@ -146,6 +182,18 @@ typedef enum quic_cc_type
   QUIC_CC_RENO,
   QUIC_CC_CUBIC,
 } quic_cc_type_t;
+
+#define foreach_quic_timer                                                                         \
+  _ (ACCEPT, "ACCEPT")                                                                             \
+  _ (TX, "TX")
+
+typedef enum quic_timers_ : u8
+{
+#define _(sym, str) QUIC_TIMER_##sym,
+  foreach_quic_timer
+#undef _
+    QUIC_N_TIMERS
+} quic_timers_t;
 
 /* This structure is used to implement the concept of VPP connection for QUIC.
  * We create one per connection and one per stream. */
@@ -173,32 +221,37 @@ typedef struct quic_ctx_
     };
   };
   session_handle_t udp_session_handle;
-  u32 timer_handle;
+  u32 timers[QUIC_N_TIMERS];
   u32 parent_app_wrk_id;
   u32 parent_app_id;
   u32 crypto_owner_app_wrk_id;
   u32 ckpair_index;
   u32 tls_profile_index; /**< TLS profile index, ~0 = use defaults */
   crypto_engine_type_t crypto_engine;
+  tls_alpn_proto_t alpn_selected;
   tls_verify_cfg_t verify_cfg;
+  /* 2-byte hole */
   u32 ca_trust_index;
   u32 crypto_context_index;
-  u8 alpn_protos[4];
-  tls_alpn_proto_t alpn_selected;
+  union
+  {
+    u8 alpn_protos[4];
+    u32 alpn_protos_as_u32;
+  };
+  u32 connection_timeout;
+  u32 max_streams_bidi;
+  u32 max_streams_uni;
   quic_ctx_flags_t flags;
-
+  int key_phase_ingress;
   struct
   {
     void *hp_ctx;
     void *aead_ctx;
   } ingress_keys;
-  int key_phase_ingress;
   void *peer_cert; /* X509 * stored as void * to avoid including openssl headers */
-  ip46_address_t rmt_ip;
-  u16 rmt_port;
-  ip46_address_t lcl_ip;
-  u16 lcl_port;
   quic_app_err_code_t app_err_code;
+  u64 opaque; /* engine can store something here */
+  /* 16-byte left to next cache line */
 } quic_ctx_t;
 
 /* Make sure our custom fields don't overlap with the fields we use in
@@ -232,24 +285,21 @@ typedef struct quic_stats_
   u64 rtt_variance;
 } quic_stats_t;
 
-#define foreach_quic_rx_pkt_ctx_field                                         \
-  _ (u32, ctx_index)                                                          \
-  _ (u32, thread_index)                                                       \
-  _ (u8, ptype)
-
-typedef struct quic_rx_packet_ctx_
-{
-#define _(type, name) type name;
-  foreach_quic_rx_pkt_ctx_field
-#undef _
-    u8 padding[1024 * 128]; /* FIXME: remove hardcoded size */
-} quic_rx_packet_ctx_t;
+#define foreach_quic_rx_pkt_ctx_field                                                              \
+  _ (u32, ctx_index)                                                                               \
+  _ (clib_thread_index_t, thread_index)                                                            \
+  _ (quic_packet_type_t, ptype)
 
 typedef struct crypto_ctx_
 {
   u32 ctx_index;     /**< index in crypto context pool */
+  u32 parent_app_id; /**< parent app id is key for quic transport parameters */
   volatile u32 n_subscribers; /**< refcount of sessions using said context */
   u32 ckpair_index;  /**< certificate & key */
+  u32 ca_trust_index;
+  u32 crypto_owner_app_wrk_id;
+  u32 tls_profile_index; /**< TLS profile index baked into this context (~0 = defaults) */
+  tls_verify_cfg_t verify_cfg;
   u8 crypto_engine;
 } quic_crypto_context_t;
 
@@ -257,7 +307,7 @@ typedef struct quic_worker_ctx_
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   int64_t time_now;
-  tw_timer_wheel_1t_3w_1024sl_ov_t timer_wheel;
+  quic_timer_wheel_t timer_wheel;
   quic_ctx_t *ctx_pool;
 } quic_worker_ctx_t;
 
@@ -271,18 +321,29 @@ typedef struct quic_main_
   u64 max_packets_per_key;  /**< number of packets that can be sent without a key update */
   u8 default_quic_cc;
   u8 enable_tx_pacing; /**< enable tx pacing for connections */
+  u8 respect_app_limited; /**< if CC should take app-limited into consideration */
 
   u64 first_seg_size;
   u64 add_seg_size;
   u32 udp_fifo_size;
   u32 udp_fifo_prealloc;
   u32 connection_timeout;
-  int num_threads;
+  u32 num_threads;
   quic_engine_type_t engine_type;
   u8 engine_is_initialized[QUIC_ENGINE_LAST + 1];
 } quic_main_t;
 
 extern quic_main_t quic_main;
+
+static_always_inline void
+quic_ctx_timers_init (quic_ctx_t *ctx)
+{
+#define _(sym, str) ctx->timers[QUIC_TIMER_##sym] = QUIC_TIMER_HANDLE_INVALID;
+  foreach_quic_timer
+#undef _
+}
+
+typedef void (*quic_timer_expiration_handler) (u32 conn_index, clib_thread_index_t thread_index);
 
 static_always_inline quic_worker_ctx_t *
 quic_wrk_ctx_get (quic_main_t *qm, clib_thread_index_t thread_index)
@@ -300,7 +361,7 @@ quic_ctx_alloc (quic_main_t *qm, clib_thread_index_t thread_index)
 
   clib_memset (ctx, 0, sizeof (quic_ctx_t));
   ctx->c_thread_index = thread_index;
-  ctx->timer_handle = QUIC_TIMER_HANDLE_INVALID;
+  quic_ctx_timers_init (ctx);
   QUIC_DBG (3, "Allocated quic_ctx %u on thread %u",
 	    ctx - qm->wrk_ctx[thread_index].ctx_pool, thread_index);
   return ctx - qm->wrk_ctx[thread_index].ctx_pool;
@@ -318,9 +379,10 @@ quic_ctx_free (quic_main_t *qm, quic_ctx_t *ctx)
 {
   QUIC_DBG (2, "Free ctx %u %x", ctx->c_thread_index, ctx->c_c_index);
   clib_thread_index_t thread_index = ctx->c_thread_index;
-  QUIC_ASSERT (ctx->timer_handle == QUIC_TIMER_HANDLE_INVALID);
-  if (CLIB_DEBUG)
-    clib_memset (ctx, 0xfb, sizeof (*ctx));
+#define _(sym, str) ASSERT (ctx->timers[QUIC_TIMER_##sym] == QUIC_TIMER_HANDLE_INVALID);
+  foreach_quic_timer
+#undef _
+    if (CLIB_DEBUG) clib_memset (ctx, 0xfb, sizeof (*ctx));
   pool_put (qm->wrk_ctx[thread_index].ctx_pool, ctx);
 }
 
@@ -350,8 +412,7 @@ quic_ctx_is_conn (quic_ctx_t *ctx)
 }
 
 static_always_inline void
-quic_build_sockaddr (struct sockaddr *sa, socklen_t *salen,
-		     ip46_address_t *addr, u16 port, u8 is_ip4)
+quic_build_sockaddr (struct sockaddr *sa, ip46_address_t *addr, u16 port, u8 is_ip4)
 {
   if (is_ip4)
     {
@@ -359,7 +420,6 @@ quic_build_sockaddr (struct sockaddr *sa, socklen_t *salen,
       sa4->sin_family = AF_INET;
       sa4->sin_port = port;
       sa4->sin_addr.s_addr = addr->ip4.as_u32;
-      *salen = sizeof (struct sockaddr_in);
     }
   else
     {
@@ -367,7 +427,6 @@ quic_build_sockaddr (struct sockaddr *sa, socklen_t *salen,
       sa6->sin6_family = AF_INET6;
       sa6->sin6_port = port;
       clib_memcpy (&sa6->sin6_addr, &addr->ip6, 16);
-      *salen = sizeof (struct sockaddr_in6);
     }
 }
 
@@ -406,7 +465,7 @@ typedef struct quic_engine_vft_
   int (*udp_session_rx_packets) (session_t *udp_session);
   void (*ack_rx_data) (session_t *stream_session);
   u64 (*stream_tx) (quic_ctx_t *ctx, session_t *stream_session);
-  int (*send_packets) (quic_ctx_t *ctx);
+  void (*send_packets) (quic_ctx_t *ctx);
   u8 *(*format_connection_stats) (u8 *s, va_list *args);
   u8 *(*format_stream_stats) (u8 *s, va_list *args);
   quic_stream_id_t (*stream_get_stream_id) (quic_ctx_t *ctx);
@@ -416,13 +475,11 @@ typedef struct quic_engine_vft_
   void (*proto_on_reset) (u32 ctx_index, clib_thread_index_t thread_index);
   void (*transport_closed) (quic_ctx_t *ctx);
   int (*ctx_attribute) (quic_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *attr);
+  void (*conn_tx_timer_expired) (u32 conn_index, clib_thread_index_t thread_index);
 } quic_engine_vft_t;
 
 extern quic_engine_vft_t *quic_engine_vfts;
-extern void quic_register_engine (const quic_engine_vft_t *vft,
-				  quic_engine_type_t engine_type);
-typedef void (*quic_register_engine_fn) (const quic_engine_vft_t *vft,
-					 quic_engine_type_t engine_type);
+void quic_register_engine (const quic_engine_vft_t *vft, quic_engine_type_t engine_type);
 
 void quic_update_fifo_size ();
 
@@ -434,10 +491,63 @@ static_always_inline u8 *
 format_quic_crypto_context (u8 *s, va_list *args)
 {
   quic_crypto_context_t *crctx = va_arg (*args, quic_crypto_context_t *);
-  s = format (s, "[0x%x][n_sub: %d, ckpair: 0x%x]", crctx->ctx_index, crctx->n_subscribers,
-	      crctx->ckpair_index);
-  s = format (s, "[engine: %U]", format_crypto_engine, crctx->crypto_engine);
+  application_t *app;
+  app_tls_profile_t *prof = 0;
+
+  app = app_worker_get_app (crctx->crypto_owner_app_wrk_id);
+  if (app)
+    prof = app_crypto_get_tls_profile_if_valid (crctx->crypto_owner_app_wrk_id,
+						crctx->tls_profile_index);
+
+  s = format (s, "[%u][%v n_sub: %u, ckpair: %u]", crctx->ctx_index, app ? app->name : 0,
+	      crctx->n_subscribers, crctx->ckpair_index);
+  if (crctx->verify_cfg)
+    s = format (s, "[verify: %U]", format_tls_verify_cfg, crctx->verify_cfg);
+  if (crctx->tls_profile_index != SESSION_INVALID_INDEX && prof)
+    s = format (s, "[tls_profile: %u]", crctx->tls_profile_index);
+  s = format (s, "[crypto-engine: %U]", format_crypto_engine, crctx->crypto_engine);
   return s;
+}
+
+typedef void (*quic_register_engine_fn_t) (const quic_engine_vft_t *vft,
+					   quic_engine_type_t engine_type);
+typedef void (*quic_conn_tx_timer_update_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx,
+						int64_t next_timeout);
+typedef void (*quic_conn_tx_timer_stop_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx);
+typedef void (*quic_conn_accept_timer_stop_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx);
+
+#define foreach_quic_plugin_exported_method_name                                                   \
+  _ (register_engine)                                                                              \
+  _ (conn_tx_timer_update)                                                                         \
+  _ (conn_accept_timer_stop)                                                                       \
+  _ (conn_tx_timer_stop)
+
+typedef struct
+{
+#define _(name) quic_##name##_fn_t name;
+  foreach_quic_plugin_exported_method_name
+#undef _
+} quic_plugin_methods_t;
+
+#define QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO(p, s, st)                                                  \
+  ({                                                                                               \
+    (st) = vlib_get_plugin_symbol (p, #s);                                                         \
+    if (!(st))                                                                                     \
+      return clib_error_return (0, "Plugin %s and/or symbol %s not found.", p, #s);                \
+  })
+
+typedef clib_error_t *(*quic_plugin_methods_vtable_init_fn_t) (quic_plugin_methods_t *m);
+
+clib_error_t *quic_plugin_methods_vtable_init (quic_plugin_methods_t *m);
+
+static inline clib_error_t *
+quic_plugin_exports_init (quic_plugin_methods_t *m)
+{
+  quic_plugin_methods_vtable_init_fn_t mvi;
+
+  QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO ("quic_plugin.so", quic_plugin_methods_vtable_init, mvi);
+
+  return (mvi (m));
 }
 
 #endif /* __included_quic_h__ */

@@ -5,6 +5,7 @@
 #ifndef SRC_PLUGINS_HTTP_HTTP_PRIVATE_H_
 #define SRC_PLUGINS_HTTP_HTTP_PRIVATE_H_
 
+#include <vppinfra/llist.h>
 #include <vppinfra/time_range.h>
 #include <vnet/session/application.h>
 #include <vnet/session/session.h>
@@ -17,25 +18,31 @@
 static const http_token_t http2_conn_preface = { http_token_lit (
   "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") };
 
+#define HTTP2_PING_PAYLOAD_LEN 8
+
 static const http_token_t http_masque_draft03_path = { http_token_lit ("/") };
 
-#define foreach_http_wrk_stat                                                 \
-  _ (proto_errors, "connections protocol error")                              \
-  _ (connections_timeout, "connections timeout")                              \
-  _ (connections_accepted, "connections accepted")                            \
-  _ (connections_established, "connections established")                      \
-  _ (connections_reset_by_peer, "connections reset by peer")                  \
-  _ (connections_reset_by_app, "connections reset by app")                    \
-  _ (app_streams_opened, "application streams opened")                        \
-  _ (app_streams_closed, "application streams closed")                        \
-  _ (ctrl_streams_opened, "control streams opened")                           \
-  _ (ctrl_streams_closed, "control streams closed")                           \
-  _ (stream_reset_by_peer, "streams reset by peer")                           \
-  _ (stream_reset_by_app, "streams reset by app")                             \
-  _ (requests_received, "requests received")                                  \
-  _ (requests_sent, "requests sent")                                          \
-  _ (responses_received, "responses received")                                \
-  _ (responses_sent, "responses sent")
+#define foreach_http_wrk_stat                                                                      \
+  _ (proto_errors, "connections protocol error")                                                   \
+  _ (connections_timeout, "connections timeout")                                                   \
+  _ (connections_accepted, "connections accepted")                                                 \
+  _ (connections_established, "connections established")                                           \
+  _ (connections_reset_by_peer, "connections reset by peer")                                       \
+  _ (connections_reset_by_app, "connections reset by app")                                         \
+  _ (app_streams_opened, "application streams opened")                                             \
+  _ (app_streams_closed, "application streams closed")                                             \
+  _ (ctrl_streams_opened, "control streams opened")                                                \
+  _ (ctrl_streams_closed, "control streams closed")                                                \
+  _ (stream_reset_by_peer, "streams reset by peer")                                                \
+  _ (stream_reset_by_app, "streams reset by app")                                                  \
+  _ (requests_received, "requests received")                                                       \
+  _ (requests_sent, "requests sent")                                                               \
+  _ (responses_received, "responses received")                                                     \
+  _ (responses_sent, "responses sent")                                                             \
+  _ (goaway_received, "goaway frames received")                                                    \
+  _ (ts_fifo_efull, "ts tx fifo efull")                                                            \
+  _ (ts_fifo_egrow, "ts tx fifo egrow")                                                            \
+  _ (as_fifo_efull, "as rx fifo efull")
 
 typedef struct
 {
@@ -83,7 +90,8 @@ typedef enum http_conn_state_ : u8
   _ (7, TUNNEL, "tunnel")                                                                          \
   _ (8, UDP_TUNNEL, "udp tunnel")                                                                  \
   _ (9, UDP_TUNNEL_DRAFT03, "udp tunnel draft03")                                                  \
-  _ (10, APP_IO_MORE_STREAMING_DATA, "app io more streaming data")
+  _ (10, APP_IO_MORE_STREAMING_DATA, "app io more streaming data")                                 \
+  _ (11, TRANSPORT_IO_DROP, "transport io drop")
 
 typedef enum http_req_state_ : u8
 {
@@ -108,7 +116,8 @@ typedef enum http_target_form_ : u8
   _ (IS_PARENT, "is-parent")                                                                       \
   _ (PENDING_SND_WIN_UPDATE, "pending-snd-win-update")                                             \
   _ (IS_TUNNEL, "is-tunnel")                                                                       \
-  _ (CONNECT_UDP_DRAFT03, "connect-udp-draft03")
+  _ (CONNECT_UDP_DRAFT03, "connect-udp-draft03")                                                   \
+  _ (PEER_CLOSED, "peer-closed")
 
 typedef enum http_req_flags_bit_
 {
@@ -156,14 +165,13 @@ typedef struct
   _ (HAS_REQUEST, "has-request")                                                                   \
   _ (UNIDIRECTIONAL_STREAM, "unidirectional-stream")                                               \
   _ (BIDIRECTIONAL_STREAM, "bidirectional-stream")                                                 \
-  _ (EXPECT_PREFACE, "expect-preface")                                                             \
-  _ (EXPECT_CONTINUATION, "expect-continuation")                                                   \
   _ (EXPECT_SERVER_SETTINGS, "expect-server-settings")                                             \
   _ (NEED_REINIT, "need-reinit")                                                                   \
   _ (TS_DESCHED, "ts-descheduled")                                                                 \
   _ (EXPECT_PEER_SETTINGS, "expect-peer-settings")                                                 \
   _ (UDP_TUNNEL_DGRAM, "udp-tunnel-dgram")                                                         \
-  _ (CONNECT_UDP_DRAFT03, "connect-udp-draft03")
+  _ (CONNECT_UDP_DRAFT03, "connect-udp-draft03")                                                   \
+  _ (TUNNEL_RX_CLOSED, "tunnel-rx-closed")
 
 typedef enum http_conn_flags_bit_
 {
@@ -236,12 +244,6 @@ typedef struct
 
 typedef struct
 {
-  u32 stream_id;
-  u32 error;
-} http2_rst_stream_t;
-
-typedef struct
-{
   uword req_insert_count;
   uword delta_base;
   u8 delta_base_sign;
@@ -300,6 +302,17 @@ typedef struct
   u32 state : 2;
 } http_capsule_tx_ctx_t;
 
+typedef enum
+{
+  HTTP2_RX_EXPECT_CLIENT_PREFACE,
+  HTTP2_RX_EXPECT_SERVER_PREFACE,
+  HTTP2_RX_EXPECT_CONTINUATION,
+  HTTP2_RX_EXPECT_DEFAULT,
+  HTTP2_RX_EXPECT_STATE_NUM,
+} http2_rx_expect_t;
+
+STATIC_ASSERT (HTTP2_RX_EXPECT_STATE_NUM <= 4, "no more than 4 http2 rx expect states allowed");
+
 typedef struct http_ctx_
 {
   union
@@ -341,20 +354,20 @@ typedef struct http_ctx_
 	struct
 	{
 	  /* http2 */
-	  u32 last_opened_stream_id;
-	  u32 last_processed_stream_id;
+	  u32 last_opened_stream_id;	/* host order */
+	  u32 last_processed_stream_id; /* network order */
 	  u32 peer_window;
 	  u32 our_window;
 	  u32 unsent_headers_offset;
-	  u32 req_num;
+	  u32 req_num : 30;
+	  u32 rx_expect : 2;
+	  clib_llist_index_t pending_ctrl_frames; /* pending control frames */
 	  clib_llist_index_t new_tx_streams; /* headers */
 	  clib_llist_index_t old_tx_streams; /* data */
 	  clib_llist_anchor_t sched_list;
 	  uword *req_by_stream_id;
 	  u8 *unparsed_headers; /* temporary storing rx fragmented headers */
 	  u8 *unsent_headers;	/* temporary storing tx fragmented headers */
-	  u32 *pending_win_updates;
-	  http2_rst_stream_t *pending_rst_stream;
 	  hpack_dynamic_table_t decoder_dynamic_table;
 	};
 	struct
@@ -426,15 +439,15 @@ typedef struct http_ctx_
 	  /* http2 */
 	  http2_stream_state_t stream_state;
 	  http_req_state_t app_reply_next_state;
-	  u32 stream_id;
+	  u32 stream_id;	  /* network order */
 	  i32 peer_stream_window; /* can become negative after settings change */
 	  u32 our_stream_window;
 	  u32 payload_len;
 	  u8 *payload;
 	  clib_llist_anchor_t stream_sched_list;
-	  void (*dispatch_headers_cb) (struct http_ctx_ *req, struct http_ctx_ *hc, u8 *n_emissions,
-				       clib_llist_index_t *next_ri);
-	  void (*dispatch_data_cb) (struct http_ctx_ *req, struct http_ctx_ *hc, u8 *n_emissions);
+	  int (*dispatch_headers_cb) (struct http_ctx_ *req, struct http_ctx_ *hc, u8 *n_emissions,
+				      clib_llist_index_t *next_ri);
+	  int (*dispatch_data_cb) (struct http_ctx_ *req, struct http_ctx_ *hc, u8 *n_emissions);
 	  u8 capsule_header_tx[HTTP_CAPSULE_HEADER_MAX_SIZE];
 	  http_capsule_tx_ctx_t capsule_ctx_tx;
 	};
@@ -454,15 +467,46 @@ typedef struct http_ctx_
 #define http_ctx_is_stream(_hc)                                                                    \
   ((_hc)->flags & (HTTP_CONN_F_UNIDIRECTIONAL_STREAM | HTTP_CONN_F_BIDIRECTIONAL_STREAM))
 
-typedef struct http_pending_connect_stream_
+static_always_inline void
+http_conn_copy (http_ctx_t *dst, const http_ctx_t *src)
 {
-  u64 parent_handle;
-  u32 opaque;
-} http_pending_connect_stream_t;
+  clib_memcpy_fast (dst, src, sizeof (*src));
+  dst->app_name = vec_dup (src->app_name);
+}
+
+static_always_inline void
+http_conn_free_name (http_ctx_t *hc)
+{
+  vec_free (hc->app_name);
+}
+
+typedef enum http_ctrl_msg_type_ : u8
+{
+  HTTP_CTRL_MSG_ACK_SETTINGS,
+  HTTP_CTRL_MSG_PING_RESPONSE,
+  HTTP_CTRL_MSG_WIN_UPDATE,
+  HTTP_CTRL_MSG_RST_STREAM,
+} http_ctrl_msg_type_t;
+
+typedef struct
+{
+  clib_llist_anchor_t sched_list;
+  union
+  {
+    u8 ping_payload[HTTP2_PING_PAYLOAD_LEN];
+    struct
+    {
+      u32 stream_id;
+      u32 error;
+    };
+  };
+  http_ctrl_msg_type_t msg_type;
+} http_ctrl_msg_t;
 
 typedef struct http_worker_
 {
   http_ctx_t *ctx_pool;
+  http_ctrl_msg_t *ctrl_msg_pool;
   u8 *header_list; /* buffer for headers decompression */
   clib_llist_index_t sched_head;
   u32 h2_n_sessions;
@@ -564,7 +608,25 @@ typedef http_sm_result_t (*http_sm_handler) (http_ctx_t *hc, http_ctx_t *req,
   (const char *) ((_rx_buf) + (_req)->headers_offset + (_fl)->value_offset),  \
     (_fl)->value_len
 
-u8 *format_http_req_state (u8 *s, va_list *va);
+extern http_main_t http_main;
+
+static_always_inline http_worker_t *
+http_worker_get (clib_thread_index_t thread_index)
+{
+  return &http_main.wrk[thread_index];
+}
+
+#define _(name, str)                                                                               \
+  static_always_inline void http_stats_##name##_inc (clib_thread_index_t thread_index)             \
+  {                                                                                                \
+    http_worker_t *wrk = http_worker_get (thread_index);                                           \
+    wrk->stats.name++;                                                                             \
+  }
+foreach_http_wrk_stat
+#undef _
+
+  u8 *
+  format_http_req_state (u8 *s, va_list *va);
 u8 *format_http_conn_state (u8 *s, va_list *args);
 u8 *format_http_conn_flags (u8 *s, va_list *args);
 u8 *format_http_req_flags (u8 *s, va_list *args);
@@ -628,16 +690,7 @@ http_status_code_t http_sc_by_u16 (u16 status_code);
  */
 u8 *http_get_app_header_list (http_ctx_t *req, http_msg_t *msg);
 
-/**
- * Get pre-allocated TX buffer/vector.
- *
- * @param hc HTTP connection.
- *
- * @return Pointer to the vector.
- *
- * @note Vector length is reset to zero, use as temporary storage.
- */
-u8 *http_get_tx_buf (http_ctx_t *hc);
+#define http_tx_buf(_hc) (http_main.tx_bufs[(_hc)->c_thread_index])
 
 /**
  * Get pre-allocated RX buffer/vector.
@@ -647,8 +700,22 @@ u8 *http_get_tx_buf (http_ctx_t *hc);
  * @return Pointer to the vector.
  *
  * @note Vector length is reset to zero, use as temporary storage.
+ * @warning Do not resize vector.
+ *
  */
 u8 *http_get_rx_buf (http_ctx_t *hc);
+
+/**
+ * Get pre-allocated RX buffer/vector and make sure it is long enough.
+ *
+ * @param hc  HTTP connection.
+ * @param len Expected buffer length.
+ *
+ * @return Pointer to the vector.
+ *
+ * @warning Do not resize vector.
+ */
+u8 *http_get_rx_buf_len (http_ctx_t *hc, u32 len);
 
 /**
  * Read request target path sent by app.
@@ -765,13 +832,16 @@ http_get_transport_proto (http_ctx_t *hc)
  * @param msg HTTP msq will be stored here.
  */
 always_inline void
-http_get_app_msg (http_ctx_t *req, http_msg_t *msg)
+http_get_app_msg (http_ctx_t *req, http_msg_t *msg, u8 peek)
 {
   session_t *as;
   int rv;
 
   as = session_get (req->c_s_index, req->c_thread_index);
-  rv = svm_fifo_dequeue (as->tx_fifo, sizeof (*msg), (u8 *) msg);
+  if (peek)
+    rv = svm_fifo_peek (as->tx_fifo, 0, sizeof (*msg), (u8 *) msg);
+  else
+    rv = svm_fifo_dequeue (as->tx_fifo, sizeof (*msg), (u8 *) msg);
   ASSERT (rv == sizeof (*msg));
 }
 
@@ -1069,6 +1139,14 @@ http_io_ts_after_read (http_ctx_t *hc, u8 clear_evt)
 }
 
 always_inline void
+http_io_ts_force_rx_evt (http_ctx_t *hc)
+{
+  session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
+  svm_fifo_clear_deq_ntf (ts->rx_fifo);
+  session_program_transport_io_evt (ts->handle, SESSION_IO_EVT_RX);
+}
+
+always_inline void
 http_io_ts_program_rx_evt (http_ctx_t *hc, u32 n_last_deq)
 {
   session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
@@ -1079,35 +1157,71 @@ http_io_ts_program_rx_evt (http_ctx_t *hc, u32 n_last_deq)
     }
 }
 
-always_inline void
-http_io_ts_write (http_ctx_t *hc, u8 *data, u32 len, transport_send_params_t *sp)
+always_inline int
+http_io_ts_provision_chunks (http_ctx_t *hc, u32 len)
+{
+  session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
+  return 0 != svm_fifo_provision_chunks (ts->tx_fifo, 0, 0, len);
+}
+
+always_inline u32
+http_io_ts_write (http_ctx_t *hc, u8 *data, u32 len, transport_send_params_t *sp, u8 allow_fail)
 {
   int n_written;
   session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
 
   n_written = svm_fifo_enqueue (ts->tx_fifo, len, data);
-  ASSERT (n_written == len);
+  if (!allow_fail)
+    ASSERT (n_written == len);
+  else
+    {
+      if (PREDICT_FALSE (n_written <= 0))
+	{
+	  if (n_written == SVM_FIFO_EGROW)
+	    http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
+	  else
+	    http_stats_ts_fifo_efull_inc (hc->c_thread_index);
+	  return 0;
+	}
+    }
+
   if (sp)
     {
       ASSERT (sp->max_burst_size >= len);
       sp->bytes_dequeued += len;
       sp->max_burst_size -= len;
     }
+
+  return (u32) n_written;
 }
 
 always_inline u32
 http_io_ts_write_segs (http_ctx_t *hc, const svm_fifo_seg_t segs[], u32 n_segs,
-		       transport_send_params_t *sp)
+		       transport_send_params_t *sp, u8 allow_fail)
 {
   int n_written;
   session_t *ts = session_get_from_handle (hc->hc_tc_session_handle);
   n_written = svm_fifo_enqueue_segments (ts->tx_fifo, segs, n_segs, 0);
-  ASSERT (n_written > 0);
+  if (!allow_fail)
+    ASSERT (n_written > 0);
+  else
+    {
+      if (PREDICT_FALSE (n_written <= 0))
+	{
+	  if (n_written == SVM_FIFO_EGROW)
+	    http_stats_ts_fifo_egrow_inc (hc->c_thread_index);
+	  else
+	    http_stats_ts_fifo_efull_inc (hc->c_thread_index);
+	  return 0;
+	}
+    }
+
   if (sp)
     {
       sp->bytes_dequeued += n_written;
       sp->max_burst_size -= n_written;
     }
+
   return (u32) n_written;
 }
 
@@ -1160,16 +1274,23 @@ http_conn_accept_request (http_ctx_t *hc, http_ctx_t *req, u8 is_stream)
     {
       as->flags |= SESSION_F_STREAM;
       asp = session_get_from_handle (hc->hc_pa_session_handle);
-      asl = listen_session_get_from_handle (asp->listener_handle);
+      asl = session_get_from_handle_if_valid (asp->listener_handle);
       /* we need listener handle for init */
       as->listener_handle = asp->listener_handle;
     }
   else
     {
       as->listener_handle = hc->hc_pa_session_handle;
-      asl = listen_session_get_from_handle (hc->hc_pa_session_handle);
+      asl = session_get_from_handle_if_valid (hc->hc_pa_session_handle);
       /* change hc_pa_session_handle to parent session */
       hc->hc_pa_session_handle = session_handle (as);
+    }
+  /* the listener can go away while the handshake runs */
+  if (PREDICT_FALSE (!asl || asl->session_state != SESSION_STATE_LISTENING))
+    {
+      req->c_s_index = SESSION_INVALID_INDEX;
+      session_free (as);
+      return SESSION_E_NOLISTEN;
     }
   as->session_type = asl->session_type;
 
@@ -1252,22 +1373,15 @@ http_conn_established (http_ctx_t *hc, http_ctx_t *req, u32 parent_app_api_ctx)
   return 0;
 }
 
-extern http_main_t http_main;
-
-static_always_inline http_worker_t *
-http_worker_get (clib_thread_index_t thread_index)
+static_always_inline http_ctrl_msg_t *
+http_conn_alloc_ctrl_msg (http_ctx_t *hc)
 {
-  return &http_main.wrk[thread_index];
+  http_worker_t *wrk = http_worker_get (hc->c_thread_index);
+  http_ctrl_msg_t *msg;
+  clib_llist_get (wrk->ctrl_msg_pool, msg);
+  clib_llist_add_tail (wrk->ctrl_msg_pool, sched_list, msg,
+		       clib_llist_elt (wrk->ctrl_msg_pool, hc->pending_ctrl_frames));
+  return msg;
 }
-
-#define _(name, str)                                                          \
-  static_always_inline void http_stats_##name##_inc (                         \
-    clib_thread_index_t thread_index)                                         \
-  {                                                                           \
-    http_worker_t *wrk = http_worker_get (thread_index);                      \
-    wrk->stats.name++;                                                        \
-  }
-foreach_http_wrk_stat
-#undef _
 
 #endif /* SRC_PLUGINS_HTTP_HTTP_PRIVATE_H_ */

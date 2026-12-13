@@ -4,6 +4,8 @@
  */
 
 #include <vnet/tcp/tcp_sack.h>
+#include <vnet/tcp/tcp_bt.h>
+#include <vnet/tcp/tcp_tlp.h>
 
 static void
 scoreboard_remove_hole (sack_scoreboard_t * sb, sack_scoreboard_hole_t * hole)
@@ -77,50 +79,58 @@ scoreboard_insert_hole (sack_scoreboard_t * sb, u32 prev_index,
   return hole;
 }
 
-always_inline void
-scoreboard_update_sacked (sack_scoreboard_t * sb, u32 start, u32 end,
-			  u8 has_rxt, u16 snd_mss)
+typedef enum
 {
-  if (!has_rxt)
+  TCP_SB_SACK_OOO,
+  TCP_SB_SACK_RXT,
+  TCP_SB_SACK_RXT_RESCUED,
+} tcp_sb_sack_mode_e;
+
+always_inline void
+scoreboard_update_sacked (sack_scoreboard_t *sb, tcp_ack_ctx_t *ac, u32 start, u32 end,
+			  tcp_sb_sack_mode_e mode, u16 snd_mss)
+{
+  /* A newly sacked segment below the sack frontier arrived out of order. Use it to grow the reorder
+   * estimate when its late arrival is unambiguous reordering. Segments below high_rxt (or after
+   * rescue has fired) are excluded because they're ambiguous */
+  if (seq_lt (start, sb->high_sacked) &&
+      (mode == TCP_SB_SACK_OOO || (mode == TCP_SB_SACK_RXT && seq_geq (start, sb->high_rxt))))
     {
-      /* Sequence was not retransmitted but it was sacked. Estimate reorder
-       * only if not in congestion recovery */
-      if (seq_lt (start, sb->high_sacked))
-	{
-	  u32 reord = (sb->high_sacked - start + snd_mss - 1) / snd_mss;
-	  reord = clib_min (reord, TCP_MAX_SACK_REORDER);
-	  sb->reorder = clib_max (sb->reorder, reord);
-	}
-      return;
+      u32 reord = (sb->high_sacked - start + snd_mss - 1) / snd_mss;
+      reord = clib_min (reord, TCP_MAX_SACK_REORDER);
+      sb->reorder = clib_max (sb->reorder, reord);
     }
+
+  if (mode == TCP_SB_SACK_OOO)
+    return;
 
   if (seq_geq (start, sb->high_rxt))
     return;
 
-  sb->rxt_sacked +=
-    seq_lt (end, sb->high_rxt) ? (end - start) : (sb->high_rxt - start);
+  ac->rxt_sacked += seq_lt (end, sb->high_rxt) ? (end - start) : (sb->high_rxt - start);
 }
 
-always_inline void
-scoreboard_update_bytes (sack_scoreboard_t * sb, u32 ack, u32 snd_mss)
+always_inline u32
+scoreboard_update_loss (sack_scoreboard_t *sb, u32 ack, u32 snd_mss, u8 clear_lost, u32 *last_lost)
 {
-  sack_scoreboard_hole_t *left, *right;
-  u32 sacked = 0, blks = 0, old_sacked;
+  sack_scoreboard_hole_t *hole, *left, *right;
+  u32 sacked = 0, blks = 0, newly_lost = 0;
 
-  old_sacked = sb->sacked_bytes;
+  if (clear_lost)
+    {
+      hole = scoreboard_first_hole (sb);
+      while (hole)
+	{
+	  hole->is_lost = 0;
+	  hole = scoreboard_next_hole (sb, hole);
+	}
+    }
 
-  sb->last_lost_bytes = 0;
   sb->lost_bytes = 0;
-  sb->sacked_bytes = 0;
 
   right = scoreboard_last_hole (sb);
   if (!right)
-    {
-      sb->sacked_bytes = sb->high_sacked - ack;
-      sb->last_sacked_bytes = sb->sacked_bytes
-	- (old_sacked - sb->last_bytes_delivered);
-      return;
-    }
+    return seq_gt (sb->high_sacked, ack) ? sb->high_sacked - ack : 0;
 
   if (seq_gt (sb->high_sacked, right->end))
     {
@@ -143,7 +153,7 @@ scoreboard_update_bytes (sack_scoreboard_t * sb, u32 ack, u32 snd_mss)
       left = scoreboard_prev_hole (sb, right);
       if (!left)
 	{
-	  ASSERT (right->start == ack || sb->is_reneging);
+	  ASSERT (right->start == ack || tcp_scoreboard_is_reneging (sb));
 	  sacked += right->start - ack;
 	  right = 0;
 	  break;
@@ -158,12 +168,13 @@ scoreboard_update_bytes (sack_scoreboard_t * sb, u32 ack, u32 snd_mss)
   while (right)
     {
       sb->lost_bytes += scoreboard_hole_bytes (right);
-      sb->last_lost_bytes += right->is_lost ? 0 : (right->end - right->start);
+      if (!right->is_lost)
+	newly_lost += right->end - right->start;
       right->is_lost = 1;
       left = scoreboard_prev_hole (sb, right);
       if (!left)
 	{
-	  ASSERT (right->start == ack || sb->is_reneging);
+	  ASSERT (right->start == ack || tcp_scoreboard_is_reneging (sb));
 	  sacked += right->start - ack;
 	  break;
 	}
@@ -171,8 +182,30 @@ scoreboard_update_bytes (sack_scoreboard_t * sb, u32 ack, u32 snd_mss)
       right = left;
     }
 
-  sb->sacked_bytes = sacked;
-  sb->last_sacked_bytes = sacked - (old_sacked - sb->last_bytes_delivered);
+  if (last_lost)
+    *last_lost = newly_lost;
+  return sacked;
+}
+
+always_inline void
+scoreboard_update_bytes (sack_scoreboard_t *sb, tcp_ack_ctx_t *ac, u32 ack, u32 snd_mss)
+{
+  u32 old_sacked = sb->sacked_bytes;
+
+  sb->sacked_bytes = scoreboard_update_loss (sb, ack, snd_mss, 0, &ac->last_lost);
+  ac->last_sacked_bytes = sb->sacked_bytes - (old_sacked - ac->last_bytes_delivered);
+}
+
+static void
+scoreboard_recompute_sack_loss (sack_scoreboard_t *sb, u32 ack, u32 snd_mss)
+{
+  u32 sacked;
+
+  /* Discard loss classification inherited from an rto and infer it again
+   * solely from the SACK scoreboard. Reclassification is not newly detected
+   * loss for the current ACK, so discard the delta. */
+  sacked = scoreboard_update_loss (sb, ack, snd_mss, 1, 0);
+  ASSERT (sacked == sb->sacked_bytes);
 }
 
 /**
@@ -240,8 +273,8 @@ scoreboard_next_rxt_hole (sack_scoreboard_t * sb,
   return hole;
 }
 
-void
-scoreboard_init_rxt (sack_scoreboard_t * sb, u32 snd_una)
+static void
+scoreboard_init_rxt (sack_scoreboard_t *sb, u32 snd_una)
 {
   sack_scoreboard_hole_t *hole;
   hole = scoreboard_first_hole (sb);
@@ -254,7 +287,7 @@ scoreboard_init_rxt (sack_scoreboard_t * sb, u32 snd_una)
   sb->rescue_rxt = snd_una - 1;
 }
 
-void
+static void
 scoreboard_rxt_mark_lost (sack_scoreboard_t *sb, u32 snd_una, u32 snd_nxt)
 {
   sack_scoreboard_hole_t *hole;
@@ -295,21 +328,21 @@ scoreboard_clear (sack_scoreboard_t * sb)
   ASSERT (sb->head == sb->tail && sb->head == TCP_INVALID_SACK_HOLE_INDEX);
   ASSERT (pool_elts (sb->holes) == 0);
   sb->sacked_bytes = 0;
-  sb->last_sacked_bytes = 0;
-  sb->last_bytes_delivered = 0;
   sb->lost_bytes = 0;
-  sb->last_lost_bytes = 0;
   sb->cur_rxt_hole = TCP_INVALID_SACK_HOLE_INDEX;
-  sb->is_reneging = 0;
-  sb->reorder = TCP_DUPACK_THRESHOLD;
+  tcp_scoreboard_set_reneging (sb, 0, 0);
+  /* reorder is a learned path property, not episode state, so it is NOT reset here */
 }
 
-void
-scoreboard_clear_reneging (sack_scoreboard_t * sb, u32 start, u32 end)
+static void
+scoreboard_clear_reneging (sack_scoreboard_t *sb, u32 start, u32 end)
 {
   sack_scoreboard_hole_t *last_hole;
 
   scoreboard_clear (sb);
+  /* Reneging retracts data the peer previously sacked: the reorder estimate
+   * that led here is suspect, so fall back to the dupack floor (as on rto). */
+  sb->reorder = TCP_DUPACK_THRESHOLD;
   last_hole = scoreboard_insert_hole (sb, TCP_INVALID_SACK_HOLE_INDEX,
 				      start, end);
   last_hole->is_lost = 1;
@@ -320,88 +353,414 @@ scoreboard_clear_reneging (sack_scoreboard_t * sb, u32 start, u32 end)
 
 /**
  * Test that scoreboard is sane after recovery
- *
- * Returns 1 if scoreboard is empty or if first hole beyond
- * snd_una.
  */
-u8
-tcp_scoreboard_is_sane_post_recovery (tcp_connection_t * tc)
+static u8
+tcp_scoreboard_is_sane_post_recovery (tcp_connection_t *tc)
 {
-  sack_scoreboard_hole_t *hole;
-  hole = scoreboard_first_hole (&tc->sack_sb);
-  return (!hole || (seq_geq (hole->start, tc->snd_una)
-		    && seq_lt (hole->end, tc->snd_nxt)));
+  sack_scoreboard_hole_t *hole = scoreboard_first_hole (&tc->sack_sb);
+
+  /* Empty scoreboard is always sane */
+  if (!hole)
+    return 1;
+
+  /* Hole must be within the outstanding send range. Loss detected above the
+   * recovery point is left behind as a fresh congestion event for the next
+   * recovery, but it can never fall outside [snd_una, snd_nxt]. */
+  if (seq_lt (hole->start, tc->snd_una) || seq_gt (hole->end, tc->snd_nxt))
+    return 0;
+
+  /* A hole may only reach snd_nxt if it is lost. A non-lost hole at snd_nxt
+   * has nothing sacked above it, so recovery exit would have cleared it;
+   * seeing one means is_lost/lost_bytes accounting drifted. */
+  if (hole->end == tc->snd_nxt && !hole->is_lost)
+    return 0;
+
+  return 1;
 }
 
 void
-tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
+tcp_sack_init_rxt (tcp_connection_t *tc, u32 snd_una)
+{
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    tcp_bt_init_rxt (tc, snd_una);
+  else
+    scoreboard_init_rxt (&tc->sack_sb, snd_una);
+}
+
+static u32
+scoreboard_rxt_head_bytes (sack_scoreboard_t *sb, u32 snd_una, u32 max_bytes)
+{
+  sack_scoreboard_hole_t *hole;
+
+  /* Only a hole that ends below high_sacked ends where sacked data begins. A
+   * tail hole ends at snd_nxt as of the last ack. */
+  hole = scoreboard_first_hole (sb);
+  if (!hole || seq_gt (hole->start, snd_una) || seq_leq (hole->end, snd_una) ||
+      !seq_lt (hole->end, sb->high_sacked))
+    return max_bytes;
+  return clib_min (max_bytes, hole->end - snd_una);
+}
+
+u32
+tcp_sack_rxt_head_bytes (tcp_connection_t *tc, u32 max_bytes)
+{
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    return tcp_bt_rxt_head_bytes (tc, max_bytes);
+  return scoreboard_rxt_head_bytes (&tc->sack_sb, tc->snd_una, max_bytes);
+}
+
+void
+tcp_sack_recompute_loss (tcp_connection_t *tc)
+{
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    tcp_bt_recompute_sack_loss (tc);
+  else
+    scoreboard_recompute_sack_loss (&tc->sack_sb, tc->snd_una, tc->snd_mss);
+}
+
+void
+tcp_sack_rxt_mark_lost (tcp_connection_t *tc)
+{
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    tcp_bt_rxt_mark_lost (tc);
+  else
+    scoreboard_rxt_mark_lost (&tc->sack_sb, tc->snd_una, tc->snd_nxt);
+}
+
+u8
+tcp_sack_handle_reneging (tcp_connection_t *tc)
+{
+  sack_scoreboard_t *sb = &tc->sack_sb;
+  sack_scoreboard_hole_t *hole;
+
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    return tcp_bt_handle_sack_reneging (tc, 1 /* restore_tx_order */);
+
+  hole = scoreboard_first_hole (sb);
+  if (!tcp_scoreboard_is_reneging (sb) && (!hole || hole->start == tc->snd_una))
+    return 0;
+
+  scoreboard_clear_reneging (sb, tc->snd_una, tc->snd_nxt);
+  return 1;
+}
+
+u8
+tcp_sack_is_sane_post_recovery (tcp_connection_t *tc)
+{
+  return (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER) ? tcp_bt_is_sane_post_recovery (tc) :
+						    tcp_scoreboard_is_sane_post_recovery (tc);
+}
+
+void
+tcp_dsack_recovery_clear (tcp_connection_t *tc)
+{
+  tcp_dsack_undo_t *undo = &tc->dsack_undo;
+
+  /* Preserve bounds while an early undo's data remains outstanding, even if
+   * the undo state is cleared again before then. */
+  if (!seq_lt (tc->snd_una, undo->end))
+    undo->start = undo->end = 0;
+  undo->pending_bytes = 0;
+  tc->sack_sb.flags &=
+    TCP_SCOREBOARD_F_RENEGING | TCP_DSACK_UNDO_DISABLED | TCP_DSACK_RXT_UNCHARGED;
+}
+
+/* Expire snapshots before sequence-number comparisons become ambiguous. */
+static void
+tcp_dsack_expire (tcp_connection_t *tc)
+{
+  tcp_dsack_undo_t *undo = &tc->dsack_undo;
+
+  if (tc->bytes_out - undo->snapshot_bytes_out >= TCP_SEQ_HALF_SPACE)
+    {
+      tcp_dsack_recovery_clear (tc);
+      undo->start = undo->end = 0;
+      /* Expiry lasts until a fresh congestion snapshot is taken. */
+      if (tcp_in_cong_recovery (tc))
+	tc->sack_sb.flags |= TCP_DSACK_INELIGIBLE | TCP_DSACK_UNDO_ACTIVE;
+    }
+}
+
+void
+tcp_dsack_recovery_init (tcp_connection_t *tc)
+{
+  tcp_dsack_undo_t *undo = &tc->dsack_undo;
+  u32 end = tc->snd_una;
+  u8 unfinished;
+
+  tcp_dsack_expire (tc);
+  unfinished = seq_lt (undo->start, undo->end) && seq_lt (tc->snd_una, undo->end);
+  /* Keep the end of older copies still outstanding, so that later snapshots
+   * also see them until they are ACKed. */
+  if (unfinished)
+    end = undo->end;
+  tcp_dsack_recovery_clear (tc);
+  if (!tcp_opts_sack_permitted (&tc->rcv_opts) || (tc->sack_sb.flags & TCP_DSACK_UNDO_DISABLED))
+    return;
+
+  undo->start = tc->snd_una;
+  undo->end = end;
+  undo->snapshot_bytes_out = tc->bytes_out - (tc->snd_nxt - tc->snd_una);
+  tc->sack_sb.flags |= TCP_DSACK_UNDO_ACTIVE;
+  /* Overlapping snapshots cannot attribute late duplicate feedback. */
+  if (unfinished || tcp_scoreboard_is_reneging (&tc->sack_sb))
+    tc->sack_sb.flags |= TCP_DSACK_INELIGIBLE;
+  /* Copies sent in recovery are charged already, and outstanding ones make
+   * this snapshot ineligible. Only copies sent outside recovery need a walk. */
+  if ((tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER) && (tc->sack_sb.flags & TCP_DSACK_RXT_UNCHARGED))
+    tcp_bt_dsack_recovery_init (tc);
+  tc->sack_sb.flags &= ~TCP_DSACK_RXT_UNCHARGED;
+}
+
+void
+tcp_track_rxt (tcp_connection_t *tc, u32 start, u32 end)
+{
+  tcp_dsack_undo_t *undo;
+  u32 bytes = end - start;
+
+  ASSERT (seq_lt (start, end));
+
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
+    tcp_bt_track_rxt (tc, start, end);
+  /* All retransmissions add to the report budget, regardless of undo eligibility. */
+  undo = &tc->dsack_undo;
+  undo->lifetime_unreported += clib_min (bytes, (u32) ~0 - undo->lifetime_unreported);
+  if (!tcp_opts_sack_permitted (&tc->rcv_opts) || (tc->sack_sb.flags & TCP_DSACK_UNDO_DISABLED))
+    return;
+  /* The next snapshot charges copies sent outside recovery */
+  if (!tcp_in_cong_recovery (tc))
+    {
+      tc->sack_sb.flags |= TCP_DSACK_RXT_UNCHARGED;
+      return;
+    }
+  /* Entering recovery takes the snapshot */
+  ASSERT (tc->sack_sb.flags & TCP_DSACK_UNDO_ACTIVE);
+  if (PREDICT_FALSE (!(tc->sack_sb.flags & TCP_DSACK_UNDO_ACTIVE)))
+    return;
+
+  /* Retain bounds even when the byte budget overflows. */
+  undo->end = seq_max (undo->end, end);
+  tc->sack_sb.flags |= TCP_DSACK_RXT_SEEN;
+  if (undo->end - undo->start >= TCP_SEQ_HALF_SPACE)
+    tc->sack_sb.flags |= TCP_DSACK_INELIGIBLE;
+  if (bytes > (u32) ~0 - undo->pending_bytes)
+    {
+      tc->sack_sb.flags |= TCP_DSACK_INELIGIBLE;
+      return;
+    }
+  undo->pending_bytes += bytes;
+}
+
+static_always_inline u8
+tcp_sack_detect_dsack (tcp_connection_t *tc, u32 ack, sack_block_t *dsack)
+{
+  sack_block_t *first, *sacks = tc->rcv_opts.sacks;
+
+  ASSERT (vec_len (sacks));
+  first = sacks;
+
+  /* RFC 2883: compare against the ACK in this packet, never snd_una. */
+  if (PREDICT_TRUE (seq_gt (first->start, ack)))
+    {
+      /* RFC 2883: second block identifies the larger received range containing the first */
+      if (PREDICT_TRUE (vec_len (sacks) < 2 || seq_lt (sacks[1].end, first->end) ||
+			seq_gt (sacks[1].start, first->start)))
+	return 0;
+    }
+  else if (seq_gt (first->end, ack))
+    return 0;
+
+  if (PREDICT_FALSE (!seq_lt (first->start, first->end)))
+    return 0;
+
+  *dsack = *first;
+  return 1;
+}
+
+static u8
+tcp_sack_extract_dsack_slow (tcp_connection_t *tc, u32 ack, sack_block_t *dsack)
+{
+  /* Ignore ranges that alias unsent sequence space, cross the cumulative ACK, or are larger than
+   * any receive window advertised by the peer. */
+  u32 snd_una = seq_max (ack, tc->snd_una);
+  if (PREDICT_FALSE (seq_gt (dsack->end, tc->snd_nxt) || seq_geq (dsack->start, tc->snd_nxt) ||
+		     (seq_leq (dsack->start, snd_una) && seq_gt (dsack->end, snd_una)) ||
+		     dsack->end - dsack->start > tc->snd_wnd_max))
+    return 0;
+
+  vec_del1 (tc->rcv_opts.sacks, 0);
+  tc->rcv_opts.n_sack_blocks -= tc->rcv_opts.n_sack_blocks != 0;
+  return 1;
+}
+
+static_always_inline u8
+tcp_sack_extract_dsack (tcp_connection_t *tc, u32 ack, sack_block_t *dsack)
+{
+  ASSERT (tcp_opts_sack (&tc->rcv_opts) && vec_len (tc->rcv_opts.sacks));
+
+  if (PREDICT_TRUE (!tcp_sack_detect_dsack (tc, ack, dsack)))
+    return 0;
+
+  return tcp_sack_extract_dsack_slow (tc, ack, dsack);
+}
+
+static void
+tcp_dsack_update (tcp_connection_t *tc, const sack_block_t *dsack, tcp_ack_ctx_t *ac)
+{
+  tcp_dsack_undo_t *undo;
+  u32 start = dsack->start, end = dsack->end, credit = end - start, acked, rxt_bytes;
+
+  undo = &tc->dsack_undo;
+  if (tcp_tlp_dsack_matches (tc, dsack))
+    {
+      /* The probe's copy was added to the budget when it was sent */
+      undo->lifetime_unreported -= clib_min (credit, undo->lifetime_unreported);
+      ac->ack_flags |= TCP_ACK_F_TLP_DSACK;
+      return;
+    }
+
+  /* Reports consume the lifetime budget even without undo credit.
+   * Reject excess feedback and drain the budget. */
+  if (credit > undo->lifetime_unreported)
+    {
+      undo->lifetime_unreported = 0;
+      return;
+    }
+  undo->lifetime_unreported -= credit;
+  ac->ack_flags |= TCP_ACK_F_DSACK_VALID;
+
+  if (tc->sack_sb.flags & (TCP_DSACK_UNDO_DISABLED | TCP_DSACK_INELIGIBLE))
+    return;
+  tcp_dsack_expire (tc);
+  if (!tcp_dsack_has_undo (tc))
+    return;
+  start = seq_max (start, undo->start);
+  end = seq_min (end, undo->end);
+  if (!seq_lt (start, end))
+    return;
+  /* Bytes the byte tracker still tracks earn credit only if they were
+   * retransmitted. Others, ACKed or, on the scoreboard, cumulatively ACKed by
+   * this ack, use aggregate evidence. The scoreboard cannot tell bytes still
+   * unacked from network duplicates, so they earn no credit. */
+  acked = tc->snd_una;
+  if (!(tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    acked += ac->bytes_acked;
+  credit = seq_lt (start, acked) ? seq_min (end, acked) - start : 0;
+  start = seq_max (start, acked);
+  if (seq_lt (start, end) && (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    {
+      if (!tcp_bt_dsack_matches (tc, start, end, &rxt_bytes))
+	return;
+      credit += rxt_bytes;
+    }
+  if (!credit)
+    return;
+  undo->pending_bytes -= clib_min (credit, undo->pending_bytes);
+  if (!undo->pending_bytes)
+    ac->ack_flags |= TCP_ACK_F_DSACK_SPURIOUS;
+}
+
+void
+tcp_rcv_dsack (tcp_connection_t *tc, u32 ack, tcp_ack_ctx_t *ac)
+{
+  sack_block_t dsack;
+
+  if (tcp_opts_sack (&tc->rcv_opts) && vec_len (tc->rcv_opts.sacks) &&
+      tcp_sack_extract_dsack (tc, ack, &dsack))
+    {
+      ac->ack_flags |= TCP_ACK_F_DSACK;
+      tcp_dsack_update (tc, &dsack, ac);
+    }
+}
+
+static_always_inline sack_scoreboard_hole_t *
+scoreboard_update_cumulative_ack (tcp_connection_t *tc, u32 ack, tcp_sb_sack_mode_e mode,
+				  tcp_ack_ctx_t *ac)
 {
   sack_scoreboard_hole_t *hole, *next_hole;
   sack_scoreboard_t *sb = &tc->sack_sb;
-  sack_block_t *blk, *rcv_sacks;
-  u32 blk_index = 0, i, j, high_sacked;
-  u8 has_rxt;
+  u32 sacked;
 
-  sb->last_sacked_bytes = 0;
-  sb->last_bytes_delivered = 0;
-  sb->rxt_sacked = 0;
+  hole = scoreboard_first_hole (sb);
 
-  if (!tcp_opts_sack (&tc->rcv_opts) && !sb->sacked_bytes
-      && sb->head == TCP_INVALID_SACK_HOLE_INDEX)
-    return;
-
-  has_rxt = tcp_in_cong_recovery (tc);
-
-  /* Remove invalid blocks */
-  blk = tc->rcv_opts.sacks;
-  while (blk < vec_end (tc->rcv_opts.sacks))
+  if (PREDICT_FALSE (tcp_scoreboard_is_reneging (sb)))
     {
-      if (seq_lt (blk->start, blk->end)
-	  && seq_gt (blk->start, tc->snd_una)
-	  && seq_gt (blk->start, ack)
-	  && seq_lt (blk->start, tc->snd_nxt)
-	  && seq_leq (blk->end, tc->snd_nxt))
+      ac->last_bytes_delivered += clib_min (hole->start - tc->snd_una, ack - tc->snd_una);
+      tcp_scoreboard_set_reneging (sb, seq_lt (ack, hole->start), ac);
+    }
+
+  if (seq_leq (ack, tc->snd_una))
+    return hole;
+
+  while (hole && seq_lt (hole->start, ack))
+    {
+      if (seq_gt (hole->end, ack))
 	{
-	  blk++;
-	  continue;
+	  scoreboard_update_sacked (sb, ac, hole->start, ack, mode, tc->snd_mss);
+	  hole->start = ack;
+	  break;
 	}
-      vec_del1 (tc->rcv_opts.sacks, blk - tc->rcv_opts.sacks);
+
+      next_hole = scoreboard_next_hole (sb, hole);
+
+      /* Account bytes already delivered by SACK between this hole and the
+	 next one, or between the last hole and the SACK frontier. */
+      sacked = next_hole ? next_hole->start : seq_max (sb->high_sacked, hole->end);
+      if (PREDICT_FALSE (seq_lt (ack, sacked)))
+	{
+	  ac->last_bytes_delivered += ack - hole->end;
+	  tcp_scoreboard_set_reneging (sb, 1, ac);
+	}
+      else
+	{
+	  ac->last_bytes_delivered += sacked - hole->end;
+	  tcp_scoreboard_set_reneging (sb, 0, ac);
+	}
+
+      scoreboard_update_sacked (sb, ac, hole->start, hole->end, mode, tc->snd_mss);
+      scoreboard_remove_hole (sb, hole);
+      hole = next_hole;
     }
 
-  /* Add block for cumulative ack */
-  if (seq_gt (ack, tc->snd_una))
-    {
-      vec_add2 (tc->rcv_opts.sacks, blk, 1);
-      blk->start = tc->snd_una;
-      blk->end = ack;
-    }
+  return hole;
+}
 
-  if (vec_len (tc->rcv_opts.sacks) == 0)
-    return;
+static void
+tcp_scoreboard_loss_on_ack (tcp_connection_t *tc, u32 ack, tcp_ack_ctx_t *ac)
+{
+  sack_scoreboard_t *sb = &tc->sack_sb;
 
-  tcp_scoreboard_trace_add (tc, ack);
+  scoreboard_update_bytes (sb, ac, ack, tc->snd_mss);
 
-  high_sacked = (sb->sacked_bytes || sb->is_reneging) ? sb->high_sacked : tc->snd_una;
+  ASSERT (ac->last_sacked_bytes <= sb->sacked_bytes || tcp_in_recovery (tc));
+  ASSERT (sb->sacked_bytes == 0 || tcp_in_recovery (tc) ||
+	  sb->sacked_bytes <= tc->snd_nxt - seq_max (tc->snd_una, ack));
+  ASSERT (ac->last_sacked_bytes + sb->lost_bytes <= tc->snd_nxt - seq_max (tc->snd_una, ack) ||
+	  tcp_in_recovery (tc));
+  ASSERT (sb->head == TCP_INVALID_SACK_HOLE_INDEX || tcp_in_recovery (tc) ||
+	  tcp_scoreboard_is_reneging (sb) || sb->holes[sb->head].start == ack);
+  ASSERT (ac->last_lost <= sb->lost_bytes);
+  ASSERT ((ack - tc->snd_una) + ac->last_sacked_bytes - ac->last_bytes_delivered >= ac->rxt_sacked);
+  ASSERT ((ack - tc->snd_una) >= ac->last_bytes_delivered || (tc->flags & TCP_CONN_FINSNT));
 
-  /* Make sure blocks are ordered */
-  rcv_sacks = tc->rcv_opts.sacks;
-  for (i = 0; i < vec_len (rcv_sacks); i++)
-    {
-      for (j = i + 1; j < vec_len (rcv_sacks); j++)
-	if (seq_lt (rcv_sacks[j].start, rcv_sacks[i].start))
-	  {
-	    sack_block_t tmp = rcv_sacks[i];
-	    rcv_sacks[i] = rcv_sacks[j];
-	    rcv_sacks[j] = tmp;
-	  }
-      /* Last block's end is not guaranteed to be highest */
-      high_sacked = seq_max (high_sacked, rcv_sacks[i].end);
-    }
+  TCP_EVT (TCP_EVT_CC_SCOREBOARD, tc, ac);
+}
+
+static __clib_noinline void
+tcp_scoreboard_apply_sacks (tcp_connection_t *tc, u32 ack, u32 high_sacked, tcp_ack_ctx_t *ac)
+{
+  sack_scoreboard_hole_t *hole, *next_hole;
+  sack_scoreboard_t *sb = &tc->sack_sb;
+  sack_block_t *blk, *rcv_sacks = tc->rcv_opts.sacks;
+  tcp_sb_sack_mode_e mode = !tcp_in_cong_recovery (tc)		  ? TCP_SB_SACK_OOO :
+			    seq_geq (sb->rescue_rxt, tc->snd_una) ? TCP_SB_SACK_RXT_RESCUED :
+								    TCP_SB_SACK_RXT;
+  u32 blk_index = 0;
 
   if (sb->head == TCP_INVALID_SACK_HOLE_INDEX)
     {
       /* Handle reneging as a special case */
-      if (PREDICT_FALSE (sb->is_reneging))
+      if (PREDICT_FALSE (tcp_scoreboard_is_reneging (sb)))
 	{
 	  /* No holes, only sacked bytes */
 	  if (seq_leq (tc->snd_nxt, sb->high_sacked))
@@ -411,9 +770,9 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
 		return;
 
 	      /* Update sacked bytes delivered and return */
-	      sb->last_bytes_delivered = ack - tc->snd_una;
-	      sb->sacked_bytes -= sb->last_bytes_delivered;
-	      sb->is_reneging = seq_lt (ack, sb->high_sacked);
+	      ac->last_bytes_delivered = ack - tc->snd_una;
+	      sb->sacked_bytes -= ac->last_bytes_delivered;
+	      tcp_scoreboard_set_reneging (sb, seq_lt (ack, sb->high_sacked), ac);
 	      return;
 	    }
 
@@ -452,15 +811,8 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
 	}
     }
 
-  /* Walk the holes with the SACK blocks */
-  hole = pool_elt_at_index (sb->holes, sb->head);
-
-  if (PREDICT_FALSE (sb->is_reneging))
-    {
-      sb->last_bytes_delivered += clib_min (hole->start - tc->snd_una,
-					    ack - tc->snd_una);
-      sb->is_reneging = seq_lt (ack, hole->start);
-    }
+  /* Advance the cumulative ACK and continue with the first surviving hole. */
+  hole = scoreboard_update_cumulative_ack (tc, ack, mode, ac);
 
   while (hole && blk_index < vec_len (rcv_sacks))
     {
@@ -471,25 +823,7 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
 	  if (seq_geq (blk->end, hole->end))
 	    {
 	      next_hole = scoreboard_next_hole (sb, hole);
-
-	      /* If covered by ack, compute delivered bytes */
-	      if (blk->end == ack)
-		{
-		  u32 sacked = next_hole ? next_hole->start :
-		    seq_max (sb->high_sacked, hole->end);
-		  if (PREDICT_FALSE (seq_lt (ack, sacked)))
-		    {
-		      sb->last_bytes_delivered += ack - hole->end;
-		      sb->is_reneging = 1;
-		    }
-		  else
-		    {
-		      sb->last_bytes_delivered += sacked - hole->end;
-		      sb->is_reneging = 0;
-		    }
-		}
-	      scoreboard_update_sacked (sb, hole->start, hole->end,
-					has_rxt, tc->snd_mss);
+	      scoreboard_update_sacked (sb, ac, hole->start, hole->end, mode, tc->snd_mss);
 	      scoreboard_remove_hole (sb, hole);
 	      hole = next_hole;
 	    }
@@ -498,8 +832,7 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
 	    {
 	      if (seq_gt (blk->end, hole->start))
 		{
-		  scoreboard_update_sacked (sb, hole->start, blk->end,
-					    has_rxt, tc->snd_mss);
+		  scoreboard_update_sacked (sb, ac, hole->start, blk->end, mode, tc->snd_mss);
 		  hole->start = blk->end;
 		}
 	      blk_index++;
@@ -511,23 +844,20 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
 	  if (seq_lt (blk->end, hole->end))
 	    {
 	      u32 hole_index = scoreboard_hole_index (sb, hole);
-	      next_hole = scoreboard_insert_hole (sb, hole_index, blk->end,
-						  hole->end);
+	      next_hole = scoreboard_insert_hole (sb, hole_index, blk->end, hole->end);
 	      /* Pool might've moved */
 	      hole = scoreboard_get_hole (sb, hole_index);
 	      hole->end = blk->start;
 	      next_hole->is_lost = hole->is_lost;
 
-	      scoreboard_update_sacked (sb, blk->start, blk->end,
-					has_rxt, tc->snd_mss);
+	      scoreboard_update_sacked (sb, ac, blk->start, blk->end, mode, tc->snd_mss);
 
 	      blk_index++;
 	      ASSERT (hole->next == scoreboard_hole_index (sb, next_hole));
 	    }
 	  else if (seq_lt (blk->start, hole->end))
 	    {
-	      scoreboard_update_sacked (sb, blk->start, hole->end,
-					has_rxt, tc->snd_mss);
+	      scoreboard_update_sacked (sb, ac, blk->start, hole->end, mode, tc->snd_mss);
 	      hole->end = blk->start;
 	    }
 	  hole = scoreboard_next_hole (sb, hole);
@@ -535,22 +865,105 @@ tcp_rcv_sacks (tcp_connection_t * tc, u32 ack)
     }
 
   sb->high_sacked = high_sacked;
-  scoreboard_update_bytes (sb, ack, tc->snd_mss);
+  tcp_scoreboard_loss_on_ack (tc, ack, ac);
+}
 
-  ASSERT (sb->last_sacked_bytes <= sb->sacked_bytes || tcp_in_recovery (tc));
-  ASSERT (sb->sacked_bytes == 0 || tcp_in_recovery (tc)
-	  || sb->sacked_bytes <= tc->snd_nxt - seq_max (tc->snd_una, ack));
-  ASSERT (sb->last_sacked_bytes + sb->lost_bytes <= tc->snd_nxt
-	  - seq_max (tc->snd_una, ack) || tcp_in_recovery (tc));
-  ASSERT (sb->head == TCP_INVALID_SACK_HOLE_INDEX || tcp_in_recovery (tc)
-	  || sb->is_reneging || sb->holes[sb->head].start == ack);
-  ASSERT (sb->last_lost_bytes <= sb->lost_bytes);
-  ASSERT ((ack - tc->snd_una) + sb->last_sacked_bytes
-	  - sb->last_bytes_delivered >= sb->rxt_sacked);
-  ASSERT ((ack - tc->snd_una) >= tc->sack_sb.last_bytes_delivered
-	  || (tc->flags & TCP_CONN_FINSNT));
+static_always_inline void
+tcp_scoreboard_apply_ack (tcp_connection_t *tc, u32 ack, u32 high_sacked, tcp_ack_ctx_t *ac)
+{
+  sack_scoreboard_t *sb = &tc->sack_sb;
 
-  TCP_EVT (TCP_EVT_CC_SCOREBOARD, tc);
+  if ((ac->ack_flags & TCP_ACK_F_SACK) || sb->sacked_bytes ||
+      sb->head != TCP_INVALID_SACK_HOLE_INDEX)
+    tcp_scoreboard_apply_sacks (tc, ack, high_sacked, ac);
+
+  ac->acked_and_sacked = ac->bytes_acked + ac->last_sacked_bytes - ac->last_bytes_delivered;
+}
+
+static void
+tcp_sack_normalize (tcp_connection_t *tc, u32 packet_ack, sack_block_t *dsack, u32 *high_sacked,
+		    tcp_ack_ctx_t *ac)
+{
+  sack_block_t *blk, *rcv_sacks;
+  u32 ack = seq_max (packet_ack, tc->snd_una);
+  u32 i, j;
+
+  if (vec_len (tc->rcv_opts.sacks))
+    {
+      if (tcp_sack_extract_dsack (tc, packet_ack, dsack))
+	ac->ack_flags |= TCP_ACK_F_DSACK;
+    }
+
+  /* Remove invalid blocks */
+  blk = tc->rcv_opts.sacks;
+  while (blk < vec_end (tc->rcv_opts.sacks))
+    {
+      if (seq_lt (blk->start, blk->end) && seq_gt (blk->start, tc->snd_una) &&
+	  seq_gt (blk->start, ack) && seq_lt (blk->start, tc->snd_nxt) &&
+	  seq_leq (blk->end, tc->snd_nxt))
+	{
+	  blk++;
+	  continue;
+	}
+      vec_del1 (tc->rcv_opts.sacks, blk - tc->rcv_opts.sacks);
+    }
+
+  if (!vec_len (tc->rcv_opts.sacks))
+    return;
+
+  ac->ack_flags |= TCP_ACK_F_SACK;
+
+  /* Make sure blocks are ordered */
+  rcv_sacks = tc->rcv_opts.sacks;
+  for (i = 0; i < vec_len (rcv_sacks); i++)
+    {
+      for (j = i + 1; j < vec_len (rcv_sacks); j++)
+	if (seq_lt (rcv_sacks[j].start, rcv_sacks[i].start))
+	  {
+	    sack_block_t tmp = rcv_sacks[i];
+	    rcv_sacks[i] = rcv_sacks[j];
+	    rcv_sacks[j] = tmp;
+	  }
+      /* Last block's end is not guaranteed to be highest */
+      *high_sacked = seq_max (*high_sacked, rcv_sacks[i].end);
+    }
+}
+
+void
+tcp_ack_handle_full_feedback (tcp_connection_t *tc, u32 packet_ack, u32 ack, tcp_ack_ctx_t *ac)
+{
+  sack_scoreboard_t *sb = &tc->sack_sb;
+  sack_block_t dsack;
+  u32 high_sacked;
+  u8 had_sacked_bytes = sb->sacked_bytes != 0;
+
+  high_sacked = seq_max (
+    ack, (had_sacked_bytes || tcp_scoreboard_is_reneging (sb)) ? sb->high_sacked : tc->snd_una);
+  if (tcp_opts_sack (&tc->rcv_opts))
+    {
+      tcp_sack_normalize (tc, packet_ack, &dsack, &high_sacked, ac);
+      if (ac->ack_flags & TCP_ACK_F_DSACK)
+	{
+	  /* Backend application revokes provisional results on reneging. */
+	  tcp_dsack_update (tc, &dsack, ac);
+	}
+    }
+
+  if (!(ac->bytes_acked | (ac->ack_flags & TCP_ACK_F_SACK)))
+    {
+      /* Only BT-backed RACK consumes D-SACK-only loss feedback. Avoid
+       * replaying an unchanged legacy scoreboard for this case. */
+      if ((ac->ack_flags & TCP_ACK_F_DSACK) &&
+	  PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+	tcp_bt_apply_ack (tc, ack, high_sacked, ac);
+      return;
+    }
+
+  tcp_sack_trace (tc, ack);
+  if (PREDICT_FALSE (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER))
+    tcp_bt_apply_ack (tc, ack, high_sacked, ac);
+  else
+    tcp_scoreboard_apply_ack (tc, ack, high_sacked, ac);
 }
 
 static u8

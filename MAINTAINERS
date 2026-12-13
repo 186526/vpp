@@ -98,6 +98,17 @@ I:	classify
 M:	Dave Barach <vpp@barachs.net>
 F:	src/vnet/classify
 
+VNET Policer
+I:	policer
+M:	Neale Ranns <neale@graphiant.com>
+F:	src/vnet/policer/
+
+VNET Traffic Management
+I:	tm
+M:	Venkata Ravichandra Mynidi <vmynidi@marvell.com>
+M:	Alok Mishra <almishra@marvell.com>
+F:	src/vnet/tm/
+
 VNET New Device Drivers Infra
 I:	dev
 M:	Damjan Marion <damarion@cisco.com>
@@ -234,6 +245,13 @@ M:      Mohsin Kazmi <mohsin.kazmi14@gmail.com>
 F:      src/plugins/sfdp_services
 F:      src/plugins/sfdp_services/snort
 
+Plugin StateFul Data Plane Services Samples
+I:      sfdp_services_sample
+M:      Mohammed Hawari <mohammed@hawari.fr>
+M:      Hadi Rayan Al-Sandid <halsandi@cisco.com>
+M:      Guillaume Solignac <gsoligna@cisco.com>
+F:      src/plugins/sfdp_services_sample
+
 Plugin - Policer
 I:	policer
 M:	Neale Ranns <neale@graphiant.com>
@@ -325,11 +343,11 @@ I:	vxlan-gpe
 M:	Hongjun Ni <hongjun.ni@intel.com>
 F:	src/vnet/vxlan-gpe/
 
-VNET IPIP
+Plugin - IPIP
 I:	ipip
-Y:	src/vnet/ipip/FEATURE.yaml
+Y:	src/plugins/ipip/FEATURE.yaml
 M:	Ole Troan <otroan@employees.org>
-F:	src/vnet/ipip/
+F:	src/plugins/ipip/
 
 VNET tunnel
 I:	tunnel
@@ -737,6 +755,13 @@ M:	Aloys Augustin <aloaugus@cisco.com>
 M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
 F:	src/plugins/hs_apps/
 
+Plugin - VPP Perf
+I:	vperf
+M:	Florin Coras <fcoras@cisco.com>
+M:	Matus Fabian <matfabia@cisco.com>
+M:	Dave Wallace <dwallacelf@gmail.com>
+F:	src/plugins/vperf/
+
 Python binding for the VPP API
 I:	papi
 M:	Ole Troan <otroan@employees.org>
@@ -860,6 +885,7 @@ F:	src/plugins/hsi/
 Plugin - HTTP
 I:	http
 M:	Florin Coras <fcoras@cisco.com>
+M:	Matus Fabian <matfabia@cisco.com>
 F:	src/plugins/http
 
 Plugin - UDP Echo
@@ -886,6 +912,11 @@ Plugin - Trace node
 I:	tracenode
 M:	Maxime Peim <mpeim@cisco.com>
 F:	src/plugins/tracenode
+
+Plugin - Trace path
+I:	tracepath
+M:	Hadi Rayan Al-Sandid <halsandi@cisco.com>
+F:	src/plugins/tracepath
 
 Plugin - Packet Vector Tunnel Interface
 I:	pvti

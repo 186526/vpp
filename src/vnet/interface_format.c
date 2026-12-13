@@ -92,10 +92,14 @@ format_vnet_hw_interface_link_speed (u8 * s, va_list * args)
     return format (s, "unknown");
 
   if (link_speed >= 1000000)
-    return format (s, "%f Gbps", (f64) link_speed / 1000000);
+    {
+      if (link_speed % 1000000 == 0)
+	return format (s, "%u Gbps", link_speed / 1000000);
+      return format (s, "%u.%u Gbps", link_speed / 1000000, link_speed % 1000000 / 100000);
+    }
 
   if (link_speed >= 1000)
-    return format (s, "%f Mbps", (f64) link_speed / 1000);
+    return format (s, "%u Mbps", link_speed / 1000);
 
   return format (s, "%u Kbps", link_speed);
 }
@@ -240,7 +244,7 @@ format_vnet_sw_interface_name (u8 * s, va_list * args)
   s = format (s, "%v", hi_sup->name);
 
   if (si->type != VNET_SW_INTERFACE_TYPE_HARDWARE)
-    s = format (s, ".%d", si->sub.id);
+    s = format (s, ".%u", si->sub.id);
 
   return s;
 }
@@ -276,9 +280,8 @@ format_vnet_hw_if_index_name (u8 * s, va_list * args)
   return format (s, "%v", hi->name);
 }
 
-u8 *
-format_vnet_sw_interface_cntrs (u8 * s, vnet_interface_main_t * im,
-				vnet_sw_interface_t * si, int json)
+__clib_export u8 *
+format_vnet_sw_interface_cntrs (u8 *s, vnet_interface_main_t *im, vnet_sw_interface_t *si, int json)
 {
   u32 indent, n_printed;
   int j, n_counters;

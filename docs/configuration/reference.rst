@@ -506,6 +506,18 @@ and has to be in the range of priorities supported for a particular policy
 
    scheduler-priority 50
 
+barrier-timeout seconds
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Set the maximum time VPP waits for worker threads to enter or leave a worker
+barrier before reporting a deadlock. The release-build default is 1 second.
+Increasing it can tolerate temporary CPU scheduling stalls, but also delays
+the detection of a genuine worker deadlock.
+
+.. code-block:: console
+
+   barrier-timeout 5
+
 The buffers Section
 -------------------
 
@@ -515,6 +527,7 @@ The buffers Section
       buffers-per-numa 128000
       default data-size 2048
       page-size default-hugepage
+      layout packed
       numa 1 {
          buffers 64000
       }
@@ -552,6 +565,19 @@ Set the page size for buffer allocation
    page-size 1G
    page-size default
    page-size default-hugepage
+
+layout natural|packed
+^^^^^^^^^^^^^^^^^^^^^
+
+Select how buffers are laid out in the memory map. ``natural`` keeps buffers
+naturally aligned using a single stride across the map. ``packed`` restarts
+the stride at each page boundary to use small pages efficiently. The default
+is platform-dependent.
+
+.. code-block:: console
+
+   layout natural
+   layout packed
 
 numa <numa index> { .. }
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -830,7 +856,9 @@ Defaults to none
 update-interval <f64-seconds>
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Sets the segment scrape / update interval
+Sets the stats collector update interval in seconds. The default is 10 seconds.
+The interval must be finite and between 0.00001 and 42949.67295 seconds,
+inclusive. VPP rejects startup if the effective interval is outside this range.
 
 .. code-block:: console
 

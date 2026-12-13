@@ -15,6 +15,7 @@
 
 #include <vnet/ip/ip.h>
 #include <vnet/session/transport.h>
+#include <vppinfra/sparse_vec.h>
 
 #define UDP_NO_NODE_SET ((u16) ~0)
 
@@ -48,7 +49,9 @@ typedef enum udp_conn_flags_
 #undef _
 } udp_conn_flags_t;
 
-#define foreach_udp_cfg_flag _ (NO_CSUM_OFFLOAD, "no-csum-offload")
+#define foreach_udp_cfg_flag                                                                       \
+  _ (NO_CSUM_OFFLOAD, "no-csum-offload")                                                           \
+  _ (TRACKED, "tracked")
 
 typedef enum udp_cfg_flag_bits_
 {
@@ -127,10 +130,11 @@ typedef struct
   uword *dst_port_info_by_name[N_UDP_AF];
   uword *dst_port_info_by_dst_port[N_UDP_AF];
 
-  /* Sparse vector mapping udp dst_port in network byte order
-     to next index. */
+  /* Maps UDP dst_port in network byte order to next index. The tables are
+   * sparse until UDP transport is enabled, then converted to dense vectors. */
   u16 *next_by_dst_port4;
   u16 *next_by_dst_port6;
+  u8 next_by_dst_port_is_dense;
   u8 punt_unknown4;
   u8 punt_unknown6;
 
@@ -155,13 +159,59 @@ typedef struct
   u8 icmp_send_unreachable_disabled;
 } udp_main_t;
 
-extern udp_main_t udp_main;
+__clib_export extern udp_main_t udp_main;
 extern vlib_node_registration_t udp4_input_node;
 extern vlib_node_registration_t udp6_input_node;
 extern vlib_node_registration_t udp4_local_node;
 extern vlib_node_registration_t udp6_local_node;
-extern vlib_node_registration_t udp4_output_node;
-extern vlib_node_registration_t udp6_output_node;
+__clib_export extern vlib_node_registration_t udp4_output_node;
+__clib_export extern vlib_node_registration_t udp6_output_node;
+
+always_inline u16 *
+udp_dst_port_table (udp_main_t *um, u8 is_ip4)
+{
+  return is_ip4 ? um->next_by_dst_port4 : um->next_by_dst_port6;
+}
+
+always_inline u16
+udp_dst_port_lookup (u16 *table, u16 dst_port, u8 is_dense)
+{
+  uword index;
+
+  if (is_dense)
+    return vec_elt (table, dst_port);
+
+  index = sparse_vec_index (table, dst_port);
+  return index == SPARSE_VEC_INVALID_INDEX ? UDP_NO_NODE_SET : vec_elt (table, index);
+}
+
+always_inline void
+udp_dst_port_lookup2 (u16 *table, u16 dst_port0, u16 dst_port1, u8 is_dense, u32 *next0, u32 *next1)
+{
+  u32 index0, index1;
+
+  if (is_dense)
+    {
+      *next0 = vec_elt (table, dst_port0);
+      *next1 = vec_elt (table, dst_port1);
+      return;
+    }
+
+  sparse_vec_index2 (table, dst_port0, dst_port1, &index0, &index1);
+  *next0 = index0 == SPARSE_VEC_INVALID_INDEX ? UDP_NO_NODE_SET : vec_elt (table, index0);
+  *next1 = index1 == SPARSE_VEC_INVALID_INDEX ? UDP_NO_NODE_SET : vec_elt (table, index1);
+}
+
+always_inline u16 *
+udp_dst_port_get_slot (udp_main_t *um, u16 dst_port, u8 is_ip4)
+{
+  u16 **table = is_ip4 ? &um->next_by_dst_port4 : &um->next_by_dst_port6;
+
+  if (um->next_by_dst_port_is_dense)
+    return vec_elt_at_index (*table, dst_port);
+
+  return sparse_vec_validate (*table, dst_port);
+}
 
 void udp_add_dst_port (udp_main_t * um, udp_dst_port_t dst_port,
 		       char *dst_port_name, u8 is_ip4);
@@ -200,8 +250,8 @@ udp_connection_from_transport (transport_connection_t * tc)
   return ((udp_connection_t *) tc);
 }
 
-void udp_connection_free (udp_connection_t * uc);
-udp_connection_t *udp_connection_alloc (clib_thread_index_t thread_index);
+__clib_export void udp_connection_free (udp_connection_t *uc);
+__clib_export udp_connection_t *udp_connection_alloc (clib_thread_index_t thread_index);
 void udp_connection_share_port (u16 lcl_port, u8 is_ip4);
 
 void udp_connection_handle_icmp (transport_connection_t *tconn, u8 icmp_type,
@@ -235,11 +285,11 @@ udp_get_dst_port_info (udp_main_t * um, udp_dst_port_t dst_port, u8 is_ip4)
   return p ? vec_elt_at_index (um->dst_port_infos[is_ip4], p[0]) : 0;
 }
 
-format_function_t format_udp_header;
+__clib_export format_function_t format_udp_header;
 format_function_t format_udp_rx_trace;
 format_function_t format_udp_connection;
 unformat_function_t unformat_udp_header;
 unformat_function_t unformat_udp_port;
 
-void udp_punt_unknown (vlib_main_t *vm, u8 is_ip4, u8 is_add);
+__clib_export void udp_punt_unknown (vlib_main_t *vm, u8 is_ip4, u8 is_add);
 #endif /* __included_udp_h__ */

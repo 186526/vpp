@@ -128,6 +128,7 @@ bytecode
 byteswap
 cacheline
 callees
+capa
 Castelino
 ccache
 ccdd
@@ -394,6 +395,7 @@ formatter
 Fortville
 frontend
 fs
+fsol
 fusermount
 Gbe
 GbE
@@ -621,6 +623,7 @@ libmemif
 libmemifs
 libsrtp
 libvirt
+libvnet
 libvppapiclient
 lifecycle
 ligato
@@ -707,6 +710,7 @@ mif
 mIn
 mispositions
 misprograms
+MITRE
 mk
 mldv
 mmap
@@ -1063,6 +1067,7 @@ sFlow
 sfr
 sha
 Shamir
+shaper
 sharepoint
 shg
 shm
@@ -1210,6 +1215,8 @@ tracedump
 Tracedump
 tracenode
 Tracenode
+tracepath
+Tracepath
 TRex
 Tsou
 ttl
@@ -1257,6 +1264,7 @@ unrouteable
 unserialization
 unserialize
 unserializing
+unstripped
 untagged
 untaint
 unthrottle
@@ -1336,6 +1344,7 @@ vnet
 Vnet
 vom
 vpe
+vperf
 vpn
 vpp
 Vpp

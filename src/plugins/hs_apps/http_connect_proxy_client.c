@@ -259,6 +259,7 @@ hcpc_session_close_http (hcpc_session_t *ps)
     clib_warning ("session %u disconnect returned: %U", ps->session_index,
 		  format_session_error, rv);
   ps->http_disconnected = 1;
+  ps->flags &= ~HCPC_SESSION_F_INTERCEPT_SHUTDOWN;
 }
 
 static void
@@ -299,6 +300,7 @@ hcpc_session_close_intercept (hcpc_session_t *ps)
     clib_warning ("session %u disconnect returned: %U", ps->session_index,
 		  format_session_error, rv);
   ps->intercept_diconnected = 1;
+  ps->flags &= ~HCPC_SESSION_F_HTTP_SHUTDOWN;
 }
 
 static void
@@ -896,15 +898,20 @@ hcpc_open_http_stream (u32 session_index)
       ps->state = HCPC_SESSION_CLOSED;
       ps->http_disconnected = 1;
       ps->http_establishing = 0;
+      if (rv == SESSION_E_ALLOC)
+	{
+	  clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
+	  return;
+	}
+
+      ps->intercept.rx_fifo->master_thread_index = ps->intercept.tx_fifo->master_thread_index;
+
       if (!ps->intercept_diconnected)
 	{
-	  ps->intercept.rx_fifo->master_thread_index =
-	    ps->intercept.tx_fifo->master_thread_index;
 	  if (ps->intercept.session_handle != SESSION_INVALID_HANDLE)
 	    {
 	      session_send_rpc_evt_to_thread_force (
-		session_thread_from_handle (ps->intercept.session_handle),
-		hcpc_reset_session_rpc,
+		session_thread_from_handle (ps->intercept.session_handle), hcpc_reset_session_rpc,
 		uword_to_pointer (ps->intercept.session_handle, void *));
 	      ps->intercept_diconnected = 1;
 	    }
@@ -913,17 +920,15 @@ hcpc_open_http_stream (u32 session_index)
 	      if (session_thread_from_handle (hcpcm->http_connection_handle) !=
 		  ps->intercept.tx_fifo->master_thread_index)
 		{
-		  session_send_rpc_evt_to_thread (
-		    ps->intercept.tx_fifo->master_thread_index,
-		    hcpc_session_postponed_free_rpc,
-		    uword_to_pointer (ps->session_index, void *));
+		  session_send_rpc_evt_to_thread (ps->intercept.tx_fifo->master_thread_index,
+						  hcpc_session_postponed_free_rpc,
+						  uword_to_pointer (ps->session_index, void *));
 		}
 	      else
 		hcpc_session_free (ps);
 	    }
 	  if (rv == SESSION_E_MAX_STREAMS_HIT)
-	    hcpc_worker_stats_inc (vlib_get_thread_index (), max_streams_hit,
-				   1);
+	    hcpc_worker_stats_inc (vlib_get_thread_index (), max_streams_hit, 1);
 	}
       clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
       return;
@@ -1178,7 +1183,7 @@ hcpc_read_http_connect_resp (session_t *s)
   ASSERT (msg.type == HTTP_MSG_REPLY);
   /* drop everything up to body */
   svm_fifo_dequeue_drop (s->rx_fifo, msg.data.body_offset);
-  HCPC_DBG ("response: %U %U", format_http_version,
+  HCPC_DBG ("session [%u] response: %U %U", s->opaque, format_http_version,
 	    http_session_get_version (s), format_http_status_code, msg.code);
   if (http_status_code_str[msg.code][0] != '2')
     {
@@ -1247,7 +1252,28 @@ hcpc_http_session_disconnect_callback (session_t *s)
 static void
 hcpc_http_session_transport_closed_callback (session_t *s)
 {
+  hcpc_main_t *hcpcm = &hcpc_main;
+  hcpc_session_t *ps;
+
   HCPC_DBG ("session [%u]", s->opaque);
+  clib_spinlock_lock_if_init (&hcpcm->sessions_lock);
+  ps = hcpc_session_get (s->opaque);
+  ASSERT (ps);
+  /* stream reset during tunnel shutdown */
+  if (!ps->intercept_diconnected && (ps->flags & HCPC_SESSION_F_INTERCEPT_SHUTDOWN))
+    {
+      if (!ps->http_disconnected)
+	hcpc_session_close_http (ps);
+      ASSERT (ps->intercept.session_handle != SESSION_INVALID_HANDLE);
+      session_send_rpc_evt_to_thread_force (
+	session_thread_from_handle (ps->intercept.session_handle), hcpc_reset_session_rpc,
+	uword_to_pointer (ps->intercept.session_handle, void *));
+      ps->flags &= ~HCPC_SESSION_F_INTERCEPT_SHUTDOWN;
+      ps->intercept_diconnected = 1;
+      ps->state = HCPC_SESSION_CLOSED;
+      hcpc_worker_stats_inc (s->thread_index, tunnels_reset_by_target, 1);
+    }
+  clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
 }
 
 static void
@@ -1296,7 +1322,8 @@ hcpc_intercept_rollback_cwnd (session_handle_t intercept_handle, u32 cwnd)
   tc = session_get_transport (s);
   tcp_conn = (tcp_connection_t *) tc;
   tcp_conn->cwnd = cwnd;
-  transport_connection_reschedule (tc);
+  if (transport_connection_is_descheduled (tc))
+    transport_connection_reschedule (tc);
 }
 
 static void
@@ -1317,7 +1344,7 @@ hcpc_http_rx_callback (session_t *s)
 {
   hcpc_main_t *hcpcm = &hcpc_main;
   hcpc_session_t *ps;
-  svm_fifo_t *listener_tx_fifo;
+  svm_fifo_t *intercept_tx_fifo;
   session_handle_t sh;
 
   HCPC_DBG ("session [%u]", s->opaque);
@@ -1364,6 +1391,11 @@ hcpc_http_rx_callback (session_t *s)
 					  ps->opaque);
 	}
 
+      /* check if we have some data to send and send event for http tx fifo */
+      if (svm_fifo_max_dequeue (s->tx_fifo))
+	if (svm_fifo_set_event (s->tx_fifo))
+	  session_program_tx_io_evt (ps->http.session_handle, SESSION_IO_EVT_TX);
+
       clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
 
       return 0;
@@ -1378,11 +1410,11 @@ hcpc_http_rx_callback (session_t *s)
   clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
 
   /* send event for intercept tx fifo */
-  listener_tx_fifo = s->rx_fifo;
-  if (!svm_fifo_max_dequeue (listener_tx_fifo))
+  intercept_tx_fifo = s->rx_fifo;
+  if (!svm_fifo_max_dequeue (intercept_tx_fifo))
     return 0;
 
-  if (svm_fifo_set_event (listener_tx_fifo))
+  if (svm_fifo_set_event (intercept_tx_fifo))
     session_program_tx_io_evt (sh, SESSION_IO_EVT_TX);
 
   return 0;
@@ -1505,6 +1537,7 @@ hcpc_http_alloc_session_fifos (session_t *s)
       if (ps->intercept_diconnected)
 	{
 	  clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
+	  hcpc_worker_stats_inc (s->thread_index, client_closed_before_stream_opened, 1);
 	  return SESSION_E_ALLOC;
 	}
       ls = session_get_from_handle (ps->intercept.session_handle);
@@ -1561,6 +1594,7 @@ hcpc_intercept_accept_callback (session_t *s)
   hcpc_session_t *ps;
   hcpc_main_t *hcpcm = &hcpc_main;
   tcp_connection_t *tcp_conn;
+  u32 ps_index;
 
   if (hcpcm->http_connection_handle == SESSION_INVALID_HANDLE)
     return -1;
@@ -1584,13 +1618,14 @@ hcpc_intercept_accept_callback (session_t *s)
       tcp_conn->cwnd = 0;
     }
 
+  ps_index = ps->session_index;
   clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
 
-  s->opaque = ps->session_index;
+  s->opaque = ps_index;
   s->session_state = SESSION_STATE_READY;
 
-  HCPC_DBG ("going to open stream for new session [%u]", ps->session_index);
-  hcpc_connect_http_stream (ps->session_index);
+  HCPC_DBG ("going to open stream for new session [%u]", ps_index);
+  hcpc_connect_http_stream (ps_index);
 
   return 0;
 }
@@ -1612,7 +1647,29 @@ hcpc_intercept_session_disconnect_callback (session_t *s)
 static void
 hcpc_intercept_session_transport_closed_callback (session_t *s)
 {
+  hcpc_main_t *hcpcm = &hcpc_main;
+  hcpc_session_t *ps;
+
   HCPC_DBG ("session [%u]", s->opaque);
+  clib_spinlock_lock_if_init (&hcpcm->sessions_lock);
+  ps = hcpc_session_get (s->opaque);
+  ASSERT (ps);
+  /* reset or timeout during tcp session shutdown */
+  if (!ps->http_disconnected && (ps->flags & HCPC_SESSION_F_HTTP_SHUTDOWN))
+    {
+      if (!ps->intercept_diconnected)
+	hcpc_session_close_intercept (ps);
+      /* we want stream reset here */
+      ASSERT (ps->http.session_handle != SESSION_INVALID_HANDLE);
+      session_send_rpc_evt_to_thread_force (session_thread_from_handle (ps->http.session_handle),
+					    hcpc_reset_session_rpc,
+					    uword_to_pointer (ps->http.session_handle, void *));
+      ps->flags &= ~HCPC_SESSION_F_HTTP_SHUTDOWN;
+      ps->http_disconnected = 1;
+      ps->state = HCPC_SESSION_CLOSED;
+      hcpc_worker_stats_inc (s->thread_index, tunnels_reset_by_client, 1);
+    }
+  clib_spinlock_unlock_if_init (&hcpcm->sessions_lock);
 }
 
 static void
@@ -1765,7 +1822,7 @@ hcpc_intercept_write_early_data (session_t *s)
   return 0;
 }
 
-static session_cb_vft_t listener_session_cb_vft = {
+static session_cb_vft_t intercept_session_cb_vft = {
   .session_accept_callback = hcpc_intercept_accept_callback,
   .session_connected_callback = hcpc_intercept_connected_callback,
   .session_disconnect_callback = hcpc_intercept_session_disconnect_callback,
@@ -1835,7 +1892,7 @@ hcpc_attach_intercept_listener ()
 
   a->api_client_index = APP_INVALID_INDEX;
   a->name = format (0, "http-connect-proxy-client-listener");
-  a->session_cb_vft = &listener_session_cb_vft;
+  a->session_cb_vft = &intercept_session_cb_vft;
   a->options = options;
   a->options[APP_OPTIONS_SEGMENT_SIZE] = hcpcm->private_segment_size;
   a->options[APP_OPTIONS_ADD_SEGMENT_SIZE] = hcpcm->private_segment_size;

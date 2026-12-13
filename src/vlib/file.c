@@ -114,6 +114,7 @@ vlib_file_poll (vlib_main_t *vm)
   int is_main = (vm->thread_index == 0);
   int timeout_ms = 0, max_timeout_ms = 10;
   u32 ticks;
+  u8 slept = 0;
 
   /*
    * If we've been asked for a fixed-sleep between main loop polls,
@@ -159,9 +160,21 @@ vlib_file_poll (vlib_main_t *vm)
 	clib_interrupt_is_any_pending (nm->node_interrupts[nt]))
       goto epoll;
 
+  if (vm->file_poll_no_sleep_epolls)
+    {
+      vm->file_poll_no_sleep_epolls--;
+      goto skip_loops;
+    }
+
   /* at this point we know that thread is going to sleep, so let's annonce
    * to other threads that they need to wakeup us if they need our attention */
-  __atomic_store_n (&vm->thread_sleeps, 1, __ATOMIC_RELAXED);
+  __atomic_store_n (&vm->thread_sleeps, 1, __ATOMIC_SEQ_CST);
+
+  if (__atomic_load_n (&vm->handoff_queue_pending_bmp, __ATOMIC_SEQ_CST))
+    {
+      __atomic_store_n (&vm->thread_sleeps, 0, __ATOMIC_RELAXED);
+      goto epoll;
+    }
 
   ticks = vlib_tw_timer_first_expires_in_ticks (vm);
 
@@ -172,6 +185,9 @@ vlib_file_poll (vlib_main_t *vm)
     }
   else
     timeout_ms = max_timeout_ms;
+
+  vm->sleep_count++;
+  slept = 1;
 
   goto epoll;
 
@@ -197,6 +213,8 @@ epoll:
 
   vm->epoll_waits += 1;
   vm->epoll_files_ready += n_fds_ready;
+  if (slept && n_fds_ready > 0)
+    vm->sleep_fd_event_count++;
 
   for (e = epoll_events; e < epoll_events + n_fds_ready; e++)
     {

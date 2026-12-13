@@ -8,6 +8,8 @@
 # - Verify that sending Jumbo frame with GSO enabled correctly
 # - Verify that sending Jumbo frame with GSO enabled only on ingress interface
 #
+import os
+import re
 import unittest
 
 from scapy.packet import Raw
@@ -698,6 +700,9 @@ class TestGSO(VppTestCase):
             sw_if_index=self.pg1.sw_if_index, enable_disable=0
         )
 
+    @unittest.skipIf(
+        "ipip" in config.excluded_plugins, "Exclude tests requiring IPIP plugin"
+    )
     def test_gso_ipip(self):
         """GSO IPIP test"""
         #
@@ -1274,6 +1279,9 @@ class TestGSO(VppTestCase):
         self.ip6_via_gre6_tunnel.remove_vpp_config()
         self.gre6.remove_vpp_config()
 
+    @unittest.skipIf(
+        "ipip" in config.excluded_plugins, "Exclude tests requiring IPIP plugin"
+    )
     def test_gso_ipsec(self):
         """GSO IPSEC test"""
         #
@@ -1555,6 +1563,173 @@ class TestGSO(VppTestCase):
         self.ipip6_0.remove_vpp_config()
 
         self.vapi.feature_gso_enable_disable(self.pg0.sw_if_index, enable_disable=0)
+
+
+@unittest.skipIf("tap" in config.excluded_plugins, "TAP plugin is excluded")
+@unittest.skipUnless(
+    os.access("/dev/net/tun", os.R_OK | os.W_OK)
+    and os.access("/dev/vhost-net", os.R_OK | os.W_OK),
+    "TAP backend needs /dev/net/tun and /dev/vhost-net",
+)
+class TestTapSharedQueueCoalesce(VppTestCase):
+    """TAP shared TX queue flush of coalesced tail
+
+    Covers the fixed tree end to end: the coalesced tail must leave the flow
+    table and reach the shared TAP TX queue without further TX traffic. The
+    pre-fix failure mode - the scheduled flag set by a poll that queued nothing
+    - is not observable from the CLI, so the discriminating assertions live in
+    the C dispatch tests driven by ``test gso-dispatch``.
+    """
+
+    vpp_worker_count = 1
+    bd_id = 790
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestTapSharedQueueCoalesce, cls).setUpClass()
+        cls.create_pg_interfaces(range(1))
+
+    def setUp(self):
+        super(TestTapSharedQueueCoalesce, self).setUp()
+        self.pg0.admin_up()
+        self.addCleanup(self.pg0.admin_down)
+        self.tap_sw_if_index, self.tap_if_name = self._create_tap()
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=self.pg0.sw_if_index, bd_id=self.bd_id
+        )
+        self.addCleanup(self._remove_bridge_member, self.pg0.sw_if_index)
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=self.tap_sw_if_index, bd_id=self.bd_id
+        )
+        self.addCleanup(self._remove_bridge_member, self.tap_sw_if_index)
+
+    def _create_tap(self):
+        tap_flags = (
+            VppEnum.vl_api_tap_flags_t.TAP_API_FLAG_GSO
+            | VppEnum.vl_api_tap_flags_t.TAP_API_FLAG_GRO_COALESCE
+        )
+        api_args = {
+            "id": 790,
+            "host_namespace_set": False,
+            "host_if_name_set": False,
+            "host_bridge_set": False,
+            "host_mac_addr_set": False,
+            "tap_flags": tap_flags,
+        }
+        reply = self.vapi.tap_create_v2(**api_args)
+        sw_if_index = reply.sw_if_index
+        self.addCleanup(self._delete_tap, sw_if_index)
+        dump = self.vapi.sw_interface_dump(sw_if_index=sw_if_index)
+        if not dump:
+            raise Exception(
+                "tap_create_v2 failed: retval %s, sw_if_index %s"
+                % (reply.retval, reply.sw_if_index)
+            )
+        self.vapi.sw_interface_set_flags(
+            sw_if_index,
+            flags=VppEnum.vl_api_if_status_flags_t.IF_STATUS_API_FLAG_ADMIN_UP,
+        )
+        return sw_if_index, dump[0].interface_name.rstrip(" \t\r\n\0")
+
+    def _delete_tap(self, sw_if_index):
+        if self.vpp_dead:
+            return
+        self.vapi.tap_delete_v2(sw_if_index=sw_if_index)
+
+    def _remove_bridge_member(self, sw_if_index):
+        if self.vpp_dead:
+            return
+        self.vapi.sw_interface_set_l2_bridge(
+            rx_sw_if_index=sw_if_index, bd_id=self.bd_id, enable=0
+        )
+
+    def _tap_flow_table(self):
+        out = self.vapi.cli(f"show tap {self.tap_if_name}")
+        size = re.search(r"flow-table: size (\d+)", out)
+        total = re.search(r"gro-total-vectors (\d+)", out)
+        self.assertIsNotNone(size, f"no flow table in `show tap` output:\n{out}")
+        self.assertIsNotNone(total, f"no GRO counters in `show tap` output:\n{out}")
+        return int(size.group(1)), int(total.group(1))
+
+    def _tap_tx_packets(self):
+        out = self.vapi.cli(f"show hardware-interfaces {self.tap_if_name} verbose")
+        counter = out.split("TX QUEUE : Total Packets", 1)
+        self.assertEqual(
+            len(counter), 2, f"no TX counter in `show hardware-interfaces`:\n{out}"
+        )
+        match = re.search(r"^\s*\d+ : (\d+)", counter[1], re.MULTILINE)
+        self.assertIsNotNone(match, f"no TX queue line in output:\n{out}")
+        return int(match.group(1))
+
+    def test_shared_queue_flushes_coalesced_tail(self):
+        """Coalesced tail reaches TX after the stimulus stops"""
+        hw = self.vapi.cli(f"show hardware-interfaces {self.tap_if_name}")
+        lines = hw.splitlines()
+        header = [
+            n for n, line in enumerate(lines) if line.split()[:2] == ["queue", "shared"]
+        ]
+        self.assertEqual(len(header), 1, f"no TX queue table in output:\n{hw}")
+        queue = lines[header[0] + 1].split()
+        self.assertEqual(queue[0], "0", f"unexpected TX queue row:\n{hw}")
+        self.assertEqual(queue[1], "yes", f"TX queue is not shared:\n{hw}")
+
+        tap = self.vapi.cli(f"show tap {self.tap_if_name}")
+        self.assertIn("packet-coalesce 1", tap, f"coalescing is off:\n{tap}")
+        self.assertIn("packet-coalesce: enable", tap, f"flow table off:\n{tap}")
+
+        tx_before = self._tap_tx_packets()
+        size, total_before = self._tap_flow_table()
+        self.assertEqual(size, 0, "flow table is not empty before the burst")
+
+        segments = 32
+        payload = 512
+        pkts = [
+            Ether(src=self.pg0.remote_mac, dst="02:00:00:00:00:01")
+            / IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4)
+            / TCP(
+                sport=1234,
+                dport=80,
+                flags="A",
+                seq=1000 + i * payload,
+                ack=1,
+            )
+            / Raw(b"\xa5" * payload)
+            for i in range(segments)
+        ]
+        self.pg0.add_stream(pkts)
+        self.pg_start()
+
+        size = 1
+        for _ in range(50):
+            size = self._tap_flow_table()[0]
+            if size == 0:
+                break
+            self.virtual_sleep(1e-4)
+        self.assertEqual(size, 0, "coalesced tail never left the flow table")
+
+        total = self._tap_flow_table()[1]
+        self.assertGreaterEqual(
+            total - total_before,
+            segments,
+            "the burst did not reach the GRO flow table",
+        )
+
+        self.assertGreater(
+            self._tap_tx_packets(),
+            tx_before,
+            "coalesced tail never reached the TAP tx queue",
+        )
+
+
+@unittest.skipIf(
+    "unittest" in config.excluded_plugins, "Exclude tests needing unittest plugin"
+)
+class TestGsoDispatch(VppTestCase):
+    """Coalesce and buffering dispatch contract"""
+
+    def test_dispatch_only_when_due(self):
+        """Only a due timeout with a stored packet dispatches a frame"""
+        self.vapi.cli("test gso-dispatch")
 
 
 if __name__ == "__main__":

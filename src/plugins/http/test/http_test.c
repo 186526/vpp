@@ -7,6 +7,7 @@
 #include <http/http.h>
 #include <http/http_header_names.h>
 #include <http/http_private.h>
+#include <http/http2/http2_inlines.h>
 #include <http/http2/hpack_inlines.h>
 #include <http/http2/hpack.h>
 #include <http/http2/frame.h>
@@ -1476,7 +1477,7 @@ http_test_h2_frame (vlib_main_t *vm)
 		      0x0, 0x5, 0x0, 0x0, 0x0, 0x01 };
   _http2_frame_header_read (rst_stream, &fh);
   HTTP_TEST ((fh.flags == 0 && fh.type == HTTP2_FRAME_TYPE_RST_STREAM &&
-	      fh.stream_id == 5 && fh.length == 4),
+	      clib_net_to_host_u32 (fh.stream_id) == 5 && fh.length == 4),
 	     "frame identified as RST_STREAM");
 
   rv = _http2_frame_read_rst_stream (
@@ -1493,7 +1494,7 @@ http_test_h2_frame (vlib_main_t *vm)
   _http2_frame_write_rst_stream =
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_rst_stream");
 
-  _http2_frame_write_rst_stream (HTTP2_ERROR_PROTOCOL_ERROR, 5, &buf);
+  _http2_frame_write_rst_stream (HTTP2_ERROR_PROTOCOL_ERROR, clib_host_to_net_u32 (5), &buf);
   HTTP_TEST ((vec_len (buf) == sizeof (rst_stream) &&
 	      !memcmp (buf, rst_stream, sizeof (rst_stream))),
 	     "RST_STREAM frame written");
@@ -1530,7 +1531,7 @@ http_test_h2_frame (vlib_main_t *vm)
   _http2_frame_write_goaway =
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_goaway");
 
-  _http2_frame_write_goaway (HTTP2_ERROR_INTERNAL_ERROR, 5, &buf);
+  _http2_frame_write_goaway (HTTP2_ERROR_INTERNAL_ERROR, clib_host_to_net_u32 (5), &buf);
   HTTP_TEST ((vec_len (buf) == sizeof (goaway) &&
 	      !memcmp (buf, goaway, sizeof (goaway))),
 	     "GOAWAY frame written");
@@ -1553,9 +1554,8 @@ http_test_h2_frame (vlib_main_t *vm)
 		   0xab, 0xb8, 0x15, 0xc1, 0x53, 0x3,  0x2a, 0x2f, 0x2a };
 
   _http2_frame_header_read (headers, &fh);
-  HTTP_TEST ((fh.flags ==
-		(HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM) &&
-	      fh.type == HTTP2_FRAME_TYPE_HEADERS && fh.stream_id == 3 &&
+  HTTP_TEST ((fh.flags == (HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM) &&
+	      fh.type == HTTP2_FRAME_TYPE_HEADERS && clib_net_to_host_u32 (fh.stream_id) == 3 &&
 	      fh.length == 40),
 	     "frame identified as HEADERS");
 
@@ -1574,8 +1574,8 @@ http_test_h2_frame (vlib_main_t *vm)
     "http_plugin.so", "http2_frame_write_headers_header");
 
   u8 *p = http2_frame_header_alloc (&buf);
-  _http2_frame_write_headers_header (
-    40, 3, HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, p);
+  _http2_frame_write_headers_header (40, clib_host_to_net_u32 (3),
+				     HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, p);
   HTTP_TEST ((vec_len (buf) == HTTP2_FRAME_HEADER_SIZE &&
 	      !memcmp (buf, headers, HTTP2_FRAME_HEADER_SIZE)),
 	     "HEADERS frame header written");
@@ -1595,9 +1595,8 @@ http_test_h2_frame (vlib_main_t *vm)
 		0x6e, 0x6f, 0x74, 0x20, 0x66, 0x6f, 0x75, 0x6e, 0x64 };
 
   _http2_frame_header_read (data, &fh);
-  HTTP_TEST ((fh.flags == HTTP2_FRAME_FLAG_END_STREAM &&
-	      fh.type == HTTP2_FRAME_TYPE_DATA && fh.stream_id == 3 &&
-	      fh.length == 9),
+  HTTP_TEST ((fh.flags == HTTP2_FRAME_FLAG_END_STREAM && fh.type == HTTP2_FRAME_TYPE_DATA &&
+	      clib_net_to_host_u32 (fh.stream_id) == 3 && fh.length == 9),
 	     "frame identified as DATA");
 
   rv = _http2_frame_read_data (&d, &d_len, data + HTTP2_FRAME_HEADER_SIZE,
@@ -1615,7 +1614,7 @@ http_test_h2_frame (vlib_main_t *vm)
     vlib_get_plugin_symbol ("http_plugin.so", "http2_frame_write_data_header");
 
   p = http2_frame_header_alloc (&buf);
-  _http2_frame_write_data_header (9, 3, HTTP2_FRAME_FLAG_END_STREAM, p);
+  _http2_frame_write_data_header (9, clib_host_to_net_u32 (3), HTTP2_FRAME_FLAG_END_STREAM, p);
   HTTP_TEST ((vec_len (buf) == HTTP2_FRAME_HEADER_SIZE &&
 	      !memcmp (buf, data, HTTP2_FRAME_HEADER_SIZE)),
 	     "DATA frame header written");
@@ -2211,6 +2210,322 @@ http_test_parse_content_length (vlib_main_t *vm)
   return 0;
 }
 
+static int
+http_test_h2_window_update_scheduling (vlib_main_t *vm)
+{
+  typedef struct
+  {
+    const char *name;
+    i32 initial_window;
+    i64 delta;
+    i32 connection_window;
+    int expected_rv;
+    i32 expected_window;
+    u8 initial_flags;
+    u8 expected_flags;
+    u8 request_linked;
+    u8 expected_request_linked;
+    u8 expected_connection_linked;
+  } http2_window_update_test_t;
+  static const http2_window_update_test_t tests[] = {
+    {
+      .name = "linked request resumes without duplicate",
+      .initial_window = 0,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .request_linked = 1,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "unlinked request resumes and schedules",
+      .initial_window = 0,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "partial recovery remains blocked",
+      .initial_window = -2,
+      .delta = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = -1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "zero window deschedules linked request",
+      .initial_window = 1,
+      .delta = -1,
+      .request_linked = 1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "negative window leaves unlinked request blocked",
+      .initial_window = 1,
+      .delta = -2,
+      .expected_window = -1,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+    },
+    {
+      .name = "overflow preserves state",
+      .initial_window = HTTP2_WIN_SIZE_MAX,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_rv = -1,
+      .expected_window = HTTP2_WIN_SIZE_MAX,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .request_linked = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "exact maximum is accepted",
+      .initial_window = HTTP2_WIN_SIZE_MAX - 1,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_window = HTTP2_WIN_SIZE_MAX,
+      .request_linked = 1,
+      .expected_request_linked = 1,
+    },
+    {
+      .name = "positive update without blocked flag leaves scheduler unchanged",
+      .initial_window = 1,
+      .delta = 1,
+      .connection_window = 1,
+      .expected_window = 2,
+    },
+    {
+      .name = "stream recovery schedules connection",
+      .initial_window = 0,
+      .delta = 1,
+      .connection_window = 1,
+      .initial_flags = HTTP_REQ_F_NEED_WINDOW_UPDATE,
+      .expected_window = 1,
+      .expected_request_linked = 1,
+      .expected_connection_linked = 1,
+    },
+  };
+  const http2_window_update_test_t *tc;
+  u32 i;
+
+  for (i = 0; i < ARRAY_LEN (tests); i++)
+    {
+      http_worker_t wrk = {};
+      http_ctx_t *ctx_pool = 0;
+      http_ctx_t *hc, *stream_head, *sched_head, *req;
+      u32 hc_index, stream_head_index, sched_head_index, req_index;
+      i32 stream_window;
+      int rv;
+      u8 flags, request_linked, request_list_valid, connection_linked, connection_list_valid;
+
+      tc = &tests[i];
+
+      pool_get_zero (ctx_pool, hc);
+      hc_index = hc - ctx_pool;
+      pool_get_zero (ctx_pool, stream_head);
+      stream_head_index = stream_head - ctx_pool;
+      pool_get_zero (ctx_pool, sched_head);
+      sched_head_index = sched_head - ctx_pool;
+      pool_get_zero (ctx_pool, req);
+      req_index = req - ctx_pool;
+      hc = pool_elt_at_index (ctx_pool, hc_index);
+      stream_head = pool_elt_at_index (ctx_pool, stream_head_index);
+      sched_head = pool_elt_at_index (ctx_pool, sched_head_index);
+      req = pool_elt_at_index (ctx_pool, req_index);
+      wrk.ctx_pool = ctx_pool;
+      wrk.sched_head = sched_head_index;
+
+      hc->old_tx_streams = stream_head_index;
+      hc->peer_window = tc->connection_window;
+      hc->sched_list.next = CLIB_LLIST_INVALID_INDEX;
+      hc->sched_list.prev = CLIB_LLIST_INVALID_INDEX;
+      clib_llist_anchor_init (wrk.ctx_pool, stream_sched_list, stream_head);
+      clib_llist_anchor_init (wrk.ctx_pool, sched_list, sched_head);
+      req->stream_sched_list.next = CLIB_LLIST_INVALID_INDEX;
+      req->stream_sched_list.prev = CLIB_LLIST_INVALID_INDEX;
+      if (tc->request_linked)
+	clib_llist_add_tail (wrk.ctx_pool, stream_sched_list, req, stream_head);
+      req->req_flags = tc->initial_flags;
+      req->peer_stream_window = tc->initial_window;
+
+      rv = http2_req_update_peer_window (&wrk, hc, req, tc->delta);
+      request_linked = clib_llist_elt_is_linked (req, stream_sched_list);
+      request_list_valid = request_linked ?
+			     (stream_head->stream_sched_list.next == req_index &&
+			      stream_head->stream_sched_list.prev == req_index &&
+			      req->stream_sched_list.next == stream_head_index &&
+			      req->stream_sched_list.prev == stream_head_index) :
+			     (stream_head->stream_sched_list.next == stream_head_index &&
+			      stream_head->stream_sched_list.prev == stream_head_index &&
+			      req->stream_sched_list.next == CLIB_LLIST_INVALID_INDEX &&
+			      req->stream_sched_list.prev == CLIB_LLIST_INVALID_INDEX);
+      connection_linked = clib_llist_elt_is_linked (hc, sched_list);
+      connection_list_valid =
+	connection_linked ?
+	  (sched_head->sched_list.next == hc_index && sched_head->sched_list.prev == hc_index &&
+	   hc->sched_list.next == sched_head_index && hc->sched_list.prev == sched_head_index) :
+	  (sched_head->sched_list.next == sched_head_index &&
+	   sched_head->sched_list.prev == sched_head_index &&
+	   hc->sched_list.next == CLIB_LLIST_INVALID_INDEX &&
+	   hc->sched_list.prev == CLIB_LLIST_INVALID_INDEX);
+      stream_window = req->peer_stream_window;
+      flags = req->req_flags;
+
+      if (request_linked)
+	clib_llist_remove (wrk.ctx_pool, stream_sched_list, req);
+      if (connection_linked)
+	clib_llist_remove (wrk.ctx_pool, sched_list, hc);
+      pool_free (ctx_pool);
+
+      HTTP_TEST (rv == tc->expected_rv, "%s: return value %d should be %d", tc->name, rv,
+		 tc->expected_rv);
+      HTTP_TEST (stream_window == tc->expected_window, "%s: stream window %d should be %d",
+		 tc->name, stream_window, tc->expected_window);
+      HTTP_TEST (flags == tc->expected_flags, "%s: flags 0x%x should be 0x%x", tc->name, flags,
+		 tc->expected_flags);
+      HTTP_TEST (request_list_valid && request_linked == tc->expected_request_linked,
+		 "%s: request scheduler state should be linked=%u", tc->name,
+		 tc->expected_request_linked);
+      HTTP_TEST (connection_list_valid && connection_linked == tc->expected_connection_linked,
+		 "%s: connection scheduler state should be linked=%u", tc->name,
+		 tc->expected_connection_linked);
+    }
+  return 0;
+}
+
+static int
+http_test_app_name_ownership (vlib_main_t *vm)
+{
+  http_ctx_t listener = { 0 }, conn = { 0 }, sibling = { 0 };
+  http_ctx_t outgoing = { 0 }, incoming = { 0 }, replacement = { 0 };
+  http_ctx_t *owners[] = { &listener, &conn, &sibling, &outgoing, &incoming, &replacement };
+  u8 *expected = format (0, "HTTP ownership test");
+  u32 i, j;
+  int res = 0;
+
+#define HTTP_NAME_TEST(_cond, _message)                                                            \
+  do                                                                                               \
+    {                                                                                              \
+      if (!HTTP_TEST_I (_cond, "%s", _message))                                                    \
+        {                                                                                          \
+          res = 1;                                                                                 \
+          goto done;                                                                               \
+        }                                                                                          \
+    }                                                                                              \
+  while (0)
+
+  listener.app_name = vec_dup (expected);
+  listener.host = expected;
+  listener.flags = HTTP_CONN_F_IS_SERVER;
+  http_conn_copy (&conn, &listener);
+  http_conn_copy (&sibling, &listener);
+  HTTP_NAME_TEST (conn.app_name != listener.app_name && sibling.app_name != listener.app_name &&
+                   sibling.app_name != conn.app_name,
+                 "accepted connections own separate names");
+  listener.app_name[0] = 'X';
+  HTTP_NAME_TEST (vec_cmp (conn.app_name, expected) == 0 &&
+                   vec_cmp (sibling.app_name, expected) == 0,
+                 "listener changes do not alter accepted names");
+  http_conn_free_name (&sibling);
+  HTTP_NAME_TEST (sibling.app_name == 0 && vec_cmp (conn.app_name, expected) == 0 &&
+                   listener.app_name[0] == 'X',
+                 "closing one connection retains its sibling and listener");
+  http_conn_free_name (&listener);
+  HTTP_NAME_TEST (listener.app_name == 0 && vec_cmp (conn.app_name, expected) == 0,
+                 "accepted name survives listener disposal");
+
+  conn.version = HTTP_VERSION_3;
+  http_conn_copy (&outgoing, &conn);
+  outgoing.flags |= HTTP_CONN_F_UNIDIRECTIONAL_STREAM;
+  http_conn_copy (&incoming, &conn);
+  incoming.flags |= HTTP_CONN_F_BIDIRECTIONAL_STREAM;
+  HTTP_NAME_TEST (outgoing.app_name != conn.app_name && incoming.app_name != conn.app_name &&
+                   outgoing.app_name != incoming.app_name && outgoing.host == conn.host &&
+                   incoming.host == conn.host,
+                 "QUIC streams own names and keep borrowed host pointers");
+  http_conn_free_name (&outgoing);
+  http_conn_free_name (&incoming);
+  HTTP_NAME_TEST (outgoing.app_name == 0 && incoming.app_name == 0 &&
+                   vec_cmp (conn.app_name, expected) == 0,
+                 "stream rollback disposal retains the connection name");
+
+  http_conn_copy (&outgoing, &conn);
+  outgoing.http_req_index = SESSION_INVALID_INDEX;
+  http_conn_copy (&replacement, &conn);
+  replacement.flags |= HTTP_CONN_F_BIDIRECTIONAL_STREAM;
+  http_conn_free_name (&outgoing);
+  http_conn_free_name (&conn);
+  HTTP_NAME_TEST (vec_cmp (replacement.app_name, expected) == 0,
+                 "replacement stream name survives old stream and connection disposal");
+  http_conn_free_name (&replacement);
+  http_conn_copy (&replacement, &listener);
+  HTTP_NAME_TEST (replacement.app_name == 0, "empty names can be copied and disposed");
+
+done:
+  for (i = 0; i < ARRAY_LEN (owners); i++)
+    {
+      for (j = i + 1; j < ARRAY_LEN (owners); j++)
+	if (owners[j]->app_name == owners[i]->app_name)
+	  owners[j]->app_name = 0;
+      http_conn_free_name (owners[i]);
+    }
+  vec_free (expected);
+#undef HTTP_NAME_TEST
+  return res;
+}
+
+static int
+http_test_decode_varint (vlib_main_t *vm)
+{
+  u8 *p, *end;
+  u64 res;
+
+  u8 input1[] = { 0x00, 0xFF };
+  p = input1;
+  end = p + 1;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0 && *p == *end), "varint decoded as %lu, expected 0", res);
+
+  u8 input2[] = { 0x25, 0xFF };
+  p = input2;
+  end = p + 1;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x25 && *p == *end), "varint decoded as %lu", res);
+
+  u8 input3[] = { 0x46, 0x65, 0xFF };
+  p = input3;
+  end = p + 2;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x665 && *p == *end), "varint decoded as %lu", res);
+
+  end = p;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
+
+  u8 input4[] = { 0x86, 0xAB, 0x65, 0xAD, 0xFF };
+  p = input4;
+  end = p + 4;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x6AB65AD && *p == *end), "varint decoded as %lu", res);
+
+  end = p + 2;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
+
+  u8 input5[] = { 0xC0, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xFF };
+  p = input5;
+  end = p + 8;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == 0x1234567890ABCD && *p == *end), "varint decoded as %lu", res);
+
+  end = p + 3;
+  res = http_decode_varint (&p, end);
+  HTTP_TEST ((res == HTTP_INVALID_VARINT), "varint decoded is invalid");
+
+  return 0;
+}
+
 static clib_error_t *
 test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 		      vlib_cli_command_t *cmd)
@@ -2232,6 +2547,8 @@ test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	res = http_test_hpack (vm);
       else if (unformat (input, "h2-frame"))
 	res = http_test_h2_frame (vm);
+      else if (unformat (input, "h2-window-update-scheduling"))
+	res = http_test_h2_window_update_scheduling (vm);
       else if (unformat (input, "qpack"))
 	res = http_test_qpack (vm);
       else if (unformat (input, "h3-frame"))
@@ -2242,8 +2559,16 @@ test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	res = http_test_http_headers_rx_to_tx (vm);
       else if (unformat (input, "parse-content-length"))
 	res = http_test_parse_content_length (vm);
+      else if (unformat (input, "decode-varint"))
+	res = http_test_decode_varint (vm);
+      else if (unformat (input, "app-name-ownership"))
+	res = http_test_app_name_ownership (vm);
       else if (unformat (input, "all"))
 	{
+	  if ((res = http_test_app_name_ownership (vm)))
+	    goto done;
+	  if ((res = http_test_decode_varint (vm)))
+	    goto done;
 	  if ((res = http_test_parse_authority (vm)))
 	    goto done;
 	  if ((res = http_test_parse_masque_host_port (vm)))
@@ -2257,6 +2582,8 @@ test_http_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	  if ((res = http_test_hpack (vm)))
 	    goto done;
 	  if ((res = http_test_h2_frame (vm)))
+	    goto done;
+	  if ((res = http_test_h2_window_update_scheduling (vm)))
 	    goto done;
 	  if ((res = http_test_qpack (vm)))
 	    goto done;

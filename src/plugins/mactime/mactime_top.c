@@ -14,6 +14,10 @@
 #include <mactime/mactime.api_types.h>
 #include <mactime/mactime.api_enum.h>
 
+/* Give up after this many failed stat segment accesses instead of spinning
+   forever against a segment whose update never completes. */
+#define MACTIME_STAT_MAX_ATTEMPTS 5
+
 typedef struct
 {
   /* device database */
@@ -177,8 +181,8 @@ dump_mactime_table (mt_main_t * mm)
 
 }
 
-static void
-scrape_stats_segment (mt_main_t * mm)
+static int
+scrape_stats_segment (mt_main_t *mm)
 {
   vlib_counter_t **counters_by_thread;
   vlib_counter_t *counters;
@@ -188,6 +192,7 @@ scrape_stats_segment (mt_main_t * mm)
   vlib_stats_entry_t *ep;
   int need_update2 = 0;
   static u32 *pool_indices;
+  u32 allow_attempts = 0, drop_attempts = 0;
   int i, j;
 
   vec_reset_length (pool_indices);
@@ -198,7 +203,7 @@ scrape_stats_segment (mt_main_t * mm)
 
   /* Nothing to do... */
   if (vec_len (pool_indices) == 0)
-    return;
+    return 0;
 
 again1:
 
@@ -208,9 +213,22 @@ again1:
       need_update2 = 1;
       vec_free (mm->ls_result1);
       mm->ls_result1 = stat_segment_ls (mm->pattern1);
+
+      if (mm->ls_result1 == 0 || vec_len (mm->ls_result1) == 0)
+	{
+	  clib_warning ("stat segment lookup '%s' failed", (char *) mm->pattern1[0]);
+	  vec_free (mm->ls_result1);
+	  return -1;
+	}
     }
 
-  stat_segment_access_start (&sa, sm);
+  if (stat_segment_access_start (&sa, sm) != STAT_SEGMENT_ACCESS_OK)
+    {
+      if (++allow_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again1;
+      clib_warning ("stat segment access failed after %u attempts", allow_attempts);
+      return -1;
+    }
 
   ep = vec_elt_at_index (sm->directory_vector, mm->ls_result1[0]);
   counters_by_thread = stat_segment_adjust (sm, ep->data);
@@ -232,18 +250,36 @@ again1:
     }
 
   /* Ugh, segment changed during access. Try again */
-  if (stat_segment_access_end (&sa, sm))
-    goto again1;
+  if (!stat_segment_access_end (&sa, sm))
+    {
+      if (++allow_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again1;
+      clib_warning ("stat segment changed during %u reads, giving up", allow_attempts);
+      return -1;
+    }
 
   /* Has directory been updated? */
   if (mm->ls_result2 == 0 || need_update2)
     {
       vec_free (mm->ls_result2);
       mm->ls_result2 = stat_segment_ls (mm->pattern2);
+
+      if (mm->ls_result2 == 0 || vec_len (mm->ls_result2) == 0)
+	{
+	  clib_warning ("stat segment lookup '%s' failed", (char *) mm->pattern2[0]);
+	  vec_free (mm->ls_result2);
+	  return -1;
+	}
     }
 
 again2:
-  stat_segment_access_start (&sa, sm);
+  if (stat_segment_access_start (&sa, sm) != STAT_SEGMENT_ACCESS_OK)
+    {
+      if (++drop_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again2;
+      clib_warning ("stat segment access failed after %u attempts", drop_attempts);
+      return -1;
+    }
 
   ep = vec_elt_at_index (sm->directory_vector, mm->ls_result2[0]);
   counters_by_thread = stat_segment_adjust (sm, ep->data);
@@ -264,8 +300,15 @@ again2:
 	}
     }
   /* Ugh, segment changed during access. Try again */
-  if (stat_segment_access_end (&sa, sm))
-    goto again2;
+  if (!stat_segment_access_end (&sa, sm))
+    {
+      if (++drop_attempts < MACTIME_STAT_MAX_ATTEMPTS)
+	goto again2;
+      clib_warning ("stat segment changed during %u reads, giving up", drop_attempts);
+      return -1;
+    }
+
+  return 0;
 }
 
 static u8 *
@@ -479,8 +522,8 @@ main (int argc, char **argv)
   while (1)
     {
       dump_mactime_table (mm);
-      scrape_stats_segment (mm);
-      print_device_table (mm);
+      if (scrape_stats_segment (mm) == 0)
+	print_device_table (mm);
       unix_sleep (5.0);
     }
   return 0;

@@ -323,6 +323,7 @@ static void
   (vl_api_ipfix_classify_stream_dump_t * mp)
 {
   flow_report_classify_main_t *fcm = &flow_report_classify_main;
+  flow_report_main_t *frm = &flow_report_main;
   vl_api_registration_t *reg;
   vl_api_ipfix_classify_stream_details_t *rmp;
 
@@ -332,7 +333,7 @@ static void
 
   rmp = vl_msg_api_alloc (sizeof (*rmp));
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (VL_API_IPFIX_CLASSIFY_STREAM_DETAILS);
+  rmp->_vl_msg_id = ntohs ((REPLY_MSG_ID_BASE) + VL_API_IPFIX_CLASSIFY_STREAM_DETAILS);
   rmp->context = mp->context;
   rmp->domain_id = htonl (fcm->domain_id);
   rmp->src_port = htons (fcm->src_port);
@@ -421,7 +422,7 @@ static void
     ipfix_classify_delete_table (table - fcm->tables);
 
 out:
-  REPLY_MACRO (VL_API_SET_IPFIX_CLASSIFY_STREAM_REPLY);
+  REPLY_MACRO (VL_API_IPFIX_CLASSIFY_TABLE_ADD_DEL_REPLY);
 }
 
 static void
@@ -429,13 +430,14 @@ send_ipfix_classify_table_details (u32 table_index,
 				   vl_api_registration_t * reg, u32 context)
 {
   flow_report_classify_main_t *fcm = &flow_report_classify_main;
+  flow_report_main_t *frm = &flow_report_main;
   vl_api_ipfix_classify_table_details_t *mp;
 
   ipfix_classify_table_t *table = &fcm->tables[table_index];
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (VL_API_IPFIX_CLASSIFY_TABLE_DETAILS);
+  mp->_vl_msg_id = ntohs ((REPLY_MSG_ID_BASE) + VL_API_IPFIX_CLASSIFY_TABLE_DETAILS);
   mp->context = context;
   mp->table_id = htonl (table->classify_table_index);
   mp->ip_version = (table->ip_version == 4) ? ADDRESS_IP4 : ADDRESS_IP6;

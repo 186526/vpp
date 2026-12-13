@@ -35,6 +35,7 @@ typedef struct
   u32 sw_if_index;
   u32 next_index;
   u32 session_index;
+  u8 identity;
 } det44_in2out_trace_t;
 
 #define foreach_det44_in2out_error                 \
@@ -65,8 +66,8 @@ format_det44_in2out_trace (u8 * s, va_list * args)
   CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
   det44_in2out_trace_t *t = va_arg (*args, det44_in2out_trace_t *);
 
-  s = format (s, "DET44_IN2OUT: sw_if_index %d, next index %d, session %d",
-	      t->sw_if_index, t->next_index, t->session_index);
+  s = format (s, "DET44_IN2OUT: sw_if_index %d, next index %d, session %d%s", t->sw_if_index,
+	      t->next_index, t->session_index, t->identity ? ", identity mapping" : "");
 
   return s;
 }
@@ -82,17 +83,20 @@ format_det44_in2out_trace (u8 * s, va_list * args)
  * @param[in,out] ip0            ip header
  * @param[out] p_proto           protocol used for matching
  * @param[out] p_value           address and port after NAT translation
- * @param[out] p_dont_translate  if packet should not be translated
+ * @param[out] p_dont_translate  if packet should not be translated, either
+ *                               because it is aimed at an interface address
+ *                               or holds an identity mapping
+ * @param[out] created           session was created by this packet
+ * @param[out] created_addr      inside address of the created session
+ * @param[out] identity          if a matching identity mapping was found
  * @param d                      optional parameter
  * @param e                      optional parameter
  */
 u32
-icmp_match_in2out_det (vlib_node_runtime_t * node,
-		       u32 thread_index, vlib_buffer_t * b0,
-		       ip4_header_t * ip0, ip4_address_t * addr,
-		       u16 * port, u32 * fib_index,
-		       nat_protocol_t * proto, void *d, void *e,
-		       u8 * dont_translate)
+icmp_match_in2out_det (vlib_node_runtime_t *node, u32 thread_index, vlib_buffer_t *b0,
+		       ip4_header_t *ip0, ip4_address_t *addr, u16 *port, u32 *fib_index,
+		       nat_protocol_t *proto, void *d, void *e, u8 *dont_translate, u8 *created,
+		       ip4_address_t *created_addr, u8 *identity)
 {
   det44_main_t *dm = &det44_main;
   vlib_main_t *vm = vlib_get_main ();
@@ -112,23 +116,25 @@ icmp_match_in2out_det (vlib_node_runtime_t * node,
   snat_det_session_t *ses0 = 0;
   ip4_address_t in_addr;
   u16 in_port;
+  u8 is_first_fragment;
   *dont_translate = 0;
+  *created = 0;
+  *identity = 0;
 
   icmp0 = (icmp46_header_t *) ip4_next_header (ip0);
   echo0 = (icmp_echo_header_t *) (icmp0 + 1);
   sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
   rx_fib_index0 = ip4_fib_table_get_index_for_sw_if_index (sw_if_index0);
+  is_first_fragment = ip4_get_fragment_offset (ip0) == 0;
 
-  if (!icmp_type_is_error_message
-      (vnet_buffer (b0)->ip.reass.icmp_type_or_tcp_flags))
+  /* Reassembly wrote the type of the first fragment only, so a later
+     fragment has no ICMP header to read and keeps the port of an ICMP
+     message without an echo header, as it did before. The error branch
+     needs both embedded headers after the ICMP header. */
+  if (is_first_fragment && icmp0->type != ICMP4_echo_request &&
+      clib_net_to_host_u16 (ip0->length) - ip4_header_bytes (ip0) >= 28)
     {
-      protocol = NAT_PROTOCOL_ICMP;
-      in_addr = ip0->src_address;
-      in_port = vnet_buffer (b0)->ip.reass.l4_src_port;
-    }
-  else
-    {
-      /* if error message, then it's not fragmented and we can access it */
+      /* an error message carries both headers past the ICMP header */
       inner_ip0 = (ip4_header_t *) (echo0 + 1);
       l4_header = ip4_next_header (inner_ip0);
       protocol = ip_proto_to_nat_proto (inner_ip0->protocol);
@@ -149,6 +155,21 @@ icmp_match_in2out_det (vlib_node_runtime_t * node,
 	  next0 = DET44_IN2OUT_NEXT_DROP;
 	  goto out;
 	}
+    }
+  else
+    {
+      protocol = NAT_PROTOCOL_ICMP;
+      in_addr = ip0->src_address;
+      in_port = is_first_fragment ? echo0->identifier : 0;
+    }
+
+  /* An identity mapping keeps the packet untranslated, so it has to be
+     routed by the outside FIB instead of the inside one. */
+  if (PREDICT_FALSE (det44_identity_mapping_match (in_addr, protocol, in_port) != 0))
+    {
+      *dont_translate = 1;
+      *identity = 1;
+      goto out;
     }
 
   mp0 = snat_det_map_by_user (&in_addr);
@@ -196,23 +217,22 @@ icmp_match_in2out_det (vlib_node_runtime_t * node,
 	  if (snat_det_get_ses_by_out (mp0, &in_addr, key0.as_u64))
 	    continue;
 
-	  ses0 =
-	    snat_det_ses_create (thread_index, mp0,
-				 &in_addr, echo0->identifier, &key0);
+	  ses0 = snat_det_ses_create (thread_index, mp0, &in_addr, ip0->protocol, echo0->identifier,
+				      &key0);
+	  if (PREDICT_FALSE (!ses0))
+	    {
+	      next0 = DET44_IN2OUT_NEXT_DROP;
+	      b0->error = node->errors[DET44_IN2OUT_ERROR_OUT_OF_PORTS];
+	      goto out;
+	    }
+
+	  *created = 1;
 	  break;
-	}
-      if (PREDICT_FALSE (!ses0))
-	{
-	  next0 = DET44_IN2OUT_NEXT_DROP;
-	  b0->error = node->errors[DET44_IN2OUT_ERROR_OUT_OF_PORTS];
-	  goto out;
 	}
     }
 
-  if (PREDICT_FALSE
-      (vnet_buffer (b0)->ip.reass.icmp_type_or_tcp_flags != ICMP4_echo_request
-       && !icmp_type_is_error_message (vnet_buffer (b0)->ip.
-				       reass.icmp_type_or_tcp_flags)))
+  if (PREDICT_FALSE (is_first_fragment && icmp0->type != ICMP4_echo_request &&
+		     !icmp_type_is_error_message (icmp0->type)))
     {
       b0->error = node->errors[DET44_IN2OUT_ERROR_BAD_ICMP_TYPE];
       next0 = DET44_IN2OUT_NEXT_DROP;
@@ -226,6 +246,8 @@ icmp_match_in2out_det (vlib_node_runtime_t * node,
 
 out:
   *proto = protocol;
+  if (*created)
+    *created_addr = in_addr;
   if (ses0)
     {
       *addr = new_addr0;
@@ -242,14 +264,11 @@ out:
 
 #ifndef CLIB_MARCH_VARIANT
 u32
-det44_icmp_in2out (vlib_buffer_t * b0,
-		   ip4_header_t * ip0,
-		   icmp46_header_t * icmp0,
-		   u32 sw_if_index0,
-		   u32 rx_fib_index0,
-		   vlib_node_runtime_t * node,
-		   u32 next0, u32 thread_index, void *d, void *e)
+det44_icmp_in2out (vlib_buffer_t *b0, ip4_header_t *ip0, icmp46_header_t *icmp0, u32 sw_if_index0,
+		   u32 rx_fib_index0, vlib_node_runtime_t *node, u32 next0, u32 thread_index,
+		   void *d, void *e, u8 *session_created, ip4_address_t *created_addr, u8 *identity)
 {
+  det44_main_t *dm = &det44_main;
   vlib_main_t *vm = vlib_get_main ();
   u16 old_id0, new_id0, port, checksum0, old_checksum0, new_checksum0;
   u32 new_addr0, old_addr0, next0_tmp, fib_index;
@@ -258,18 +277,28 @@ det44_icmp_in2out (vlib_buffer_t * b0,
   ip4_header_t *inner_ip0;
   ip4_address_t addr;
   void *l4_header;
-  u8 dont_translate;
+  u8 dont_translate, created, identity_found;
   ip_csum_t sum0;
   nat_protocol_t protocol;
 
+  *session_created = 0;
+  *identity = 0;
+  identity_found = 0;
   echo0 = (icmp_echo_header_t *) (icmp0 + 1);
-  next0_tmp = icmp_match_in2out_det (node, thread_index, b0, ip0,
-				     &addr, &port, &fib_index, &protocol,
-				     d, e, &dont_translate);
+  next0_tmp =
+    icmp_match_in2out_det (node, thread_index, b0, ip0, &addr, &port, &fib_index, &protocol, d, e,
+			   &dont_translate, &created, created_addr, &identity_found);
   if (next0_tmp != ~0)
     next0 = next0_tmp;
-  if (next0 == DET44_IN2OUT_NEXT_DROP || dont_translate)
+  if (next0 == DET44_IN2OUT_NEXT_DROP)
     goto out;
+  if (dont_translate)
+    {
+      *identity = identity_found;
+      if (PREDICT_FALSE (*identity))
+	det44_identity_mapping_bypass (b0, dm->outside_fib_index);
+      goto out;
+    }
 
   if (PREDICT_TRUE (!ip4_is_fragment (ip0)))
     {
@@ -295,7 +324,8 @@ det44_icmp_in2out (vlib_buffer_t * b0,
 			 src_address /* changed member */ );
   ip0->checksum = ip_csum_fold (sum0);
 
-  if (!vnet_buffer (b0)->ip.reass.is_non_first_fragment)
+  /* A non-first fragment has no ICMP header to rewrite. */
+  if (ip4_get_fragment_offset (ip0) == 0)
     {
       if (icmp0->checksum == 0)
 	icmp0->checksum = 0xffff;
@@ -384,6 +414,7 @@ det44_icmp_in2out (vlib_buffer_t * b0,
 
   if (vnet_buffer (b0)->sw_if_index[VLIB_TX] == ~0)
     vnet_buffer (b0)->sw_if_index[VLIB_TX] = fib_index;
+  *session_created = created;
 out:
   return next0;
 }
@@ -406,6 +437,28 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
   vlib_get_buffers (vm, from, b, n_left_from);
 
+  /* A stale or partly removed feature behaves as if the plugin were not
+     enabled for the packet: the frame is routed untouched through the
+     receiving interface's FIB, without translation or the enabled path's
+     checks. That is what det44_plugin_disable is trying to reach. */
+  if (PREDICT_FALSE (!plugin_enabled ()))
+    {
+      u32 i;
+      vlib_buffer_t **b0 = b;
+      vlib_buffer_t *buf;
+
+      for (i = 0; i < frame->n_vectors; i++)
+	{
+	  buf = b0[i];
+	  vnet_buffer (buf)->sw_if_index[VLIB_TX] =
+	    ip4_fib_table_get_index_for_sw_if_index (vnet_buffer (buf)->sw_if_index[VLIB_RX]);
+	  nexts[i] = DET44_IN2OUT_NEXT_LOOKUP;
+	}
+
+      vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+      return frame->n_vectors;
+    }
+
   while (n_left_from >= 2)
     {
       vlib_buffer_t *b0, *b1;
@@ -423,7 +476,12 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
       snat_det_map_t *mp0, *mp1;
       snat_det_session_t *ses0 = 0, *ses1 = 0;
       u32 rx_fib_index0, rx_fib_index1;
+      u8 created0 = 0, created1 = 0;
+      u8 session_created0 = 0, session_created1 = 0;
+      ip4_address_t icmp_addr0, icmp_addr1, out_addr0, out_addr1;
+      ip4_address_t in_addr0, in_addr1;
       icmp46_header_t *icmp0, *icmp1;
+      u8 identity0 = 0, identity1 = 0;
 
       b0 = *b;
       b++;
@@ -473,9 +531,23 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  icmp0 = (icmp46_header_t *) udp0;
 
 	  // TODO:
-	  next0 = det44_icmp_in2out (b0, ip0, icmp0, sw_if_index0,
-				     rx_fib_index0, node, next0,
-				     thread_index, &ses0, &mp0);
+	  next0 = det44_icmp_in2out (b0, ip0, icmp0, sw_if_index0, rx_fib_index0, node, next0,
+				     thread_index, &ses0, &mp0, &session_created0, &icmp_addr0,
+				     &identity0);
+	  if (PREDICT_FALSE (session_created0))
+	    {
+	      snat_det_session_addresses (mp0, ses0, &icmp_addr0, &out_addr0);
+	      nat_ipfix_logging_nat44_ses_create (thread_index, icmp_addr0.as_u32, out_addr0.as_u32,
+						  ses0->proto, ses0->in_port, ses0->out.out_port,
+						  dm->outside_fib_index);
+	    }
+	  goto trace0;
+	}
+
+      if (PREDICT_FALSE (det44_identity_mapping_match (ip0->src_address, proto0, tcp0->src) != 0))
+	{
+	  det44_identity_mapping_bypass (b0, dm->outside_fib_index);
+	  identity0 = 1;
 	  goto trace0;
 	}
 
@@ -506,26 +578,24 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 						      (tcp0->src)) %
 						     mp0->ports_per_host));
 
-	      if (snat_det_get_ses_by_out
-		  (mp0, &ip0->src_address, key0.as_u64))
+	      if (snat_det_get_ses_by_out (mp0, &ip0->src_address, key0.as_u64))
 		continue;
 
-	      ses0 =
-		snat_det_ses_create (thread_index, mp0, &ip0->src_address,
-				     tcp0->src, &key0);
+	      ses0 = snat_det_ses_create (thread_index, mp0, &ip0->src_address, ip0->protocol,
+					  tcp0->src, &key0);
 	      break;
 	    }
 	  if (PREDICT_FALSE (!ses0))
 	    {
 	      /* too many sessions for user, send ICMP error packet */
 	      vnet_buffer (b0)->sw_if_index[VLIB_TX] = (u32) ~ 0;
-	      icmp4_error_set_vnet_buffer (b0,
-					   ICMP4_destination_unreachable,
-					   ICMP4_destination_unreachable_destination_unreachable_host,
-					   0);
+	      icmp4_error_set_vnet_buffer (
+		b0, ICMP4_destination_unreachable,
+		ICMP4_destination_unreachable_destination_unreachable_host, 0);
 	      next0 = DET44_IN2OUT_NEXT_ICMP_ERROR;
 	      goto trace0;
 	    }
+	  created0 = 1;
 	}
 
       old_port0 = udp0->src_port;
@@ -552,7 +622,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	    ses0->state = DET44_SESSION_TCP_FIN_WAIT;
 	  else if (tcp0->flags & TCP_FLAG_ACK
 		   && ses0->state == DET44_SESSION_TCP_FIN_WAIT)
-	    snat_det_ses_close (mp0, ses0);
+	    snat_det_ses_close (thread_index, mp0, ses0);
 	  else if (tcp0->flags & TCP_FLAG_FIN
 		   && ses0->state == DET44_SESSION_TCP_CLOSE_WAIT)
 	    ses0->state = DET44_SESSION_TCP_LAST_ACK;
@@ -604,6 +674,16 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  break;
 	}
 
+      if (PREDICT_FALSE (created0))
+	{
+	  /* The header holds the translated address by now, so take both
+	     addresses from the session, as the ICMP path does. */
+	  snat_det_session_addresses (mp0, ses0, &in_addr0, &out_addr0);
+	  nat_ipfix_logging_nat44_ses_create (thread_index, in_addr0.as_u32, out_addr0.as_u32,
+					      ses0->proto, ses0->in_port, ses0->out.out_port,
+					      dm->outside_fib_index);
+	}
+
     trace0:
       if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
 			 && (b0->flags & VLIB_BUFFER_IS_TRACED)))
@@ -613,6 +693,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  t->sw_if_index = sw_if_index0;
 	  t->next_index = next0;
 	  t->session_index = ~0;
+	  t->identity = identity0;
 	  if (ses0)
 	    t->session_index = ses0 - mp0->sessions;
 	}
@@ -643,9 +724,23 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	    ip4_fib_table_get_index_for_sw_if_index (sw_if_index1);
 	  icmp1 = (icmp46_header_t *) udp1;
 
-	  next1 = det44_icmp_in2out (b1, ip1, icmp1, sw_if_index1,
-				     rx_fib_index1, node, next1,
-				     thread_index, &ses1, &mp1);
+	  next1 = det44_icmp_in2out (b1, ip1, icmp1, sw_if_index1, rx_fib_index1, node, next1,
+				     thread_index, &ses1, &mp1, &session_created1, &icmp_addr1,
+				     &identity1);
+	  if (PREDICT_FALSE (session_created1))
+	    {
+	      snat_det_session_addresses (mp1, ses1, &icmp_addr1, &out_addr1);
+	      nat_ipfix_logging_nat44_ses_create (thread_index, icmp_addr1.as_u32, out_addr1.as_u32,
+						  ses1->proto, ses1->in_port, ses1->out.out_port,
+						  dm->outside_fib_index);
+	    }
+	  goto trace1;
+	}
+
+      if (PREDICT_FALSE (det44_identity_mapping_match (ip1->src_address, proto1, tcp1->src) != 0))
+	{
+	  det44_identity_mapping_bypass (b1, dm->outside_fib_index);
+	  identity1 = 1;
 	  goto trace1;
 	}
 
@@ -676,26 +771,24 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 						      (tcp1->src)) %
 						     mp1->ports_per_host));
 
-	      if (snat_det_get_ses_by_out
-		  (mp1, &ip1->src_address, key1.as_u64))
+	      if (snat_det_get_ses_by_out (mp1, &ip1->src_address, key1.as_u64))
 		continue;
 
-	      ses1 =
-		snat_det_ses_create (thread_index, mp1, &ip1->src_address,
-				     tcp1->src, &key1);
+	      ses1 = snat_det_ses_create (thread_index, mp1, &ip1->src_address, ip1->protocol,
+					  tcp1->src, &key1);
 	      break;
 	    }
 	  if (PREDICT_FALSE (!ses1))
 	    {
 	      /* too many sessions for user, send ICMP error packet */
 	      vnet_buffer (b1)->sw_if_index[VLIB_TX] = (u32) ~ 0;
-	      icmp4_error_set_vnet_buffer (b1,
-					   ICMP4_destination_unreachable,
-					   ICMP4_destination_unreachable_destination_unreachable_host,
-					   0);
+	      icmp4_error_set_vnet_buffer (
+		b1, ICMP4_destination_unreachable,
+		ICMP4_destination_unreachable_destination_unreachable_host, 0);
 	      next1 = DET44_IN2OUT_NEXT_ICMP_ERROR;
 	      goto trace1;
 	    }
+	  created1 = 1;
 	}
 
       old_port1 = udp1->src_port;
@@ -722,7 +815,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	    ses1->state = DET44_SESSION_TCP_FIN_WAIT;
 	  else if (tcp1->flags & TCP_FLAG_ACK
 		   && ses1->state == DET44_SESSION_TCP_FIN_WAIT)
-	    snat_det_ses_close (mp1, ses1);
+	    snat_det_ses_close (thread_index, mp1, ses1);
 	  else if (tcp1->flags & TCP_FLAG_FIN
 		   && ses1->state == DET44_SESSION_TCP_CLOSE_WAIT)
 	    ses1->state = DET44_SESSION_TCP_LAST_ACK;
@@ -774,6 +867,16 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  break;
 	}
 
+      if (PREDICT_FALSE (created1))
+	{
+	  /* The header holds the translated address by now, so take both
+	     addresses from the session, as the ICMP path does. */
+	  snat_det_session_addresses (mp1, ses1, &in_addr1, &out_addr1);
+	  nat_ipfix_logging_nat44_ses_create (thread_index, in_addr1.as_u32, out_addr1.as_u32,
+					      ses1->proto, ses1->in_port, ses1->out.out_port,
+					      dm->outside_fib_index);
+	}
+
     trace1:
       if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
 			 && (b1->flags & VLIB_BUFFER_IS_TRACED)))
@@ -783,6 +886,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  t->sw_if_index = sw_if_index1;
 	  t->next_index = next1;
 	  t->session_index = ~0;
+	  t->identity = identity1;
 	  if (ses1)
 	    t->session_index = ses1 - mp1->sessions;
 	}
@@ -812,6 +916,11 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
       snat_det_session_t *ses0 = 0;
       u32 rx_fib_index0;
       icmp46_header_t *icmp0;
+      u8 created0 = 0;
+      u8 session_created0 = 0;
+      ip4_address_t icmp_addr0, out_addr0;
+      ip4_address_t in_addr0;
+      u8 identity0 = 0;
 
       b0 = *b;
       b++;
@@ -841,9 +950,23 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	    ip4_fib_table_get_index_for_sw_if_index (sw_if_index0);
 	  icmp0 = (icmp46_header_t *) udp0;
 
-	  next0 = det44_icmp_in2out (b0, ip0, icmp0, sw_if_index0,
-				     rx_fib_index0, node, next0,
-				     thread_index, &ses0, &mp0);
+	  next0 = det44_icmp_in2out (b0, ip0, icmp0, sw_if_index0, rx_fib_index0, node, next0,
+				     thread_index, &ses0, &mp0, &session_created0, &icmp_addr0,
+				     &identity0);
+	  if (PREDICT_FALSE (session_created0))
+	    {
+	      snat_det_session_addresses (mp0, ses0, &icmp_addr0, &out_addr0);
+	      nat_ipfix_logging_nat44_ses_create (thread_index, icmp_addr0.as_u32, out_addr0.as_u32,
+						  ses0->proto, ses0->in_port, ses0->out.out_port,
+						  dm->outside_fib_index);
+	    }
+	  goto trace00;
+	}
+
+      if (PREDICT_FALSE (det44_identity_mapping_match (ip0->src_address, proto0, tcp0->src) != 0))
+	{
+	  det44_identity_mapping_bypass (b0, dm->outside_fib_index);
+	  identity0 = 1;
 	  goto trace00;
 	}
 
@@ -874,26 +997,24 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 						      (tcp0->src)) %
 						     mp0->ports_per_host));
 
-	      if (snat_det_get_ses_by_out
-		  (mp0, &ip0->src_address, key0.as_u64))
+	      if (snat_det_get_ses_by_out (mp0, &ip0->src_address, key0.as_u64))
 		continue;
 
-	      ses0 =
-		snat_det_ses_create (thread_index, mp0, &ip0->src_address,
-				     tcp0->src, &key0);
+	      ses0 = snat_det_ses_create (thread_index, mp0, &ip0->src_address, ip0->protocol,
+					  tcp0->src, &key0);
 	      break;
 	    }
 	  if (PREDICT_FALSE (!ses0))
 	    {
 	      /* too many sessions for user, send ICMP error packet */
 	      vnet_buffer (b0)->sw_if_index[VLIB_TX] = (u32) ~ 0;
-	      icmp4_error_set_vnet_buffer (b0,
-					   ICMP4_destination_unreachable,
-					   ICMP4_destination_unreachable_destination_unreachable_host,
-					   0);
+	      icmp4_error_set_vnet_buffer (
+		b0, ICMP4_destination_unreachable,
+		ICMP4_destination_unreachable_destination_unreachable_host, 0);
 	      next0 = DET44_IN2OUT_NEXT_ICMP_ERROR;
 	      goto trace00;
 	    }
+	  created0 = 1;
 	}
 
       old_port0 = udp0->src_port;
@@ -920,7 +1041,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	    ses0->state = DET44_SESSION_TCP_FIN_WAIT;
 	  else if (tcp0->flags & TCP_FLAG_ACK
 		   && ses0->state == DET44_SESSION_TCP_FIN_WAIT)
-	    snat_det_ses_close (mp0, ses0);
+	    snat_det_ses_close (thread_index, mp0, ses0);
 	  else if (tcp0->flags & TCP_FLAG_FIN
 		   && ses0->state == DET44_SESSION_TCP_CLOSE_WAIT)
 	    ses0->state = DET44_SESSION_TCP_LAST_ACK;
@@ -972,6 +1093,16 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  break;
 	}
 
+      if (PREDICT_FALSE (created0))
+	{
+	  /* The header holds the translated address by now, so take both
+	     addresses from the session, as the ICMP path does. */
+	  snat_det_session_addresses (mp0, ses0, &in_addr0, &out_addr0);
+	  nat_ipfix_logging_nat44_ses_create (thread_index, in_addr0.as_u32, out_addr0.as_u32,
+					      ses0->proto, ses0->in_port, ses0->out.out_port,
+					      dm->outside_fib_index);
+	}
+
     trace00:
       if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
 			 && (b0->flags & VLIB_BUFFER_IS_TRACED)))
@@ -981,6 +1112,7 @@ VLIB_NODE_FN (det44_in2out_node) (vlib_main_t * vm,
 	  t->sw_if_index = sw_if_index0;
 	  t->next_index = next0;
 	  t->session_index = ~0;
+	  t->identity = identity0;
 	  if (ses0)
 	    t->session_index = ses0 - mp0->sessions;
 	}

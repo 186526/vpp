@@ -1205,14 +1205,30 @@ ip6_tcp_udp_icmp_bad_length (vlib_main_t * vm, vlib_buffer_t * p0)
 
   ip6_hop_by_hop_ext_t *ext_hdr = (ip6_hop_by_hop_ext_t *) data_this_buffer;
 
-  /* validate really icmp6 next */
-
-  if (!(ext_hdr->next_hdr == IP_PROTOCOL_ICMP6)
-      || (ext_hdr->next_hdr == IP_PROTOCOL_UDP))
+  /*
+   * A hop-by-hop header names the protocol it transports; any other packet
+   * names it in the IPv6 header, and the bytes behind that header are the
+   * transport header rather than a next header field.
+   */
+  u8 protocol = ip0->protocol;
+  if (protocol == IP_PROTOCOL_IP6_HOP_BY_HOP_OPTIONS)
+    protocol = ext_hdr->next_hdr;
+  else if (protocol != IP_PROTOCOL_UDP)
     return 0;
 
-
   payload_length_host_byte_order = clib_net_to_host_u16 (ip0->payload_length);
+
+  /*
+   * Only a chain shorter than the length the IPv6 header claims is malformed:
+   * bytes past payload_length are trailing data the receiver ignores, so they
+   * do not make the packet bad.
+   */
+  if (protocol == IP_PROTOCOL_UDP)
+    return vlib_buffer_length_in_chain (vm, p0) < headers_size + payload_length_host_byte_order;
+
+  if (protocol != IP_PROTOCOL_ICMP6)
+    return 0;
+
   n_bytes_left = n_this_buffer = payload_length_host_byte_order;
 
 
@@ -1231,6 +1247,58 @@ ip6_tcp_udp_icmp_bad_length (vlib_main_t * vm, vlib_buffer_t * p0)
     return 0;
   else
     return 1;
+}
+
+/*
+ * Attached export copies the receive entry of a local prefix into every
+ * importing table, and the copied entry keeps naming the interface of the
+ * exporting table. A receive DPO speaks for its address only in the table
+ * its interface belongs to, so an entry imported into another table must
+ * not terminate the packet there.
+ *
+ * A link-local destination depends on the table flag test below; that test
+ * is what keeps link-local termination working. The ip6-link-local DPO
+ * rewrites the packet's transmit interface to the receiving interface's own
+ * link-local table (ip6_ll_fib_get), and the lookup in that table sets
+ * ip.fib_index to it. The equality test above compares against the
+ * interface's ordinary table, so it always fails on this path, and only the
+ * FIB_TABLE_FLAG_IP6_LL test lets a link-local receive through.
+ *
+ * That exemption is not a hole. A link-local table carries table id ~0, so
+ * no table id names one, and attached export cannot import into one: a
+ * link-local prefix is never imported, and the fe80::/10 route that sends
+ * link-local packets to the link-local DPO carries
+ * FIB_ENTRY_FLAG_NO_ATTACHED_EXPORT. A packet the lookup finds in a
+ * link-local table therefore belongs to the interface whose table it is.
+ */
+static_always_inline u8
+ip6_receive_dpo_crosses_table (const receive_dpo_t *rd, u32 fib_index)
+{
+  const fib_table_t *ft;
+
+  if (rd->rd_sw_if_index == ~0)
+    return 0;
+
+  if (ip6_fib_table_get_index_for_sw_if_index (rd->rd_sw_if_index) == fib_index)
+    return 0;
+
+  ft = fib_table_get_or_null (fib_index, FIB_PROTOCOL_IP6);
+
+  return (ft == NULL || !(ft->ft_flags & FIB_TABLE_FLAG_IP6_LL));
+}
+
+/*
+ * The guard runs after the transmit interface override has been applied to
+ * ip.fib_index, so that field names the table the packet is looked up in.
+ */
+static_always_inline vl_counter_ip6_enum_t
+ip6_local_receive_error (const receive_dpo_t *rd, vlib_buffer_t *b, vl_counter_ip6_enum_t error)
+{
+  if (PREDICT_FALSE (ip6_receive_dpo_crosses_table (rd, vnet_buffer (b)->ip.fib_index)) &&
+      error == IP6_ERROR_UNKNOWN_PROTOCOL)
+    return IP6_ERROR_DST_LOOKUP_MISS;
+
+  return error;
 }
 
 always_inline uword
@@ -1444,6 +1512,14 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		vnet_buffer (b[0])->ip.rx_sw_if_index = rd0->rd_sw_if_index;
 	      if (rd1->rd_sw_if_index != ~0)
 		vnet_buffer (b[1])->ip.rx_sw_if_index = rd1->rd_sw_if_index;
+
+	      /*
+	       * The L4 checksum check above rewrites error back to
+	       * IP6_ERROR_UNKNOWN_PROTOCOL, so the rejection is applied here,
+	       * after it, or it would be lost.
+	       */
+	      error[0] = ip6_local_receive_error (rd0, b[0], error[0]);
+	      error[1] = ip6_local_receive_error (rd1, b[1], error[1]);
 	    }
 	}			/* head_of_feature_arc */
 
@@ -1584,6 +1660,8 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      rd = receive_dpo_get (vnet_buffer (b[0])->ip.adj_index[VLIB_TX]);
 	      if (rd->rd_sw_if_index != ~0)
 		vnet_buffer (b[0])->ip.rx_sw_if_index = rd->rd_sw_if_index;
+
+	      error = ip6_local_receive_error (rd, b[0], error);
 	    }
 	}			/* head_of_feature_arc */
 
@@ -1739,6 +1817,15 @@ ip6_mtu_check (vlib_buffer_t * b, u16 packet_bytes,
 				       adj_packet_bytes);
 	  *next = IP6_REWRITE_NEXT_ICMP_ERROR;
 	}
+    }
+  else if (adj_packet_bytes < 1280 && packet_bytes > adj_packet_bytes)
+    {
+      /*
+       * The mtu field of a packet too big message may not be below 1280,
+       * so an mtu that small is reported by dropping the packet.
+       */
+      *error = IP6_ERROR_MTU_EXCEEDED;
+      *next = IP6_REWRITE_NEXT_DROP;
     }
 }
 
@@ -2735,7 +2822,7 @@ ip6_hbh_unregister_option (u8 option)
   bool found = false;
   for (i = 0; i < 256; i++)
     {
-      if (hm->options[option])
+      if (hm->options[i])
 	{
 	  found = true;
 	  break;
@@ -2796,6 +2883,7 @@ ip6_lookup_init (vlib_main_t * vm)
   return error;
 }
 
+__clib_export extern vlib_init_function_t *VLIB_INIT_FUNCTION_SYMBOL (ip6_lookup_init);
 VLIB_INIT_FUNCTION (ip6_lookup_init);
 
 static clib_error_t *
@@ -2990,7 +3078,7 @@ vnet_set_ip6_classify_intfc (vlib_main_t *vm, u32 sw_if_index, u32 table_index)
   if (table_index != ~0 && pool_is_free_index (cm->tables, table_index))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  vec_validate (lm->classify_table_index_by_sw_if_index, sw_if_index);
+  vec_validate_init_empty (lm->classify_table_index_by_sw_if_index, sw_if_index, ~0);
   lm->classify_table_index_by_sw_if_index[sw_if_index] = table_index;
 
   if_addr = ip6_interface_first_address (ipm, sw_if_index);
@@ -3004,8 +3092,7 @@ vnet_set_ip6_classify_intfc (vlib_main_t *vm, u32 sw_if_index, u32 table_index)
       };
       u32 fib_index;
 
-      fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4,
-						       sw_if_index);
+      fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP6, sw_if_index);
       if (table_index != (u32) ~ 0)
 	{
 	  dpo_id_t dpo = DPO_INVALID;

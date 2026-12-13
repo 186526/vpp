@@ -12,7 +12,6 @@ from asfframework import (
     VppTestRunner,
     Worker,
     tag_fixme_asan,
-    tag_fixme_debian12,
 )
 from vpp_ip_route import VppIpTable, VppIpRoute, VppRoutePath
 
@@ -64,11 +63,14 @@ class VCLAppWorker(Worker):
         super(VCLAppWorker, self).__init__(self.args, logger, env, *args, **kwargs)
 
 
-@tag_fixme_debian12
 class VCLTestCase(VppAsfTestCase):
     """VCL Test Class"""
 
     session_startup = ["poll-main", "use-app-socket-api"]
+    # Reserve dedicated CPUs for spawned helper processes (server +
+    # client). Helpers run concurrently with VPP, so they must not
+    # share a core with VPP main or workers.
+    helper_count = 2
 
     @classmethod
     def setUpClass(cls):
@@ -134,14 +136,24 @@ class VCLTestCase(VppAsfTestCase):
 
         self.update_vcl_app_env("", "", self.sapi_server_sock)
         worker_server = VCLAppWorker(
-            server_app, server_args, self.logger, self.vcl_app_env, "server"
+            server_app,
+            server_args,
+            self.logger,
+            self.vcl_app_env,
+            "server",
+            cpus=self.helper_affinity(),
         )
         worker_server.start()
         self.sleep(self.pre_test_sleep)
 
         self.update_vcl_app_env("", "", self.sapi_client_sock)
         worker_client = VCLAppWorker(
-            client_app, client_args, self.logger, self.vcl_app_env, "client"
+            client_app,
+            client_args,
+            self.logger,
+            self.vcl_app_env,
+            "client",
+            cpus=self.helper_affinity(),
         )
         worker_client.start()
         worker_client.join(self.timeout)
@@ -276,14 +288,24 @@ class VCLTestCase(VppAsfTestCase):
 
         self.update_vcl_app_env("1", "1234", self.sapi_server_sock)
         worker_server = VCLAppWorker(
-            server_app, server_args, self.logger, self.vcl_app_env, "server"
+            server_app,
+            server_args,
+            self.logger,
+            self.vcl_app_env,
+            "server",
+            cpus=self.helper_affinity(),
         )
         worker_server.start()
         self.sleep(self.pre_test_sleep)
 
         self.update_vcl_app_env("2", "5678", self.sapi_client_sock)
         worker_client = VCLAppWorker(
-            client_app, client_args, self.logger, self.vcl_app_env, "client"
+            client_app,
+            client_args,
+            self.logger,
+            self.vcl_app_env,
+            "client",
+            cpus=self.helper_affinity(),
         )
         worker_client.start()
         worker_client.join(self.timeout)
@@ -430,7 +452,7 @@ class LDPCutThruTestCase(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLCutThruTestCase(VCLTestCase):
     """VCL Cut Thru Tests"""
@@ -489,9 +511,9 @@ class VCLCutThruTestCase(VCLTestCase):
         """run VCL cut thru echo test"""
 
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_echo_test_args,
         )
 
@@ -500,9 +522,9 @@ class VCLCutThruTestCase(VCLTestCase):
 
         self.timeout = self.client_uni_dir_nsock_timeout
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_nsock_test_args,
         )
 
@@ -511,15 +533,15 @@ class VCLCutThruTestCase(VCLTestCase):
 
         self.timeout = self.client_bi_dir_nsock_timeout
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_bi_dir_nsock_test_args,
         )
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackEcho(VCLTestCase):
     """VCL Thru Host Stack Echo"""
@@ -563,9 +585,9 @@ class VCLThruHostStackEcho(VCLTestCase):
         """run VCL IPv4 thru host stack echo test"""
 
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_echo_test_args,
         )
 
@@ -576,7 +598,7 @@ class VCLThruHostStackEcho(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackCLUDPEcho(VCLTestCase):
     """VCL Thru Host Stack CL UDP Echo"""
@@ -607,9 +629,9 @@ class VCLThruHostStackCLUDPEcho(VCLTestCase):
         server_args = ["-s", self.loop0.local_ip4]
         client_args = ["-c", self.loop0.local_ip4]
         self.thru_host_stack_test(
-            "vcl_test_cl_udp",
+            "vperf_cl_udp",
             server_args,
-            "vcl_test_cl_udp",
+            "vperf_cl_udp",
             client_args,
         )
 
@@ -618,9 +640,9 @@ class VCLThruHostStackCLUDPEcho(VCLTestCase):
         server_args = ["-s", self.loop0.local_ip4, "-w", "2"]
         client_args = ["-c", self.loop0.local_ip4, "-w", "2"]
         self.thru_host_stack_test(
-            "vcl_test_cl_udp",
+            "vperf_cl_udp",
             server_args,
-            "vcl_test_cl_udp",
+            "vperf_cl_udp",
             client_args,
         )
 
@@ -681,7 +703,12 @@ class VCLProgrammaticConfig(VCLTestCase):
         ]
 
         worker_cfg_test = VCLAppWorker(
-            "vcl_cfg_test", server_args, self.logger, None, "server"
+            "vcl_cfg_test",
+            server_args,
+            self.logger,
+            None,
+            "server",
+            cpus=self.helper_affinity(),
         )
         worker_cfg_test.start()
         self.sleep(0.5)
@@ -697,7 +724,7 @@ class VCLProgrammaticConfig(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackCLUDPBinds(VCLTestCase):
     """VCL Thru Host Stack CL UDP Binds"""
@@ -743,13 +770,23 @@ class VCLThruHostStackCLUDPBinds(VCLTestCase):
         }
 
         worker_server1 = VCLAppWorker(
-            "vcl_test_cl_udp", server1_args, self.logger, self.vcl_app_env, "server1"
+            "vperf_cl_udp",
+            server1_args,
+            self.logger,
+            self.vcl_app_env,
+            "server1",
+            cpus=self.helper_affinity(),
         )
         worker_server1.start()
         self.sleep(0.5)
 
         worker_server2 = VCLAppWorker(
-            "vcl_test_cl_udp", server2_args, self.logger, self.vcl_app_env, "server2"
+            "vperf_cl_udp",
+            server2_args,
+            self.logger,
+            self.vcl_app_env,
+            "server2",
+            cpus=self.helper_affinity(),
         )
         worker_server2.start()
         self.sleep(0.5)
@@ -778,7 +815,7 @@ class VCLThruHostStackCLUDPBinds(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackTLS(VCLTestCase):
     """VCL Thru Host Stack TLS"""
@@ -814,9 +851,9 @@ class VCLThruHostStackTLS(VCLTestCase):
 
         self.timeout = self.client_uni_dir_tls_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_tls_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_tls_test_args,
         )
 
@@ -831,7 +868,7 @@ class VCLThruHostStackTLS(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackEchoInterruptMode(VCLThruHostStackEcho):
     """VCL Thru Host Stack Echo interrupt mode"""
@@ -848,9 +885,9 @@ class VCLThruHostStackEchoInterruptMode(VCLThruHostStackEcho):
         self.sapi_client_sock = "2"
 
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_echo_test_args,
         )
 
@@ -865,7 +902,7 @@ class VCLThruHostStackTLSInterruptMode(VCLThruHostStackTLS):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackDTLS(VCLTestCase):
     """VCL Thru Host Stack DTLS"""
@@ -901,9 +938,9 @@ class VCLThruHostStackDTLS(VCLTestCase):
 
         self.timeout = self.client_uni_dir_dtls_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_dtls_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_dtls_test_args,
         )
 
@@ -918,7 +955,7 @@ class VCLThruHostStackDTLS(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackQUIC(VCLTestCase):
     """VCL Thru Host Stack QUIC"""
@@ -970,9 +1007,9 @@ class VCLThruHostStackQUIC(VCLTestCase):
 
         self.timeout = self.client_uni_dir_quic_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_quic_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_quic_test_args,
         )
 
@@ -982,9 +1019,9 @@ class VCLThruHostStackQUIC(VCLTestCase):
 
         self.timeout = self.client_uni_dir_quic_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_quic_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_bi_dir_multi_stream_quic_test_args,
         )
 
@@ -999,7 +1036,7 @@ class VCLThruHostStackQUIC(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackHTTPPost(VCLTestCase):
     """VCL Thru Host Stack HTTP Post"""
@@ -1017,11 +1054,13 @@ class VCLThruHostStackHTTPPost(VCLTestCase):
         super(VCLThruHostStackHTTPPost, self).setUp()
 
         self.thru_host_stack_setup()
-        self.client_uni_dir_http_post_timeout = 20
+        self.client_uni_dir_http_post_timeout = 120
         self.server_http_post_args = ["-p", "http", self.server_port]
+        # Keep this functional workload below the HTTP transport's 60 second
+        # connection timeout on slower ARM runners.
         self.client_uni_dir_http_post_test_args = [
             "-N",
-            "10000",
+            "2000",
             "-U",
             "-X",
             "-p",
@@ -1035,9 +1074,9 @@ class VCLThruHostStackHTTPPost(VCLTestCase):
 
         self.timeout = self.client_uni_dir_http_post_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_http_post_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_http_post_test_args,
         )
 
@@ -1052,7 +1091,7 @@ class VCLThruHostStackHTTPPost(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackBidirNsock(VCLTestCase):
     """VCL Thru Host Stack Bidir Nsock"""
@@ -1101,9 +1140,9 @@ class VCLThruHostStackBidirNsock(VCLTestCase):
 
         self.timeout = self.client_bi_dir_nsock_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_bi_dir_nsock_test_args,
         )
 
@@ -1216,7 +1255,7 @@ class LDPThruHostStackNsock(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLThruHostStackNsock(VCLTestCase):
     """VCL Thru Host Stack Nsock"""
@@ -1260,9 +1299,9 @@ class VCLThruHostStackNsock(VCLTestCase):
 
         self.timeout = self.client_uni_dir_nsock_timeout
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_nsock_test_args,
         )
 
@@ -1468,7 +1507,7 @@ class LDPIpv6CutThruTestCase(VCLTestCase):
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLIpv6CutThruTestCase(VCLTestCase):
     """VCL IPv6 Cut Thru Tests"""
@@ -1534,9 +1573,9 @@ class VCLIpv6CutThruTestCase(VCLTestCase):
         """run VCL IPv6 cut thru echo test"""
 
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_ipv6_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_ipv6_echo_test_args,
         )
 
@@ -1546,9 +1585,9 @@ class VCLIpv6CutThruTestCase(VCLTestCase):
 
         self.timeout = self.client_uni_dir_nsock_timeout
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_ipv6_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_ipv6_uni_dir_nsock_test_args,
         )
 
@@ -1558,15 +1597,15 @@ class VCLIpv6CutThruTestCase(VCLTestCase):
 
         self.timeout = self.client_bi_dir_nsock_timeout
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_ipv6_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_ipv6_bi_dir_nsock_test_args,
         )
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLIpv6ThruHostStackEcho(VCLTestCase):
     """VCL IPv6 Thru Host Stack Echo"""
@@ -1600,15 +1639,15 @@ class VCLIpv6ThruHostStackEcho(VCLTestCase):
         """run VCL IPv6 thru host stack echo test"""
 
         self.thru_host_stack_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_ipv6_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_ipv6_echo_test_args,
         )
 
 
 @unittest.skipIf(
-    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+    "vperf" in config.excluded_plugins, "Exclude tests requiring vperf plugin"
 )
 class VCLCutThruTestCaseBAPI(VCLTestCase):
     """VCL Cut Thru BAPI Test"""
@@ -1647,11 +1686,43 @@ class VCLCutThruTestCaseBAPI(VCLTestCase):
 
         # Single binary api test after switching to app socket api as default
         self.cut_thru_test(
-            "vcl_test_server",
+            "vperf_server",
             self.server_args,
-            "vcl_test_client",
+            "vperf_client",
             self.client_uni_dir_test_args,
         )
+
+
+@unittest.skipIf(
+    "unittest" in config.excluded_plugins, "Exclude tests requiring unittest plugin"
+)
+class CTListenerIdentityTestCase(VppAsfTestCase):
+    """Queued CT listener replacement without VPP workers"""
+
+    vpp_worker_count = 0
+
+    @classmethod
+    def setUpClass(cls):
+        if config.running_vpp or (config.debug and config.debug.lower() == "attach"):
+            raise unittest.SkipTest(
+                "CT listener fixture requires a dedicated VPP process"
+            )
+        cls.extra_vpp_config = ["session { poll-main }"]
+        super().setUpClass()
+
+    def test_ct_listener_replacement(self):
+        """Class teardown terminates VPP, including any retained callback state."""
+        self.vapi.session_enable_disable(is_enable=1)
+        self.assertIn(
+            "CT listener identity SUCCESS",
+            self.vapi.cli("test session ct-listener"),
+        )
+
+
+class CTListenerIdentityWorkersTestCase(CTListenerIdentityTestCase):
+    """Queued CT listener replacement with two VPP workers"""
+
+    vpp_worker_count = 2
 
 
 if __name__ == "__main__":

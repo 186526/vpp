@@ -115,19 +115,9 @@ cnat_snat_policy_entry_init (cnat_snat_policy_entry_t *cpe)
     return; /* already initialized */
 
   int i;
+  /* Precompute the mask for every prefix length (0..128) */
   for (i = 0; i < ARRAY_LEN (excluded_pfx->ip_masks); i++)
-    {
-      u32 j, i0, i1;
-
-      i0 = i / 32;
-      i1 = i % 32;
-
-      for (j = 0; j < i0; j++)
-	excluded_pfx->ip_masks[i].as_u32[j] = ~0;
-
-      if (i1)
-	excluded_pfx->ip_masks[i].as_u32[i0] = clib_host_to_net_u32 (pow2_mask (i1) << (32 - i1));
-    }
+    ip6_address_mask_from_width (&excluded_pfx->ip_masks[i], i);
   clib_bihash_init_24_8 (&excluded_pfx->ip_hash, "snat prefixes", cm->snat_hash_buckets,
 			 cm->snat_hash_memory);
   clib_bihash_set_kvp_format_fn_24_8 (&excluded_pfx->ip_hash, format_cnat_snat_prefix);
@@ -145,6 +135,11 @@ cnat_snat_policy_entry_cleanup (cnat_snat_policy_entry_t *cpe)
       clib_bihash_free_24_8 (&excluded_pfx->ip_hash);
       for (int i = 0; i < CNAT_N_SNAT_IF_MAP; i++)
 	clib_bitmap_free (cpe->interface_maps[i]);
+      for (int i = 0; i < ARRAY_LEN (excluded_pfx->meta); i++)
+	{
+	  vec_free (excluded_pfx->meta[i].prefix_lengths_in_search_order);
+	  clib_bitmap_free (excluded_pfx->meta[i].non_empty_dst_address_length_bitmap);
+	}
     }
 }
 
@@ -161,9 +156,15 @@ cnat_snat_policy_add_del_if (u32 sw_if_index, u8 is_add,
   if (!cpe)
     return VNET_API_ERROR_FEATURE_DISABLED;
 
+  /*
+   * Make the del path re-entrant: if the entry has never been
+   * initialized (no add ever happened on this family), a disable
+   * becomes a no-op rather than an error. The add path is already
+   * idempotent via the lazy-init guard inside
+   * cnat_snat_policy_entry_init().
+   */
   if (!is_add && !cnat_snat_policy_entry_is_init (cpe))
-    return VNET_API_ERROR_NO_SUCH_ENTRY;
-
+    return 0;
   cnat_snat_policy_entry_init (cpe);
 
   clib_bitmap_t **map = &cpe->interface_maps[table];
@@ -259,7 +260,7 @@ cnat_search_snat_prefix__ (cnat_snat_policy_entry_t *cpe, ip_address_family_t af
   const u16 *plen;
   vec_foreach (plen, table->meta[af].prefix_lengths_in_search_order)
     {
-      ASSERT (*plen >= 0 && *plen <= 128);
+      ASSERT (*plen <= 128);
       const ip6_address_t *mask = &table->ip_masks[*plen];
 
       /* As lengths are decreasing, masks are increasingly specific. */
@@ -431,7 +432,8 @@ cnat_snat_policy_add_pfx (cnat_snat_policy_entry_t *cpe, ip_prefix_t *pfx, const
 			  u8 is_src)
 {
   /* All packets destined to this prefix won't be source-NAT-ed */
-  ASSERT (cpe);
+  if (!cpe)
+    return VNET_API_ERROR_FEATURE_DISABLED;
 
   cnat_snat_policy_entry_init (cpe);
 
@@ -456,10 +458,17 @@ cnat_snat_policy_add_pfx (cnat_snat_policy_entry_t *cpe, ip_prefix_t *pfx, const
 __clib_export int
 cnat_snat_policy_del_pfx (cnat_snat_policy_entry_t *cpe, ip_prefix_t *pfx, u8 is_src)
 {
-  ASSERT (cpe);
+  if (!cpe)
+    return VNET_API_ERROR_FEATURE_DISABLED;
 
+  /*
+   * Make the del path re-entrant: if the entry has never been
+   * initialized, removing a prefix is a no-op (there is nothing to
+   * remove). Likewise, a missing bihash entry is treated as a no-op
+   * rather than an error so callers can safely retry deletes.
+   */
   if (!cnat_snat_policy_entry_is_init (cpe))
-    return VNET_API_ERROR_NO_SUCH_ENTRY;
+    return 0;
 
   cnat_snat_exclude_pfx_table_t *table = &cpe->excluded_pfx;
   ip_address_family_t af = ip_prefix_version (pfx);
@@ -468,7 +477,7 @@ cnat_snat_policy_del_pfx (cnat_snat_policy_entry_t *cpe, ip_prefix_t *pfx, u8 is
   ip_prefix_normalize (pfx);
   cnat_search_snat_prefix_mkkey (&kv, pfx, is_src);
   if (clib_bihash_add_del_24_8 (&table->ip_hash, &kv, 0 /* is_add */))
-    return 1;
+    return 0;
 
   /* refcount accounting */
   ASSERT (table->meta[af].dst_address_length_refcounts[pfx->len] > 0);
@@ -515,6 +524,48 @@ cnat_if_addr_add_del_snat_cb (addr_resolution_t *ar, ip_address_t *address, u8 i
     }
 }
 
+/*
+ * The lookup of an index answers with the default policy when the index names
+ * no policy of its own, and the update path then records the policy it found
+ * under that index, so the slots of several indexes can name one entry.
+ * Freeing the entry has to empty all of them, and the default pointer too, or
+ * a later lookup follows a freed pool entry.
+ */
+static void
+cnat_snat_policy_unregister (cnat_snat_policy_entry_t *cpe)
+{
+  cnat_snat_policy_main_t *cpm = &cnat_snat_policy_main;
+  u32 *slots[2] = { cpm->snat_policy_per_fwd_fib_index4, cpm->snat_policy_per_fwd_fib_index6 };
+  u32 index = cpe - cpm->snat_policies_pool;
+
+  for (int v = 0; v < ARRAY_LEN (slots); v++)
+    for (u32 i = 0; i < vec_len (slots[v]); i++)
+      if (index == vec_elt (slots[v], i))
+	vec_elt (slots[v], i) = INDEX_INVALID;
+
+  if (cpm->snat_default_policy == cpe)
+    cpm->snat_default_policy = 0;
+}
+
+/*
+ * Whether the fib index names this entry, that is whether one of the slots of
+ * that index holds the pool index of the entry.  Because of the fallback
+ * above, what a lookup answers with is not necessarily what the index names.
+ */
+static u8
+cnat_snat_policy_fib_names_entry (u32 index, u32 fwd_fib_index)
+{
+  cnat_snat_policy_main_t *cpm = &cnat_snat_policy_main;
+
+  if (fwd_fib_index < vec_len (cpm->snat_policy_per_fwd_fib_index4) &&
+      index == vec_elt (cpm->snat_policy_per_fwd_fib_index4, fwd_fib_index))
+    return 1;
+  if (fwd_fib_index < vec_len (cpm->snat_policy_per_fwd_fib_index6) &&
+      index == vec_elt (cpm->snat_policy_per_fwd_fib_index6, fwd_fib_index))
+    return 1;
+  return 0;
+}
+
 static void
 cnat_snat_cleanup (cnat_snat_policy_main_t *cpm, cnat_snat_policy_entry_t *cpe, u32 fwd_fib_index)
 {
@@ -530,15 +581,34 @@ cnat_snat_cleanup (cnat_snat_policy_main_t *cpm, cnat_snat_policy_entry_t *cpe, 
 				0 /* is_session */);
     }
 
-  if (fwd_fib_index < vec_len (cpm->snat_policy_per_fwd_fib_index4))
-    vec_elt (cpm->snat_policy_per_fwd_fib_index4, fwd_fib_index) = ~0;
-  if (fwd_fib_index < vec_len (cpm->snat_policy_per_fwd_fib_index6))
-    vec_elt (cpm->snat_policy_per_fwd_fib_index6, fwd_fib_index) = ~0;
+  cnat_snat_policy_unregister (cpe);
 
   cnat_snat_policy_entry_cleanup (cpe);
   cnat_free_port_allocator (fwd_fib_index);
 
   pool_put_index (cpm->snat_policies_pool, index);
+}
+
+/*
+ * A fib index only means something if the FIB of that address family is
+ * there, which is the same condition fib_table_get_or_null() checks.  Both
+ * indices of a policy are used as vector indices and, for the return
+ * direction, as an index into the FIB pool.
+ */
+static u8
+cnat_snat_fib_index_is_valid (u32 fib_index, fib_protocol_t proto)
+{
+  switch (proto)
+    {
+    case FIB_PROTOCOL_IP4:
+      return (fib_index < vec_len (ip4_main.fibs) &&
+	      !pool_is_free_index (ip4_main.fibs, fib_index));
+    case FIB_PROTOCOL_IP6:
+      return (fib_index < vec_len (ip6_main.fibs) &&
+	      !pool_is_free_index (ip6_main.fibs, fib_index));
+    default:
+      return 0;
+    }
 }
 
 __clib_export int
@@ -558,6 +628,20 @@ cnat_set_snat (u32 fwd_fib_index, u32 ret_fib_index, const ip4_address_t *ip4, u
   if ((ip4_set && ip4_pfx_len > 32) || (ip6_set && (ip6_pfx_len < 64 || ip6_pfx_len > 128)))
     return VNET_API_ERROR_INVALID_VALUE;
 
+  /*
+   * The policy is kept in vectors indexed by the fwd fib index and the return
+   * path is installed in the ret fib index, both of which the caller (API or
+   * CLI) picked.  Without this check an index such as ~0 makes the
+   * vec_validate() calls below reserve room for 2^32 entries.
+   */
+  if ((sw_if_set || ip4_set) && (!cnat_snat_fib_index_is_valid (fwd_fib_index, FIB_PROTOCOL_IP4) ||
+				 !cnat_snat_fib_index_is_valid (ret_fib_index, FIB_PROTOCOL_IP4)))
+    return VNET_API_ERROR_NO_SUCH_FIB;
+
+  if ((sw_if_set || ip6_set) && (!cnat_snat_fib_index_is_valid (fwd_fib_index, FIB_PROTOCOL_IP6) ||
+				 !cnat_snat_fib_index_is_valid (ret_fib_index, FIB_PROTOCOL_IP6)))
+    return VNET_API_ERROR_NO_SUCH_FIB;
+
   cnat_lazy_init ();
 
   /* we can either:
@@ -573,6 +657,13 @@ cnat_set_snat (u32 fwd_fib_index, u32 ret_fib_index, const ip4_address_t *ip4, u
     {
       /* entry found */
       index = cpe - cpm->snat_policies_pool;
+      /*
+       * The lookup answers with the default policy when the fib index names
+       * no policy of its own; only the policy an index names may be deleted,
+       * and a refused delete has to leave the policy untouched.
+       */
+      if (is_delete && !cnat_snat_policy_fib_names_entry (index, fwd_fib_index))
+	return VNET_API_ERROR_NO_SUCH_FIB;
       /* if the interface is changed, unwatch it (note: also works for delete)
        */
       if (cpe->snat_ip4.ce_sw_if_index != sw_if_index)
@@ -591,9 +682,11 @@ cnat_set_snat (u32 fwd_fib_index, u32 ret_fib_index, const ip4_address_t *ip4, u
       pool_get_zero (cpm->snat_policies_pool, cpe);
       cnat_translation_register_addr_add_cb (CNAT_RESOLV_ADDR_SNAT, cnat_if_addr_add_del_snat_cb);
       cpe->snat_policy = cnat_snat_policy_none;
-      cnat_init_port_allocator (fwd_fib_index);
+      cnat_init_port_allocator (fwd_fib_index, flags);
       cpe->flags = flags;
       index = cpe - cpm->snat_policies_pool;
+      if (flags & CNAT_SNAT_POLICY_FLAG_USE_AS_DEFAULT)
+	cpm->snat_default_policy = cpe;
     }
 
   if (sw_if_set || ip4_set)
@@ -709,10 +802,13 @@ cnat_set_snat_cli (vlib_main_t *vm, unformat_input_t *input,
     }
 
   rv = cnat_set_snat (fwd_fib_index, ret_fib_index, &ip4, 32, &ip6, 128, sw_if_index,
-		      CNAT_SNAT_POLICY_FLAG_NONE);
+		      CNAT_SNAT_POLICY_FLAG_USE_AS_DEFAULT);
   if (rv)
     {
-      e = clib_error_return (0, "unknown error %d", rv);
+      if (VNET_API_ERROR_NO_SUCH_FIB == rv)
+	e = clib_error_return (0, "no such fib %d or rfib %d", fwd_fib_index, ret_fib_index);
+      else
+	e = clib_error_return (0, "unknown error %d", rv);
       goto done;
     }
 

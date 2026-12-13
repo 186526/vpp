@@ -16,12 +16,35 @@
  * APIs external modules can invoke on the neighbor subsystem
  */
 
-extern ip_neighbor_t *ip_neighbor_get (index_t ipni);
-extern int ip_neighbor_add (const ip_address_t * ip,
-			    const mac_address_t * mac,
-			    u32 sw_if_index,
-			    ip_neighbor_flags_t flags, u32 * stats_index);
-extern int ip_neighbor_del (const ip_address_t * ip, u32 sw_if_index);
+__clib_export extern ip_neighbor_t *ip_neighbor_get (index_t ipni);
+__clib_export extern int ip_neighbor_add (const ip_address_t *ip, const mac_address_t *mac,
+					  u32 sw_if_index, ip_neighbor_flags_t flags,
+					  u32 *stats_index);
+__clib_export extern int ip_neighbor_del (const ip_address_t *ip, u32 sw_if_index);
+
+/**
+ * @brief Called on the main thread as a neighbour is destroyed, while it is
+ * still in the pool, with the address and interface it was keyed on.
+ *
+ * A module that keeps its own state for a neighbour registers here rather than
+ * holding that state past the entry: address and interface can name a later
+ * entry, so a record that outlived its entry would apply to one the module
+ * never wrote. The callback must not add, delete or walk neighbours.
+ */
+typedef void (*ip_neighbor_destroy_cb_t) (const ip_address_t *ip, u32 sw_if_index);
+
+__clib_export extern void ip_neighbor_destroy_register (ip_neighbor_destroy_cb_t fn);
+
+/* Main thread only. Look up a canonical IP on the exact interface. Both
+ * outputs are required and are written only when the neighbor is found. */
+__clib_export extern bool ip_neighbor_lookup (const ip_address_t *ip, u32 sw_if_index,
+					      mac_address_t *mac, ip_neighbor_flags_t *flags);
+
+/**
+ * @brief Whether a neighbour on this interface is carried by an ethernet
+ * header, i.e. whether ethernet_build_rewrite can build its rewrite.
+ */
+__clib_export extern u8 ip_neighbor_sw_if_index_has_ethernet_rewrite (u32 sw_if_index);
 
 extern int ip_neighbor_config (ip_address_family_t af,
 			       u32 limit, u32 age, bool recycle);
@@ -30,14 +53,30 @@ extern int ip_neighbor_get_config (ip_address_family_t af, u32 *limit,
 
 extern void ip_neighbor_del_all (ip_address_family_t af, u32 sw_if_index);
 
-typedef walk_rc_t (*ip_neighbor_walk_cb_t) (index_t ipni, void *ctx);
-extern void ip_neighbor_walk (ip_address_family_t af,
-			      u32 sw_if_index,
-			      ip_neighbor_walk_cb_t fn, void *ctx);
+/**
+ * @brief Remove the neighbours that resolve through a table being deleted,
+ * whatever interface they are on. Static entries go too: they are
+ * configuration of an interface bound to that table.
+ *
+ * The caller is expected to hold a lock on the table, so that removing the
+ * last neighbour does not free it under the walk that is still reading it.
+ */
+extern void ip_neighbor_flush_table (fib_protocol_t fproto, u32 fib_index);
 
-extern const ip_address_t *ip_neighbor_get_ip (const ip_neighbor_t * ipn);
+/**
+ * @brief Whether a FIB index still names a live table. False for ~0, for an
+ * index past the end of the pool, and for the index of a table that has since
+ * been destroyed.
+ */
+extern bool ip_neighbor_fib_table_exists (ip_address_family_t af, u32 fib_index);
+
+typedef walk_rc_t (*ip_neighbor_walk_cb_t) (index_t ipni, void *ctx);
+__clib_export extern void ip_neighbor_walk (ip_address_family_t af, u32 sw_if_index,
+					    ip_neighbor_walk_cb_t fn, void *ctx);
+
+__clib_export extern const ip_address_t *ip_neighbor_get_ip (const ip_neighbor_t *ipn);
 extern ip_address_family_t ip_neighbor_get_af (const ip_neighbor_t * ipn);
-extern const mac_address_t *ip_neighbor_get_mac (const ip_neighbor_t * ipn);
+__clib_export extern const mac_address_t *ip_neighbor_get_mac (const ip_neighbor_t *ipn);
 extern const u32 ip_neighbor_get_sw_if_index (const ip_neighbor_t * ipn);
 
 extern void ip_neighbor_learn (const ip_neighbor_learn_t * l);
@@ -51,8 +90,8 @@ extern void ip_neighbor_probe_dst (u32 sw_if_index,
 				   const ip46_address_t *ip);
 
 extern void ip_neighbor_mark (ip_address_family_t af);
-extern void ip_neighbor_sweep (ip_address_family_t af);
-extern walk_rc_t ip_neighbor_mark_one (index_t ipni, void *ctx);
+__clib_export extern void ip_neighbor_sweep (ip_address_family_t af);
+__clib_export extern walk_rc_t ip_neighbor_mark_one (index_t ipni, void *ctx);
 
 /**
  * From the watcher to the API to publish a new neighbor

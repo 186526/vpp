@@ -586,11 +586,15 @@ list(APPEND VNET_SOURCES
   tcp/tcp_syn_filter4.c
   tcp/tcp_output.c
   tcp/tcp_input.c
+  tcp/tcp_loss.c
   tcp/tcp_newreno.c
   tcp/tcp_bt.c
   tcp/tcp_cli.c
   tcp/tcp_cubic.c
   tcp/tcp_debug.c
+  tcp/tcp_rack.c
+  tcp/tcp_tlp.c
+  tcp/tcp_bbr.c
   tcp/tcp_sack.c
   tcp/tcp_timer.c
   tcp/tcp.c
@@ -609,6 +613,10 @@ list(APPEND VNET_HEADERS
   tcp/tcp_cc.h
   tcp/tcp_debug.h
   tcp/tcp_inlines.h
+  tcp/tcp_loss.h
+  tcp/tcp_rack.h
+  tcp/tcp_tlp.h
+  tcp/tcp_bbr.h
   tcp/tcp_sack.h
   tcp/tcp_sdl.h
   tcp/tcp_types.h
@@ -656,29 +664,6 @@ list(APPEND VNET_API_FILES udp/udp.api)
 ##############################################################################
 list(APPEND VNET_HEADERS
   gre/packet.h
-)
-
-##############################################################################
-# Tunnel protocol: ipip
-##############################################################################
-list(APPEND VNET_SOURCES
-  ipip/ipip.c
-  ipip/node.c
-  ipip/sixrd.c
-  ipip/ipip_api.c
-  ipip/ipip_cli.c
-)
-
-list(APPEND VNET_MULTIARCH_SOURCES
-  ipip/node.c
-)
-
-list(APPEND VNET_HEADERS
-  ipip/ipip.h
-)
-
-list(APPEND VNET_API_FILES
-  ipip/ipip.api
 )
 
 ##############################################################################
@@ -1328,6 +1313,21 @@ list(APPEND VNET_HEADERS
 list(APPEND VNET_API_FILES teib/teib.api)
 
 ##############################################################################
+# TM
+##############################################################################
+
+list(APPEND VNET_SOURCES
+  tm/tm.c
+  tm/tm_api.c
+)
+
+list(APPEND VNET_HEADERS
+  tm/tm.h
+)
+
+list(APPEND VNET_API_FILES tm/tm.api)
+
+##############################################################################
 # ARP/ND
 ##############################################################################
 
@@ -1422,14 +1422,22 @@ list (APPEND VNET_MULTIARCH_SOURCES
 # VNET Library
 ##############################################################################
 
+set(_vnet_library_visibility)
+if(VPP_LIBVNET_HIDDEN_VISIBILITY)
+  set(_vnet_library_visibility HIDDEN)
+endif()
+
 add_vpp_library(vnet
+  ${_vnet_library_visibility}
   SOURCES ${VNET_SOURCES}
   MULTIARCH_SOURCES ${VNET_MULTIARCH_SOURCES}
+  COMPILE_DEFINITIONS BIHASH_TEMPLATE_API=__clib_export
   INSTALL_HEADERS ${VNET_HEADERS}
   API_FILES ${VNET_API_FILES}
   LINK_LIBRARIES vppinfra svm vlibapi vlibmemory vlib
   DEPENDS vpp_version_h api_headers
 )
+unset(_vnet_library_visibility)
 
 ##############################################################################
 # vpp api test client library
@@ -1448,6 +1456,7 @@ add_vat_test_library(vnet
   session/session_test.c
   l2/l2_test.c
   ipsec/ipsec_test.c
+  tm/tm_test.c
 )
 
 ##############################################################################

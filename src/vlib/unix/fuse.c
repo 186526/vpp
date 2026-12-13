@@ -35,6 +35,7 @@ VLIB_REGISTER_LOG_CLASS (fuse_log, static) = {
 static u32 fuse_process_node_index;
 
 #define VLIB_FUSE_MAX_WRITE (4 * 4096)
+#define VLIB_FUSE_MAX_MSGS_PER_READ 64
 
 typedef struct vlib_fuse_node_t
 {
@@ -58,10 +59,12 @@ struct vlib_fuse_handle_t
   u32 uid;
   u32 gid;
   u32 blksize;
+  u32 max_msgs_per_read;
   int fd;
   u64 private_data;
   u8 *mountpoint;
   u32 clib_file_index;
+  clib_thread_index_t polling_thread_index;
   u32 *node_generation;
   vlib_fuse_node_t root_node;
 };
@@ -550,8 +553,8 @@ vlib_fuse_reply_releasedir (vlib_fuse_handle_t h,
 #endif
 
 static void
-vlib_fuse_reply_open (vlib_main_t *vm, vlib_fuse_handle_t h,
-		      const struct fuse_in_header *in)
+vlib_fuse_reply_open (vlib_main_t *vm, vlib_fuse_handle_t h, const struct fuse_in_header *in,
+		      struct fuse_open_in *oi)
 {
   struct fuse_open_out o = {};
   vlib_fuse_node_t *n = vlib_fuse_get_node (h, in->nodeid);
@@ -571,11 +574,12 @@ vlib_fuse_reply_open (vlib_main_t *vm, vlib_fuse_handle_t h,
       return;
     }
 
-  vlib_fuse_file_op_data_t od = {
-    .h = h,
-    .type = VLIB_FUSE_FILE_OP_OPEN,
-    .nodeid = in->nodeid,
-  };
+  vlib_fuse_file_op_data_t od = { .h = h,
+				  .type = VLIB_FUSE_FILE_OP_OPEN,
+				  .nodeid = in->nodeid,
+				  .open = {
+				    .flags = oi->flags,
+				  } };
 
   rv = n->op_fn (vm, &od);
 
@@ -722,12 +726,16 @@ vlib_fuse_reply_release (vlib_main_t *vm, vlib_fuse_handle_t h,
   vlib_fuse_reply (h, in, 0, 0);
 }
 
+static void vlib_fuse_read (vlib_main_t *vm, vlib_fuse_handle_t h);
+
 static clib_error_t *
 vlib_fuse_fd_read (struct clib_file *f)
 {
   vlib_fuse_handle_t h = (vlib_fuse_handle_t) f->private_data;
-  vlib_process_signal_event (vlib_get_main (), fuse_process_node_index, 0,
-			     (uword) h);
+  if (f->polling_thread_index == 0)
+    vlib_process_signal_event (vlib_get_main (), fuse_process_node_index, 0, (uword) h);
+  else
+    vlib_fuse_read (vlib_get_main_by_index (f->polling_thread_index), h);
   return 0;
 }
 
@@ -868,69 +876,73 @@ done:
 static void
 vlib_fuse_read (vlib_main_t *vm, vlib_fuse_handle_t h)
 {
-  static u8 __clib_aligned (4096)
+  u32 msgs_left = h->max_msgs_per_read;
+  static __thread u8 __clib_aligned (4096)
   buf[VLIB_FUSE_MAX_WRITE + 4096]; /* 3 pages */
   struct fuse_in_header *in = (struct fuse_in_header *) buf;
   void *payload = buf + sizeof (*in);
-  ssize_t n = read (h->fd, buf, sizeof (buf));
 
-  if (n <= 0)
+  while (msgs_left--)
     {
-      if (n < 0)
-	log_err ("failed to read from '/dev/fuse' fd [errno: %d]", errno);
-      return;
-    }
+      ssize_t n = read (h->fd, buf, sizeof (buf));
 
-  switch (in->opcode)
-    {
-    case FUSE_LOOKUP:
-      vlib_fuse_reply_lookup (h, in, payload);
-      break;
-    case FUSE_SETATTR:
-      vlib_fuse_reply_setattr (h, in, payload);
-      break;
-    case FUSE_GETATTR:
-      vlib_fuse_reply_getattr (h, in);
-      break;
-    case FUSE_INIT:
-      vlib_fuse_reply_init (h, in, payload);
-      break;
-    case FUSE_READDIR:
-      vlib_fuse_reply_readdir (h, in, payload);
-      break;
+      if (n <= 0)
+	{
+	  if (n < 0)
+	    log_err ("failed to read from '/dev/fuse' fd [errno: %d]", errno);
+	  return;
+	}
+
+      switch (in->opcode)
+	{
+	case FUSE_LOOKUP:
+	  vlib_fuse_reply_lookup (h, in, payload);
+	  break;
+	case FUSE_SETATTR:
+	  vlib_fuse_reply_setattr (h, in, payload);
+	  break;
+	case FUSE_GETATTR:
+	  vlib_fuse_reply_getattr (h, in);
+	  break;
+	case FUSE_INIT:
+	  vlib_fuse_reply_init (h, in, payload);
+	  break;
+	case FUSE_READDIR:
+	  vlib_fuse_reply_readdir (h, in, payload);
+	  break;
 #ifndef FUSE_NO_OPENDIR_SUPPORT
-    case FUSE_OPENDIR:
-      vlib_fuse_reply_opendir (h, in);
-      break;
-    case FUSE_RELEASEDIR:
-      vlib_fuse_reply_releasedir (h, in);
-      break;
+	case FUSE_OPENDIR:
+	  vlib_fuse_reply_opendir (h, in);
+	  break;
+	case FUSE_RELEASEDIR:
+	  vlib_fuse_reply_releasedir (h, in);
+	  break;
 #endif
-    case FUSE_OPEN:
-      vlib_fuse_reply_open (vm, h, in);
-      break;
-    case FUSE_READ:
-      vlib_fuse_reply_read (vm, h, in, payload);
-      break;
-    case FUSE_WRITE:
-      vlib_fuse_reply_write (vm, h, in, payload);
-      break;
-    case FUSE_FLUSH:
-      vlib_fuse_reply_flush (vm, h, in, payload);
-      break;
-    case FUSE_RELEASE:
-      vlib_fuse_reply_release (vm, h, in, payload);
-      break;
-    case FUSE_FORGET:
-    case FUSE_BATCH_FORGET:
-      log_debug ("FUSE_FORGET[%u]: opcode %u no reply", in->unique,
-		 in->opcode);
-      /* kernel does not expect a reply */
-      break;
-    default:
-      log_warn ("unsupported fuse opcode %u received", in->opcode);
-      vlib_fuse_reply_errno (h, in, ENOSYS);
-      break;
+	case FUSE_OPEN:
+	  vlib_fuse_reply_open (vm, h, in, payload);
+	  break;
+	case FUSE_READ:
+	  vlib_fuse_reply_read (vm, h, in, payload);
+	  break;
+	case FUSE_WRITE:
+	  vlib_fuse_reply_write (vm, h, in, payload);
+	  break;
+	case FUSE_FLUSH:
+	  vlib_fuse_reply_flush (vm, h, in, payload);
+	  break;
+	case FUSE_RELEASE:
+	  vlib_fuse_reply_release (vm, h, in, payload);
+	  break;
+	case FUSE_FORGET:
+	case FUSE_BATCH_FORGET:
+	  log_debug ("FUSE_FORGET[%u]: opcode %u no reply", in->unique, in->opcode);
+	  /* kernel does not expect a reply */
+	  break;
+	default:
+	  log_warn ("unsupported fuse opcode %u received", in->opcode);
+	  vlib_fuse_reply_errno (h, in, ENOSYS);
+	  break;
+	}
     }
 }
 
@@ -1013,6 +1025,13 @@ vlib_fuse_process (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *f)
 __clib_export void
 vlib_fuse_destroy (vlib_fuse_handle_t h)
 {
+  bool polling_on_worker = (h->polling_thread_index != 0);
+  if (polling_on_worker)
+    {
+      ASSERT (vlib_get_thread_index () == 0);
+      vlib_worker_thread_barrier_sync (vlib_get_first_main ());
+    }
+
   clib_file_del_by_index (&file_main, h->clib_file_index);
   vec_add1 (h->mountpoint, 0);
   if (umount2 ((char *) h->mountpoint, MNT_DETACH))
@@ -1026,6 +1045,9 @@ vlib_fuse_destroy (vlib_fuse_handle_t h)
   vec_free (h->root_node.child_nodes);
   vec_free (h->node_generation);
   clib_mem_free (h);
+
+  if (polling_on_worker)
+    vlib_worker_thread_barrier_release (vlib_get_first_main ());
 }
 
 __clib_export clib_error_t *
@@ -1038,6 +1060,10 @@ vlib_fuse_create (vlib_fuse_handle_t *hp, vlib_fuse_create_args_t *args,
   struct stat st;
   u32 len;
   int fd = -1, rv;
+
+  if (args->polling_thread_index >= vlib_get_n_threads ())
+    return clib_error_return (0, "polling thread index %u out of range",
+			      args->polling_thread_index);
 
   va_start (va, fmt);
   mp = va_format (0, fmt, &va);
@@ -1108,11 +1134,15 @@ vlib_fuse_create (vlib_fuse_handle_t *hp, vlib_fuse_create_args_t *args,
   vec_set_len (mp, len);
 
   vlib_fuse_handle_t h = clib_mem_alloc (sizeof (*h));
-  *h = (struct vlib_fuse_handle_t){
+  *h = (struct vlib_fuse_handle_t) {
     .blksize = args->blksize ? args->blksize : 4096,
+    .max_msgs_per_read = args->max_msgs_per_read ?
+			   clib_min (args->max_msgs_per_read, VLIB_FUSE_MAX_MSGS_PER_READ) :
+			   VLIB_FUSE_MAX_MSGS_PER_READ,
     .fd = fd,
     .uid = getuid (),
     .gid = getgid (),
+    .polling_thread_index = args->polling_thread_index,
   };
 
   h->root_node = (vlib_fuse_node_t){
@@ -1123,7 +1153,7 @@ vlib_fuse_create (vlib_fuse_handle_t *hp, vlib_fuse_create_args_t *args,
     .generation = 1,
   };
 
-  if (fuse_process_node_index == 0)
+  if (args->polling_thread_index == 0 && fuse_process_node_index == 0)
     {
       vlib_main_t *vm = vlib_get_main ();
       vlib_node_t *n;
@@ -1142,8 +1172,9 @@ vlib_fuse_create (vlib_fuse_handle_t *hp, vlib_fuse_create_args_t *args,
     }
 
   h->clib_file_index =
-    clib_file_add (&file_main, &(clib_file_t){
+    clib_file_add (&file_main, &(clib_file_t) {
 				 .file_descriptor = h->fd,
+				 .polling_thread_index = args->polling_thread_index,
 				 .read_function = vlib_fuse_fd_read,
 				 .error_function = vlib_fuse_fd_error,
 				 .description = format (0, "fuse '%v'", mp),

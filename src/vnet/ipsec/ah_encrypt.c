@@ -354,6 +354,10 @@ ah_encrypt_inline (vlib_main_t * vm,
   pd = pkt_data;
   b = bufs;
 
+  /* The packets of the frame, whatever next the early exits chose. The stats
+   * segment adds the count to the whole-process total of the counter and
+   * keeps no point a reader can measure from, so a caller reads one window by
+   * subtracting the total it read when the window opened. */
   vlib_node_increment_counter (vm, node->node_index,
 			       AH_ENCRYPT_ERROR_RX_PKTS, n_left);
   vlib_increment_combined_counter (&ipsec_sa_counters, thread_index,
@@ -450,10 +454,14 @@ ah_encrypt_init (vlib_main_t *vm)
 {
   ipsec_main_t *im = &ipsec_main;
 
-  im->ah4_enc_fq_index = vlib_frame_queue_main_init (ah4_encrypt_node.index,
-						     im->handoff_queue_size);
-  im->ah6_enc_fq_index = vlib_frame_queue_main_init (ah6_encrypt_node.index,
-						     im->handoff_queue_size);
+  im->ah4_enc_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ah4_encrypt_node.index,
+    .queue_size = im->handoff_queue_size,
+  });
+  im->ah6_enc_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ah6_encrypt_node.index,
+    .queue_size = im->handoff_queue_size,
+  });
 
   return 0;
 }

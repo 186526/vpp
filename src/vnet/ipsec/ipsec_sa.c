@@ -808,8 +808,15 @@ ipsec_sa_update (u32 id, u16 src_port, u16 dst_port, const tunnel_t *tun,
 
 	  if (rv)
 	    {
+	      /*
+	       * Tear the SA down the same way as the ipsec_sa_add_and_lock()
+	       * fail path. ipsec_sa_del() is the only destructor and runs once
+	       * the last FIB node lock is gone, so the unresolve must come
+	       * first, while this SA still holds its lock.
+	       */
 	      hash_unset (im->sa_index_by_sa_id, sa->id);
-	      pool_put (im->sa_pool, sa);
+	      tunnel_unresolve (&sa->tunnel);
+	      fib_node_unlock (&sa->node);
 	      return rv;
 	    }
 	  ipsec_sa_stack (sa);
@@ -972,6 +979,31 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
       crypto_key_data = ck->data;
       crypto_key_len = ck->len;
     }
+
+  if (ipsec_sa_is_set_IS_TUNNEL (sa) && AF_IP6 == ip_addr_version (&tun->t_src))
+    ipsec_sa_set_IS_TUNNEL_V6 (sa);
+
+  /*
+   * Register the UDP port before the first failure point below. ipsec_sa_del()
+   * unregisters the port of every inbound UDP-encap SA it destroys, so an SA
+   * that fails before registering would decrement a registration it never
+   * made and trip the assert in ipsec_unregister_udp_port().
+   */
+  if (ipsec_sa_is_set_UDP_ENCAP (sa))
+    {
+      if (dst_port == IPSEC_UDP_PORT_NONE)
+	dst_port = UDP_DST_PORT_ipsec;
+      if (src_port == IPSEC_UDP_PORT_NONE)
+	src_port = UDP_DST_PORT_ipsec;
+
+      sa->udp_dst_port = dst_port;
+      sa->udp_src_port = src_port;
+      ort->udp_hdr.src_port = clib_host_to_net_u16 (src_port);
+      ort->udp_hdr.dst_port = clib_host_to_net_u16 (dst_port);
+      if (ipsec_sa_is_set_IS_INBOUND (sa))
+	ipsec_register_udp_port (dst_port, !ipsec_sa_is_set_IS_TUNNEL_V6 (sa));
+    }
+
   if (key_alg != VNET_CRYPTO_ALG_NONE)
     {
       vnet_crypto_ctx_t *ctx = vnet_crypto_ctx_create (key_alg);
@@ -992,12 +1024,8 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
 
       if (!ctx)
 	{
-	  clib_mem_free (irt);
-	  clib_mem_free (ort);
-	  im->inb_sa_runtimes[sa_index] = 0;
-	  im->outb_sa_runtimes[sa_index] = 0;
-	  fib_node_unlock (&sa->node);
-	  return VNET_API_ERROR_KEY_LENGTH;
+	  rv = VNET_API_ERROR_KEY_LENGTH;
+	  goto fail;
 	}
 
       sa->ctx = ctx;
@@ -1005,25 +1033,13 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
 
   ipsec_sa_set_async_mode (sa, im->async_mode || ipsec_sa_is_set_IS_ASYNC (sa));
 
-  if (ipsec_sa_is_set_IS_TUNNEL (sa) &&
-      AF_IP6 == ip_addr_version (&tun->t_src))
-    ipsec_sa_set_IS_TUNNEL_V6 (sa);
-
   if (ipsec_sa_is_set_IS_TUNNEL (sa) && !ipsec_sa_is_set_IS_INBOUND (sa))
     {
 
       rv = tunnel_resolve (&sa->tunnel, FIB_NODE_TYPE_IPSEC_SA, sa_index);
 
       if (rv)
-	{
-	  vnet_crypto_ctx_destroy (vm, sa->ctx);
-	  clib_mem_free (irt);
-	  clib_mem_free (ort);
-	  im->inb_sa_runtimes[sa_index] = 0;
-	  im->outb_sa_runtimes[sa_index] = 0;
-	  fib_node_unlock (&sa->node);
-	  return rv;
-	}
+	goto fail;
       ipsec_sa_stack (sa);
 
       /* generate header templates */
@@ -1037,21 +1053,6 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
 	}
     }
 
-  if (ipsec_sa_is_set_UDP_ENCAP (sa))
-    {
-      if (dst_port == IPSEC_UDP_PORT_NONE)
-	dst_port = UDP_DST_PORT_ipsec;
-      if (src_port == IPSEC_UDP_PORT_NONE)
-	src_port = UDP_DST_PORT_ipsec;
-
-      sa->udp_dst_port = dst_port;
-      sa->udp_src_port = src_port;
-      ort->udp_hdr.src_port = clib_host_to_net_u16 (src_port);
-      ort->udp_hdr.dst_port = clib_host_to_net_u16 (dst_port);
-      if (ipsec_sa_is_set_IS_INBOUND (sa))
-	ipsec_register_udp_port (dst_port, !ipsec_sa_is_set_IS_TUNNEL_V6 (sa));
-    }
-
   for (u32 i = 0; i < anti_replay_window_size / uword_bits; i++)
     irt->replay_window[i] = ~0ULL;
 
@@ -1063,6 +1064,23 @@ ipsec_sa_add_and_lock (u32 id, u32 spi, ipsec_protocol_t proto,
   ipsec_sa_init_runtime (sa, m);
 
   return (0);
+
+fail:
+  /*
+   * This unlock is the whole teardown. The SA holds exactly one FIB node
+   * lock, so dropping it invokes ipsec_sa_last_lock_gone() -> ipsec_sa_del(),
+   * which unsets the id hash, unresolves the tunnel, destroys sa->ctx,
+   * unregisters the UDP port registered above, frees irt/ort and returns sa
+   * to the pool. Repeating any of that here would run it twice: the port
+   * unregister would trip the assert in ipsec_unregister_udp_port(), and
+   * clearing the runtime slots first would hand ipsec_sa_del() a NULL ort.
+   *
+   * Both branches to this label are taken after fib_node_lock() and before
+   * hash_set(), so the unlock count cannot underflow and the id hash holds
+   * no entry for this SA yet.
+   */
+  fib_node_unlock (&sa->node);
+  return rv;
 }
 
 static void

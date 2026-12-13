@@ -145,8 +145,8 @@ VLIB_NODE_FN (worker_handoff_node) (vlib_main_t * vm,
     worker_handoff_trace_frame (vm, node, bufs, thread_indices,
 				frame->n_vectors);
 
-  n_enq = vlib_buffer_enqueue_to_thread (vm, node, hm->frame_queue_index, from,
-					 thread_indices, frame->n_vectors, 1);
+  n_enq = vlib_buffer_enqueue_to_thread (vm, node, hm->frame_queue_index, from, thread_indices,
+					 frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (vm, node->node_index,
@@ -195,7 +195,10 @@ interface_handoff_enable_disable (vlib_main_t *vm, u32 sw_if_index,
   if (hm->frame_queue_index == ~0)
     {
       vlib_node_t *n = vlib_get_node_by_name (vm, (u8 *) "ethernet-input");
-      hm->frame_queue_index = vlib_frame_queue_main_init (n->index, fq_nelts);
+      hm->frame_queue_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	.node_index = n->index,
+	.queue_size = fq_nelts,
+      });
     }
 
   vec_validate (hm->if_data, sw_if_index);

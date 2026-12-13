@@ -160,6 +160,7 @@ proxy_session_close_po (proxy_session_t *ps)
   ASSERT (!vlib_num_workers () ||
 	  CLIB_SPINLOCK_IS_LOCKED (&pm->sessions_lock));
 
+  PROXY_DBG ("ps %u po close", ps->ps_index);
   a->handle = ps->po.session_handle;
   a->app_index = pm->server_app_index;
   vnet_disconnect_session (a);
@@ -176,6 +177,7 @@ proxy_session_close_ao (proxy_session_t *ps)
   ASSERT (!vlib_num_workers () ||
 	  CLIB_SPINLOCK_IS_LOCKED (&pm->sessions_lock));
 
+  PROXY_DBG ("ps %u ao close", ps->ps_index);
   a->handle = ps->ao.session_handle;
   a->app_index = pm->active_open_app_index;
   vnet_disconnect_session (a);
@@ -184,7 +186,59 @@ proxy_session_close_ao (proxy_session_t *ps)
 }
 
 static void
-proxy_try_close_session (session_t * s, int is_active_open)
+proxy_session_shutdown_po (proxy_session_t *ps)
+{
+  vnet_shutdown_args_t _a = {}, *a = &_a;
+  proxy_main_t *pm = &proxy_main;
+  session_error_t rv;
+
+  ASSERT (!vlib_num_workers () || CLIB_SPINLOCK_IS_LOCKED (&pm->sessions_lock));
+  ASSERT (ps->po.session_handle != SESSION_INVALID_HANDLE);
+
+  PROXY_DBG ("ps %u po shutdown", ps->ps_index);
+  a->handle = ps->po.session_handle;
+  a->app_index = pm->server_app_index;
+
+  rv = vnet_shutdown_session (a);
+  if (rv)
+    clib_warning ("proxy session %u po shutdown returned: %U", ps->ps_index, format_session_error,
+		  rv);
+}
+
+static void
+proxy_session_shutdown_ao (proxy_session_t *ps)
+{
+  vnet_shutdown_args_t _a = {}, *a = &_a;
+  proxy_main_t *pm = &proxy_main;
+  session_error_t rv;
+
+  ASSERT (!vlib_num_workers () || CLIB_SPINLOCK_IS_LOCKED (&pm->sessions_lock));
+  ASSERT (ps->ao.session_handle != SESSION_INVALID_HANDLE);
+
+  PROXY_DBG ("ps %u ao shutdown", ps->ps_index);
+  a->handle = ps->ao.session_handle;
+  a->app_index = pm->active_open_app_index;
+
+  rv = vnet_shutdown_session (a);
+  if (rv)
+    clib_warning ("proxy session %u ao shutdown returned: %U", ps->ps_index, format_session_error,
+		  rv);
+}
+
+static_always_inline int
+proxy_session_can_shutdown (session_t *s, transport_proto_t ao_tp)
+{
+  if (ao_tp != TRANSPORT_PROTO_TCP)
+    return 0;
+
+  if (s->flags & SESSION_F_APP_CLOSED)
+    return 0;
+
+  return s->session_state < SESSION_STATE_TRANSPORT_CLOSING;
+}
+
+static void
+proxy_try_close_session (session_t *s, int is_active_open)
 {
   proxy_main_t *pm = &proxy_main;
   proxy_session_side_ctx_t *sc;
@@ -203,6 +257,26 @@ proxy_try_close_session (session_t * s, int is_active_open)
 
   if (is_active_open)
     {
+      if (ps->po.is_http && !ps->po_disconnected)
+	{
+	  transport_proto_t ao_tp;
+	  session_t *po_s;
+
+	  ASSERT (ps->po.session_handle != SESSION_INVALID_HANDLE);
+
+	  ao_tp = session_get_transport_proto (s);
+	  po_s = session_get_from_handle (ps->po.session_handle);
+
+	  /* Propagate CONNECT TCP FIN as half-close, not full close. */
+	  if (proxy_session_can_shutdown (po_s, ao_tp))
+	    {
+	      sc->state = PROXY_SC_S_CLOSING;
+	      proxy_session_shutdown_po (ps);
+	      clib_spinlock_unlock_if_init (&pm->sessions_lock);
+	      return;
+	    }
+	}
+
       proxy_session_close_ao (ps);
 
       if (!ps->po_disconnected)
@@ -213,6 +287,22 @@ proxy_try_close_session (session_t * s, int is_active_open)
     }
   else
     {
+      if (ps->po.is_http && ps->ao.session_handle != SESSION_INVALID_HANDLE &&
+	  !ps->ao_disconnected && !ps->active_open_establishing)
+	{
+	  session_t *ao_s = session_get_from_handle (ps->ao.session_handle);
+	  transport_proto_t ao_tp = session_get_transport_proto (ao_s);
+
+	  /* Propagate CONNECT TCP FIN as half-close, not full close. */
+	  if (proxy_session_can_shutdown (ao_s, ao_tp))
+	    {
+	      sc->state = PROXY_SC_S_CLOSING;
+	      proxy_session_shutdown_ao (ps);
+	      clib_spinlock_unlock_if_init (&pm->sessions_lock);
+	      return;
+	    }
+	}
+
       proxy_session_close_po (ps);
 
       if (!ps->ao_disconnected && !ps->active_open_establishing)
@@ -264,7 +354,6 @@ proxy_reset_session (session_t *s, int is_active_open)
 	    session_thread_from_handle (ps->po.session_handle),
 	    proxy_do_reset_rpc,
 	    uword_to_pointer (ps->po.session_handle, void *));
-	  session_reset (session_get_from_handle (ps->po.session_handle));
 	  ps->po_disconnected = 1;
 	}
     }
@@ -382,13 +471,17 @@ common_fifo_tuning_callback (session_t * s, svm_fifo_t * f,
   proxy_main_t *pm = &proxy_main;
 
   segment_manager_t *sm = segment_manager_get (f->segment_manager);
-  fifo_segment_t *fs = segment_manager_get_segment (sm, f->segment_index);
+  /* New segments may be created in other threads during this callback, have to
+   * get read lock on segment manager. */
+  fifo_segment_t *fs = segment_manager_get_segment_w_lock (sm, f->segment_index);
 
   u8 seg_usage = fifo_segment_get_mem_usage (fs);
   u32 fifo_in_use = svm_fifo_max_dequeue_prod (f);
   u32 fifo_size = svm_fifo_size (f);
   u8 fifo_usage = fifo_in_use * 100 / fifo_size;
   u8 update_size = 0;
+
+  segment_manager_segment_reader_unlock (sm);
 
   ASSERT (act < SESSION_FT_ACTION_N_ACTIONS);
 
@@ -806,6 +899,40 @@ proxy_cleanup_callback (session_t * s, session_cleanup_ntf_t ntf)
   proxy_try_delete_session (s, 0 /* is_active_open */ );
 }
 
+static void
+proxy_transport_closed_callback (session_t *s)
+{
+  proxy_main_t *pm = &proxy_main;
+  proxy_session_side_ctx_t *sc;
+  proxy_worker_t *wrk;
+  proxy_session_t *ps;
+
+  wrk = proxy_worker_get (s->thread_index);
+  sc = proxy_session_side_ctx_get (wrk, s->opaque);
+
+  PROXY_DBG ("[%u] ps %u po transport closed", s->thread_index, sc->ps_index);
+
+  /* stream reset during tunnel shutdown */
+  if (sc->state == PROXY_SC_S_CLOSING && sc->pair.is_http)
+    {
+      clib_spinlock_lock_if_init (&pm->sessions_lock);
+
+      ps = proxy_session_get (sc->ps_index);
+
+      if (!ps->ao_disconnected)
+	{
+	  ASSERT (ps->ao.session_handle != SESSION_INVALID_HANDLE);
+	  sc->state = PROXY_SC_S_CLOSED;
+	  session_send_rpc_evt_to_thread_force (session_thread_from_handle (ps->ao.session_handle),
+						proxy_do_reset_rpc,
+						uword_to_pointer (ps->ao.session_handle, void *));
+	  ps->po_disconnected = 1;
+	}
+
+      clib_spinlock_unlock_if_init (&pm->sessions_lock);
+    }
+}
+
 static session_cb_vft_t proxy_session_cb_vft = {
   .session_accept_callback = proxy_accept_callback,
   .session_disconnect_callback = proxy_disconnect_callback,
@@ -817,6 +944,7 @@ static session_cb_vft_t proxy_session_cb_vft = {
   .session_reset_callback = proxy_reset_callback,
   .session_cleanup_callback = proxy_cleanup_callback,
   .fifo_tuning_callback = common_fifo_tuning_callback,
+  .session_transport_closed_callback = proxy_transport_closed_callback,
 };
 
 static int
@@ -874,7 +1002,7 @@ active_open_send_http_resp_rpc (void *arg)
   transport_proto_t ao_tp;
   int connect_failed;
 
-  PROXY_DBG ("ps[%xlu] going to send connect response", ps_index);
+  PROXY_DBG ("ps %u going to send connect response", ps_index);
 
   clib_spinlock_lock_if_init (&pm->sessions_lock);
 
@@ -1054,7 +1182,6 @@ active_open_migrate_rpc (void *arg)
 
   s = session_get_from_handle (ps->ao.session_handle);
   s->opaque = sc->sc_index;
-  s->flags &= ~SESSION_F_IS_MIGRATING;
 
   sc->pair = ps->po;
 
@@ -1063,6 +1190,7 @@ active_open_migrate_rpc (void *arg)
   session_send_rpc_evt_to_thread (
     session_thread_from_handle (sc->pair.session_handle),
     active_open_migrate_po_fixup_rpc, uword_to_pointer (sc->ps_index, void *));
+  session_migrate_accept (s);
 }
 
 static void
@@ -1115,11 +1243,11 @@ active_open_disconnect_callback (session_t * s)
 }
 
 static int
-active_open_rx_callback (session_t * s)
+active_open_rx_callback (session_t *s)
 {
   svm_fifo_t *proxy_tx_fifo;
 
-  if (s->session_state >= SESSION_STATE_APP_CLOSED)
+  if (s->flags & SESSION_F_APP_CLOSED)
     return -1;
 
   proxy_tx_fifo = s->rx_fifo;
@@ -1184,6 +1312,41 @@ active_open_cleanup_callback (session_t * s, session_cleanup_ntf_t ntf)
   proxy_try_delete_session (s, 1 /* is_active_open */ );
 }
 
+static void
+active_open_transport_closed_callback (session_t *s)
+{
+  proxy_main_t *pm = &proxy_main;
+  proxy_session_side_ctx_t *sc;
+  proxy_worker_t *wrk;
+  proxy_session_t *ps;
+
+  wrk = proxy_worker_get (s->thread_index);
+  sc = proxy_session_side_ctx_get (wrk, s->opaque);
+
+  PROXY_DBG ("[%u] ps %u ao transport closed", s->thread_index, sc->ps_index);
+
+  /* reset or timeout during tcp session shutdown */
+  if (sc->state == PROXY_SC_S_CLOSING)
+    {
+      clib_spinlock_lock_if_init (&pm->sessions_lock);
+
+      ps = proxy_session_get (sc->ps_index);
+
+      if (ps->po.is_http && !ps->po_disconnected)
+	{
+	  /* we want stream reset here */
+	  ASSERT (ps->po.session_handle != SESSION_INVALID_HANDLE);
+	  sc->state = PROXY_SC_S_CLOSED;
+	  session_send_rpc_evt_to_thread_force (session_thread_from_handle (ps->po.session_handle),
+						proxy_do_reset_rpc,
+						uword_to_pointer (ps->po.session_handle, void *));
+	  ps->po_disconnected = 1;
+	}
+
+      clib_spinlock_unlock_if_init (&pm->sessions_lock);
+    }
+}
+
 static session_cb_vft_t active_open_clients = {
   .session_reset_callback = active_open_reset_callback,
   .session_connected_callback = active_open_connected_callback,
@@ -1197,6 +1360,7 @@ static session_cb_vft_t active_open_clients = {
   .proxy_alloc_session_fifos = active_open_alloc_session_fifos,
   .add_segment_callback = proxy_add_segment_callback,
   .del_segment_callback = proxy_del_segment_callback,
+  .session_transport_closed_callback = active_open_transport_closed_callback,
 };
 
 static int
@@ -1223,7 +1387,8 @@ proxy_server_attach ()
   a->options[APP_OPTIONS_PREALLOC_FIFO_PAIRS] =
     pm->prealloc_fifos ? pm->prealloc_fifos : 0;
 
-  a->options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN;
+  a->options[APP_OPTIONS_FLAGS] =
+    APP_OPTIONS_FLAGS_IS_BUILTIN | APP_OPTIONS_FLAGS_MEMFD_FOR_BUILTIN;
 
   if (vnet_application_attach (a))
     {
@@ -1259,8 +1424,8 @@ active_open_attach (void)
   options[APP_OPTIONS_PREALLOC_FIFO_PAIRS] =
     pm->prealloc_fifos ? pm->prealloc_fifos : 0;
 
-  options[APP_OPTIONS_FLAGS] = APP_OPTIONS_FLAGS_IS_BUILTIN
-    | APP_OPTIONS_FLAGS_IS_PROXY;
+  options[APP_OPTIONS_FLAGS] =
+    APP_OPTIONS_FLAGS_IS_BUILTIN | APP_OPTIONS_FLAGS_IS_PROXY | APP_OPTIONS_FLAGS_MEMFD_FOR_BUILTIN;
 
   a->options = options;
 

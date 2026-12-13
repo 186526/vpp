@@ -21,6 +21,32 @@ typedef struct
   u8 is_enable;
 } virtio_vring_buffering_t;
 
+#define VRING_TX_SCHEDULED 2
+
+static_always_inline u8
+virtio_txq_flags_is_scheduled (u16 *flags)
+{
+  return (*flags & VRING_TX_SCHEDULED) != 0;
+}
+
+static_always_inline void
+virtio_txq_flags_set_scheduled (u16 *flags)
+{
+  *flags |= VRING_TX_SCHEDULED;
+}
+
+/*
+ * The parts of a virtio tx vring that one pre-input poll touches. The caller
+ * fills it from vnet_virtio_vring_t, so the poll can live here and be driven
+ * without a virtio device.
+ */
+typedef struct
+{
+  clib_spinlock_t *lockp;
+  u16 *flags;
+  virtio_vring_buffering_t *buffering;
+} virtio_txq_poll_t;
+
 static_always_inline clib_error_t *
 virtio_vring_buffering_init (virtio_vring_buffering_t ** buffering,
 			     u32 node_index, u16 size)
@@ -192,10 +218,9 @@ virtio_vring_buffering_read_from_back (virtio_vring_buffering_t * buffering)
   return bi;
 }
 
-static_always_inline void
-virtio_vring_buffering_schedule_node_on_dispatcher (
-  vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
-  virtio_vring_buffering_t *buffering)
+static_always_inline u8
+virtio_vring_buffering_schedule_node_on_dispatcher (vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
+						    virtio_vring_buffering_t *buffering)
 {
   if (buffering && virtio_vring_buffering_is_timeout (vm, buffering)
       && virtio_vring_n_buffers (buffering))
@@ -210,7 +235,41 @@ virtio_vring_buffering_schedule_node_on_dispatcher (
       vlib_put_frame_to_node (vm, buffering->node_index, f);
       virtio_vring_buffering_set_timeout (vm, buffering,
 					  VIRTIO_BUFFERING_TIMEOUT);
+      return 1;
     }
+  return 0;
+}
+
+/*
+ * One pre-input poll of a virtio tx queue whose buffering ring is shared by
+ * several VPP threads. Only the thread that takes the queue lock may hand the
+ * stored packets to the dispatcher, and the queue stays marked scheduled until
+ * its next TX clears VRING_TX_SCHEDULED, so a second poll does not queue a
+ * frame for packets that are already in flight.
+ *
+ * The flag is set only when the dispatcher actually queued a frame, which
+ * needs packet_buffering to be enabled as well. The return value repeats the
+ * flag as read under the lock after the poll, so it reports the queue's
+ * scheduled state rather than whether this poll dispatched: a queue that was
+ * already scheduled is left alone and still returns 1, while a poll that did
+ * not take the lock, had buffering disabled, or flushed nothing returns 0.
+ */
+static_always_inline u8
+virtio_txq_poll_shared_queue (vlib_main_t *vm, virtio_txq_poll_t *txq_vring,
+			      vnet_hw_if_tx_queue_t *txq, u8 packet_buffering)
+{
+  u8 scheduled;
+
+  if (!clib_spinlock_trylock (txq_vring->lockp))
+    return 0;
+
+  if (packet_buffering && !virtio_txq_flags_is_scheduled (txq_vring->flags) &&
+      virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering))
+    virtio_txq_flags_set_scheduled (txq_vring->flags);
+  scheduled = virtio_txq_flags_is_scheduled (txq_vring->flags);
+
+  clib_spinlock_unlock (txq_vring->lockp);
+  return scheduled;
 }
 
 static_always_inline u8 *

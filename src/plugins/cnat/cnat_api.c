@@ -11,6 +11,8 @@
 #include <cnat/cnat_session.h>
 #include <cnat/cnat_client.h>
 #include <cnat/cnat_snat_policy.h>
+#include <cnat/cnat_src_policy.h>
+#include <cnat/cnat_types.h>
 
 #include <vnet/ip/ip_types_api.h>
 
@@ -30,7 +32,8 @@ STATIC_ASSERT ((int) CNAT_TRANSLATION_ALLOC_PORT == (int) CNAT_TR_FLAG_ALLOCATE_
 	       "cnat api enum mismatch");
 STATIC_ASSERT ((int) CNAT_TRANSLATION_NO_RETURN_SESSION == (int) CNAT_TR_FLAG_NO_RETURN_SESSION,
 	       "cnat api enum mismatch");
-
+STATIC_ASSERT ((int) CNAT_TRANSLATION_NO_CLIENT == (int) CNAT_TR_FLAG_NO_CLIENT,
+	       "cnat api enum mismatch");
 STATIC_ASSERT ((int) CNAT_EPT_NO_NAT == (int) CNAT_TRK_FLAG_NO_NAT, "cnat api enum mismatch");
 
 STATIC_ASSERT ((int) CNAT_LB_TYPE_DEFAULT == (int) CNAT_LB_DEFAULT, "cnat api enum mismatch");
@@ -47,6 +50,16 @@ STATIC_ASSERT ((int) CNAT_POLICY_NONE == (int) CNAT_SNAT_POLICY_NONE, "cnat api 
 STATIC_ASSERT ((int) CNAT_POLICY_IF_PFX == (int) CNAT_SNAT_POLICY_IF_PFX, "cnat api enum mismatch");
 STATIC_ASSERT ((int) CNAT_POLICY_K8S == (int) CNAT_SNAT_POLICY_K8S, "cnat api enum mismatch");
 
+STATIC_ASSERT ((int) CNAT_SNAT_POLICY_F_NONE == (int) CNAT_SNAT_POLICY_FLAG_NONE,
+	       "cnat api enum mismatch");
+STATIC_ASSERT ((int) CNAT_SNAT_POLICY_F_BUFFER_NEXT == (int) CNAT_SNAT_POLICY_FLAG_BUFFER_NEXT,
+	       "cnat api enum mismatch");
+STATIC_ASSERT ((int) CNAT_SNAT_POLICY_F_NO_CLIENT == (int) CNAT_SNAT_POLICY_FLAG_NO_CLIENT,
+	       "cnat api enum mismatch");
+STATIC_ASSERT ((int) CNAT_SNAT_POLICY_F_USE_AS_DEFAULT ==
+		 (int) CNAT_SNAT_POLICY_FLAG_USE_AS_DEFAULT,
+	       "cnat api enum mismatch");
+
 /**
  * Base message ID fot the plugin
  */
@@ -55,6 +68,21 @@ static u32 cnat_base_msg_id;
 #define REPLY_MSG_ID_BASE cnat_base_msg_id
 
 #include <vlibapi/api_helper_macros.h>
+
+static void
+vl_api_feature_cnat_enable_disable_t_handler (vl_api_feature_cnat_enable_disable_t *mp)
+{
+  vl_api_feature_cnat_enable_disable_reply_t *rmp;
+  int rv = 0;
+
+  VALIDATE_SW_IF_INDEX (mp);
+
+  rv = cnat_sw_interface_enable_disable (ntohl (mp->sw_if_index), mp->enable_disable);
+
+  BAD_SW_IF_INDEX_LABEL;
+
+  REPLY_MACRO (VL_API_FEATURE_CNAT_ENABLE_DISABLE_REPLY);
+}
 
 static int
 cnat_endpoint_decode (const vl_api_cnat_endpoint_t * in,
@@ -65,7 +93,13 @@ cnat_endpoint_decode (const vl_api_cnat_endpoint_t * in,
   out->ce_sw_if_index = clib_net_to_host_u32 (in->sw_if_index);
   out->ce_flags = 0;
   if (out->ce_sw_if_index == INDEX_INVALID)
-    ip_address_decode2 (&in->addr, &out->ce_ip);
+    {
+      /* ip_address_decode2() leaves ce_ip untouched for an unknown family,
+	 and the caller picks the family from ce_ip.version. */
+      if (in->addr.af != ADDRESS_IP4 && in->addr.af != ADDRESS_IP6)
+	return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
+      ip_address_decode2 (&in->addr, &out->ce_ip);
+    }
   else
     rv = ip_address_family_decode (in->if_af, &out->ce_ip.version);
   return rv;
@@ -128,7 +162,10 @@ vl_api_cnat_translation_update_t_handler (vl_api_cnat_translation_update_t
     goto done;
 
   n_paths = clib_net_to_host_u32 (mp->translation.n_paths);
-  vec_validate (paths, n_paths - 1);
+  /* An empty path list is a valid message: n_paths - 1 would wrap to
+   * ~0 and request an absurd allocation. */
+  if (n_paths)
+    vec_validate (paths, n_paths - 1);
 
   for (pi = 0; pi < n_paths; pi++)
     {
@@ -152,9 +189,8 @@ vl_api_cnat_translation_update_t_handler (vl_api_cnat_translation_update_t
   id = cnat_translation_update (&vip, ip_proto, paths, flags, lb_type,
 				flow_hash_config);
 
-  vec_free (paths);
-
 done:
+  vec_free (paths);
   REPLY_MACRO2 (VL_API_CNAT_TRANSLATION_UPDATE_REPLY,
   ({
     rmp->id = htonl (id);
@@ -184,6 +220,7 @@ cnat_translation_send_details (u32 cti, void *args)
   vl_api_cnat_translation_details_t *mp;
   cnat_dump_walk_ctx_t *ctx;
   cnat_ep_trk_t *trk;
+  index_t *trk_index;
   vl_api_cnat_endpoint_tuple_t *path;
   size_t msg_size;
   cnat_translation_t *ct;
@@ -191,7 +228,7 @@ cnat_translation_send_details (u32 cti, void *args)
 
   ctx = args;
   ct = cnat_translation_get (cti);
-  n_paths = vec_len (ct->ct_paths);
+  n_paths = vec_len (ct->ct_paths_indexes);
   msg_size = sizeof (*mp) + sizeof (mp->translation.paths[0]) * n_paths;
 
   mp = vl_msg_api_alloc_zero (msg_size);
@@ -206,13 +243,14 @@ cnat_translation_send_details (u32 cti, void *args)
   mp->translation.lb_type = (vl_api_cnat_lb_type_t) ct->lb_type;
 
   path = mp->translation.paths;
-  vec_foreach (trk, ct->ct_paths)
-  {
-    cnat_endpoint_encode (&trk->ct_ep[VLIB_TX], &path->dst_ep);
-    cnat_endpoint_encode (&trk->ct_ep[VLIB_RX], &path->src_ep);
-    path->flags = trk->ct_flags;
-    path++;
-  }
+  vec_foreach (trk_index, ct->ct_paths_indexes)
+    {
+      trk = &cnat_ep_trk_pool[*trk_index];
+      cnat_endpoint_encode (&trk->ct_ep[VLIB_TX], &path->dst_ep);
+      cnat_endpoint_encode (&trk->ct_ep[VLIB_RX], &path->src_ep);
+      path->flags = trk->ct_flags;
+      path++;
+    }
 
   vl_api_send_msg (ctx->rp, (u8 *) mp);
 
@@ -282,9 +320,7 @@ vl_api_cnat_session_purge_t_handler (vl_api_cnat_session_purge_t * mp)
   vl_api_cnat_session_purge_reply_t *rmp;
   int rv;
 
-  cnat_client_throttle_pool_process ();
-  rv = cnat_session_purge ();
-  rv |= cnat_translation_purge ();
+  rv = cnat_purge ();
 
   REPLY_MACRO (VL_API_CNAT_SESSION_PURGE_REPLY);
 }
@@ -368,6 +404,26 @@ vl_api_cnat_set_snat_addresses_t_handler (vl_api_cnat_set_snat_addresses_t *mp)
 }
 
 static void
+vl_api_cnat_set_snat_addresses_v2_t_handler (vl_api_cnat_set_snat_addresses_v2_t *mp)
+{
+  vl_api_cnat_set_snat_addresses_v2_reply_t *rmp;
+  u32 sw_if_index = clib_net_to_host_u32 (mp->sw_if_index);
+  u32 fwd_fib_index = clib_net_to_host_u32 (mp->fwd_fib_index);
+  u32 ret_fib_index = clib_net_to_host_u32 (mp->ret_fib_index);
+  ip4_address_t ip4;
+  ip6_address_t ip6;
+  int rv;
+
+  ip4_address_decode (mp->snat_ip4, &ip4);
+  ip6_address_decode (mp->snat_ip6, &ip6);
+
+  rv = cnat_set_snat (fwd_fib_index, ret_fib_index, &ip4, 32, &ip6, 128, sw_if_index,
+		      (cnat_snat_policy_flags_t) mp->flags);
+
+  REPLY_MACRO (VL_API_CNAT_SET_SNAT_ADDRESSES_V2_REPLY);
+}
+
+static void
 vl_api_cnat_set_snat_policy_t_handler (vl_api_cnat_set_snat_policy_t *mp)
 {
   vl_api_cnat_set_snat_policy_reply_t *rmp;
@@ -375,7 +431,10 @@ vl_api_cnat_set_snat_policy_t_handler (vl_api_cnat_set_snat_policy_t *mp)
   cnat_snat_policy_type_t policy = (cnat_snat_policy_type_t) mp->policy;
 
   cnat_snat_policy_entry_t *cpe = cnat_snat_policy_entry_get_default ();
-  rv = cnat_set_snat_policy (cpe, policy);
+  if (!cpe)
+    rv = VNET_API_ERROR_FEATURE_DISABLED;
+  else
+    rv = cnat_set_snat_policy (cpe, policy);
 
   REPLY_MACRO (VL_API_CNAT_SET_SNAT_POLICY_REPLY);
 }
@@ -385,16 +444,28 @@ vl_api_cnat_snat_policy_add_del_exclude_pfx_t_handler (
   vl_api_cnat_snat_policy_add_del_exclude_pfx_t *mp)
 {
   vl_api_cnat_snat_policy_add_del_exclude_pfx_reply_t *rmp;
+  cnat_snat_policy_entry_t *cpe;
   ip_prefix_t pfx;
   int rv;
 
-  ip_prefix_decode2 (&mp->prefix, &pfx);
-  cnat_snat_policy_entry_t *cpe = cnat_snat_policy_entry_get_default ();
+  /* ip_prefix_decode2() fills pfx before validating it, so a rejected prefix
+     would reach the policy table half decoded. An unknown family is rejected
+     here as well, because ip_prefix_validate() asserts on it. */
+  if (mp->prefix.address.af != ADDRESS_IP4 && mp->prefix.address.af != ADDRESS_IP6)
+    rv = VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
+  else
+    rv = ip_prefix_decode2 (&mp->prefix, &pfx);
+
+  if (rv)
+    goto done;
+
+  cpe = cnat_snat_policy_entry_get_default ();
   if (mp->is_add)
     rv = cnat_snat_policy_add_pfx (cpe, &pfx, 0 /* rw */, 0 /* is_src */);
   else
     rv = cnat_snat_policy_del_pfx (cpe, &pfx, 0 /* is_src */);
 
+done:
   REPLY_MACRO (VL_API_CNAT_SNAT_POLICY_ADD_DEL_EXCLUDE_PFX_REPLY);
 }
 

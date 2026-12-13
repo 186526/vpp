@@ -20,6 +20,14 @@ extern u8 * format_nsh_header (u8 * s, va_list * args);
 extern u8 * format_nsh_node_map_trace (u8 * s, va_list * args);
 extern u8 * format_nsh_pop_header (u8 * s, va_list * args);
 extern u8 * format_nsh_pop_node_map_trace (u8 * s, va_list * args);
+extern void nsh_trace_header (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
+			      nsh_base_header_t *hdr, u32 header_len);
+
+/* Numbered after the shared NSH errors so that their codes do not shift. */
+enum
+{
+  NSH_POP_ERROR_BAD_LEN = NSH_NODE_N_ERROR,
+};
 
 static uword
 nsh_pop_inline (vlib_main_t * vm,
@@ -48,6 +56,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  uword * entry0, *entry1;
 	  nsh_base_header_t * hdr0 = 0, *hdr1 = 0;
 	  u32 header_len0 = 0, header_len1 = 0;
+	  u32 trace_len0 = 0, trace_len1 = 0;
 	  u32 nsp_nsi0, nsp_nsi1;
 	  u32 error0, error1;
 	  nsh_map_t * map0 = 0, *map1 = 0;
@@ -82,11 +91,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	  b1 = vlib_get_buffer(vm, bi1);
 	  hdr0 = vlib_buffer_get_current(b0);
           nsp_nsi0 = hdr0->nsp_nsi;
-          header_len0 = hdr0->length * 4;
+	  header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	  /* The header length is packet data, so the trace copy is bounded by
+	   * the bytes this buffer actually holds. */
+	  trace_len0 = clib_min (header_len0, (u32) b0->current_length);
 
-          hdr1 = vlib_buffer_get_current(b1);
+	  hdr1 = vlib_buffer_get_current (b1);
 	  nsp_nsi1 = hdr1->nsp_nsi;
-	  header_len1 = hdr1->length * 4;
+	  header_len1 = (hdr1->length & NSH_LEN_MASK) * 4;
+	  trace_len1 = clib_min (header_len1, (u32) b1->current_length);
 
 	  /* Process packet 0 */
 	  entry0 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi0);
@@ -116,7 +129,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b0)->sw_if_index[VLIB_RX] = map0->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len0 < sizeof (nsh_base_header_t) ||
+				 header_len0 > b0->current_length))
+		{
+		  error0 = NSH_POP_ERROR_BAD_LEN;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace0;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b0, (word)header_len0);
 	      goto trace0;
 	    }
@@ -131,10 +152,7 @@ nsh_pop_inline (vlib_main_t * vm,
         trace0: b0->error = error0 ? node->errors[error0] : 0;
 
           if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
-            {
-              nsh_input_trace_t *tr = vlib_add_trace(vm, node, b0, sizeof(*tr));
-              clib_memcpy_fast ( &(tr->trace_data), hdr0, (hdr0->length*4) );
-            }
+	    nsh_trace_header (vm, node, b0, hdr0, trace_len0);
 
 	  /* Process packet 1 */
 	  entry1 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi1);
@@ -164,7 +182,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b1)->sw_if_index[VLIB_RX] = map1->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len1 < sizeof (nsh_base_header_t) ||
+				 header_len1 > b1->current_length))
+		{
+		  error1 = NSH_POP_ERROR_BAD_LEN;
+		  next1 = NSH_NODE_NEXT_DROP;
+		  goto trace1;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b1, (word)header_len1);
 	      goto trace1;
 	    }
@@ -180,10 +206,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	trace1: b1->error = error1 ? node->errors[error1] : 0;
 
 	  if (PREDICT_FALSE(b1->flags & VLIB_BUFFER_IS_TRACED))
-	    {
-	      nsh_input_trace_t *tr = vlib_add_trace(vm, node, b1, sizeof(*tr));
-	      clib_memcpy_fast ( &(tr->trace_data), hdr1, (hdr1->length*4) );
-	    }
+	    nsh_trace_header (vm, node, b1, hdr1, trace_len1);
 
 	  vlib_validate_buffer_enqueue_x2(vm, node, next_index, to_next,
 					  n_left_to_next, bi0, bi1, next0, next1);
@@ -198,6 +221,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  uword * entry0;
 	  nsh_base_header_t * hdr0 = 0;
 	  u32 header_len0 = 0;
+	  u32 trace_len0 = 0;
 	  u32 nsp_nsi0;
 	  u32 error0;
 	  nsh_map_t * map0 = 0;
@@ -214,7 +238,10 @@ nsh_pop_inline (vlib_main_t * vm,
 	  hdr0 = vlib_buffer_get_current(b0);
 
           nsp_nsi0 = hdr0->nsp_nsi;
-          header_len0 = hdr0->length * 4;
+	  header_len0 = (hdr0->length & NSH_LEN_MASK) * 4;
+	  /* The header length is packet data, so the trace copy is bounded by
+	   * the bytes this buffer actually holds. */
+	  trace_len0 = clib_min (header_len0, (u32) b0->current_length);
 
 	  entry0 = hash_get_mem(nm->nsh_mapping_by_key, &nsp_nsi0);
 
@@ -245,7 +272,15 @@ nsh_pop_inline (vlib_main_t * vm,
 	          //vnet_buffer(b0)->sw_if_index[VLIB_RX] = map0->sw_if_index;
         	}
 
-              /* Pop NSH header */
+	      if (PREDICT_FALSE (header_len0 < sizeof (nsh_base_header_t) ||
+				 header_len0 > b0->current_length))
+		{
+		  error0 = NSH_POP_ERROR_BAD_LEN;
+		  next0 = NSH_NODE_NEXT_DROP;
+		  goto trace00;
+		}
+
+	      /* Pop NSH header */
 	      vlib_buffer_advance(b0, (word)header_len0);
 	      goto trace00;
 	    }
@@ -260,10 +295,7 @@ nsh_pop_inline (vlib_main_t * vm,
 	  trace00: b0->error = error0 ? node->errors[error0] : 0;
 
 	  if (PREDICT_FALSE(b0->flags & VLIB_BUFFER_IS_TRACED))
-	    {
-	      nsh_input_trace_t *tr = vlib_add_trace(vm, node, b0, sizeof(*tr));
-	      clib_memcpy_fast ( &(tr->trace_data[0]), hdr0, (hdr0->length*4) );
-	    }
+	    nsh_trace_header (vm, node, b0, hdr0, trace_len0);
 
 	  vlib_validate_buffer_enqueue_x1(vm, node, next_index, to_next,
 					  n_left_to_next, bi0, next0);
@@ -293,10 +325,11 @@ VLIB_NODE_FN (nsh_pop_node) (vlib_main_t * vm, vlib_node_runtime_t * node,
   return nsh_pop_inline (vm, node, from_frame);
 }
 
-static char * nsh_pop_node_error_strings[] = {
+static char *nsh_pop_node_error_strings[] = {
 #define _(sym,string) string,
   foreach_nsh_node_error
 #undef _
+  "nsh header length exceeds the packet",
 };
 
 /* register nsh-input node */

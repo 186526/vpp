@@ -25,9 +25,8 @@ static ptls_key_exchange_algorithm_t *default_key_exchange[] = {
 };
 
 static u32
-picotls_ctx_alloc (void)
+picotls_ctx_alloc_w_thread (clib_thread_index_t thread_id)
 {
-  u32 thread_id = vlib_get_thread_index ();
   picotls_main_t *pm = &picotls_main;
   picotls_ctx_t **ctx;
 
@@ -43,14 +42,72 @@ picotls_ctx_alloc (void)
   return (*ctx)->ptls_ctx_idx;
 }
 
+static u32
+picotls_ctx_alloc (void)
+{
+  return picotls_ctx_alloc_w_thread (vlib_get_thread_index ());
+}
+
 static void
 picotls_ctx_free (tls_ctx_t * ctx)
 {
   picotls_ctx_t *ptls_ctx = (picotls_ctx_t *) ctx;
-  vec_free (ptls_ctx->rx_content);
-  ptls_free (ptls_ctx->tls);
+
+  if (!(ctx->flags & TLS_CONN_F_MIGRATED))
+    {
+      vec_free (ptls_ctx->rx_content);
+      if (ptls_ctx->tls)
+	ptls_free (ptls_ctx->tls);
+      vec_free (ctx->srv_hostname);
+      vec_free (ctx->alpn_list);
+    }
+
   pool_put_index (picotls_main.ctx_pool[ctx->c_thread_index],
 		  ptls_ctx->ptls_ctx_idx);
+}
+
+/* An accepted connection keeps the ptls_context_t * it was created with and
+ * ptls_free () dereferences it, while the listener can be stopped with
+ * connections still running. Reference count the listener context on picotls'
+ * own update_open_count hook: the listener holds one reference, ptls_new ()
+ * adds one per connection and ptls_free () drops it, so the last drop releases
+ * the certificate list and the context. */
+typedef struct
+{
+  ptls_context_t ctx;
+  ptls_update_open_count_t open_count;
+  ssize_t refcnt;
+} picotls_listen_ptls_ctx_t;
+
+static void
+picotls_listen_ptls_ctx_destroy (picotls_listen_ptls_ctx_t *shared)
+{
+  u32 i;
+
+  for (i = 0; i < shared->ctx.certificates.count; i++)
+    free (shared->ctx.certificates.list[i].base);
+  free (shared->ctx.certificates.list);
+  free (shared);
+}
+
+static void
+picotls_listen_ptls_ctx_open_count (ptls_update_open_count_t *self, ssize_t delta)
+{
+  picotls_listen_ptls_ctx_t *shared =
+    (picotls_listen_ptls_ctx_t *) ((u8 *) self -
+				   STRUCT_OFFSET_OF (picotls_listen_ptls_ctx_t, open_count));
+
+  if (clib_atomic_add_fetch (&shared->refcnt, delta) == 0)
+    picotls_listen_ptls_ctx_destroy (shared);
+}
+
+static void
+picotls_listen_ptls_ctx_release (ptls_context_t *ctx)
+{
+  picotls_listen_ptls_ctx_t *shared =
+    (picotls_listen_ptls_ctx_t *) ((u8 *) ctx - STRUCT_OFFSET_OF (picotls_listen_ptls_ctx_t, ctx));
+
+  picotls_listen_ptls_ctx_open_count (&shared->open_count, -1);
 }
 
 static u32
@@ -69,6 +126,12 @@ picotls_listen_ctx_alloc (void)
 static void
 picotls_listen_ctx_free (picotls_listen_ctx_t * lctx)
 {
+  if (lctx->ptls_ctx)
+    {
+      picotls_listen_ptls_ctx_release (lctx->ptls_ctx);
+      lctx->ptls_ctx = NULL;
+    }
+
   pool_put_index (picotls_main.lctx_pool, lctx->ptls_lctx_index);
 }
 
@@ -117,7 +180,7 @@ static int
 picotls_start_listen (tls_ctx_t * lctx)
 {
   picotls_listen_ctx_t *ptls_lctx;
-  ptls_context_t *ptls_ctx;
+  picotls_listen_ptls_ctx_t *shared;
   u32 ptls_lctx_idx;
   app_cert_key_pair_t *ckpair;
 
@@ -129,25 +192,31 @@ picotls_start_listen (tls_ctx_t * lctx)
       return -1;
     }
 
+  shared = malloc (sizeof (picotls_listen_ptls_ctx_t));
+  if (shared == NULL)
+    return -1;
+
+  memset (shared, 0, sizeof (picotls_listen_ptls_ctx_t));
+  /* Reference held on behalf of the listener itself */
+  shared->refcnt = 1;
+  shared->open_count.cb = picotls_listen_ptls_ctx_open_count;
+
   ptls_lctx_idx = picotls_listen_ctx_alloc ();
   ptls_lctx = picotls_lctx_get (ptls_lctx_idx);
-  ptls_ctx = malloc (sizeof (ptls_context_t));
-  ptls_lctx->ptls_ctx = ptls_ctx;
-
-  memset (ptls_ctx, 0, sizeof (ptls_context_t));
-  ptls_ctx->update_open_count = NULL;
+  ptls_lctx->ptls_ctx = &shared->ctx;
 
   /*
    * Process certificate & private key.
    */
-  load_bio_certificate_chain (ptls_ctx, (char *) ckpair->cert);
-  load_bio_private_key (ptls_ctx, (char *) ckpair->key);
+  load_bio_certificate_chain (&shared->ctx, (char *) ckpair->cert);
+  load_bio_private_key (&shared->ctx, (char *) ckpair->key);
 
   /* setup protocol related functions */
-  ptls_ctx->key_exchanges = default_key_exchange;
-  ptls_ctx->random_bytes = ptls_openssl_random_bytes;
-  ptls_ctx->cipher_suites = ptls_vpp_crypto_cipher_suites;
-  ptls_ctx->get_time = &ptls_get_time;
+  shared->ctx.key_exchanges = default_key_exchange;
+  shared->ctx.random_bytes = ptls_openssl_random_bytes;
+  shared->ctx.cipher_suites = ptls_vpp_crypto_cipher_suites;
+  shared->ctx.get_time = &ptls_get_time;
+  shared->ctx.update_open_count = &shared->open_count;
 
   lctx->tls_ssl_ctx = ptls_lctx_idx;
 
@@ -252,7 +321,8 @@ picotls_do_handshake (picotls_ctx_t *ptls_ctx, session_t *tcp_session)
 
       if (!(rv == 0 || rv == PTLS_ERROR_IN_PROGRESS))
 	{
-	  clib_error ("unexpected error %u", rv);
+	  TLS_DBG (1, "unexpected handshake error %u", rv);
+	  rv = -1;
 	  break;
 	}
 
@@ -273,7 +343,36 @@ picotls_do_handshake (picotls_ctx_t *ptls_ctx, session_t *tcp_session)
 
   ptls_buffer_dispose (buf);
 
-  return write;
+  return rv < 0 ? -1 : write;
+}
+
+#define PICOTLS_RX_OK	       0
+#define PICOTLS_RX_ERROR       -1
+#define PICOTLS_RX_PEER_CLOSED 1
+
+/* ptls_receive() folds PTLS_ERROR_IN_PROGRESS into 0, so anything non-zero is
+ * either a peer close_notify or a fatal protocol error. Both are driven by
+ * what the peer put on the wire and must never abort the data plane. */
+static inline int
+picotls_rx_error (int ret)
+{
+  if (ret == PTLS_ERROR_CLASS_PEER_ALERT + PTLS_ALERT_CLOSE_NOTIFY)
+    return PICOTLS_RX_PEER_CLOSED;
+
+  TLS_DBG (1, "ptls_receive error %d (class 0x%x alert %u)", ret, PTLS_ERROR_GET_CLASS (ret),
+	   ret & 0xff);
+  return PICOTLS_RX_ERROR;
+}
+
+/* ptls_buffer_dispose() clears buf->base for buf->off bytes whether or not
+ * picotls owns that memory. Disposing a buffer that still points into a fifo
+ * would wipe the record we just wrote there, so only dispose buffers picotls
+ * allocated for itself. */
+static inline void
+picotls_buf_dispose (ptls_buffer_t *buf)
+{
+  if (buf->is_allocated)
+    ptls_buffer_dispose (buf);
 }
 
 static inline int
@@ -309,28 +408,32 @@ ptls_copy_buf_to_fs (ptls_buffer_t *buf, u32 to_copy, svm_fifo_seg_t *fs,
   return to_copy;
 }
 
-static u32
-ptls_tcp_to_app_write (picotls_ctx_t *ptls_ctx, svm_fifo_t *app_rx_fifo,
-		       svm_fifo_t *tcp_rx_fifo)
+/* Returns PICOTLS_RX_OK, PICOTLS_RX_ERROR or PICOTLS_RX_PEER_CLOSED. The number of
+ * plaintext bytes handed to the app is reported through n_wrote. */
+static int
+ptls_tcp_to_app_write (picotls_ctx_t *ptls_ctx, svm_fifo_t *app_rx_fifo, svm_fifo_t *tcp_rx_fifo,
+		       u32 *n_wrote)
 {
   u32 ai = 0, thread_index, min_buf_len, to_copy, left, wrote = 0;
   ptls_buffer_t *buf = &ptls_ctx->read_buffer;
   int ret, i = 0, read = 0, tcp_len, n_fs_app;
+  int rv = PICOTLS_RX_OK;
   u32 n_segs = 4, max_len = 1 << 16;
   svm_fifo_seg_t tcp_fs[n_segs], app_fs[n_segs];
   picotls_main_t *pm = &picotls_main;
   uword deq_now;
   u8 is_nocopy;
 
+  *n_wrote = 0;
   thread_index = ptls_ctx->ctx.c_thread_index;
 
   n_fs_app = svm_fifo_provision_chunks (app_rx_fifo, app_fs, n_segs, max_len);
   if (n_fs_app <= 0)
-    return 0;
+    return PICOTLS_RX_OK;
 
   tcp_len = svm_fifo_segments (tcp_rx_fifo, 0, tcp_fs, &n_segs, max_len);
   if (tcp_len <= 0)
-    return 0;
+    return PICOTLS_RX_OK;
 
   if (ptls_ctx->read_buffer_offset)
     {
@@ -354,7 +457,12 @@ ptls_tcp_to_app_write (picotls_ctx_t *ptls_ctx, svm_fifo_t *app_rx_fifo,
 	{
 	  ptls_buffer_init (buf, app_fs[ai].data, app_fs[ai].len);
 	  ret = ptls_receive (ptls_ctx->tls, buf, tcp_fs[i].data, &deq_now);
-	  assert (ret == 0 || ret == PTLS_ERROR_IN_PROGRESS);
+	  if (PREDICT_FALSE (ret != 0))
+	    {
+	      rv = picotls_rx_error (ret);
+	      read += deq_now;
+	      goto do_checks;
+	    }
 
 	  wrote += buf->off;
 	  if (buf->off == app_fs[ai].len)
@@ -372,7 +480,12 @@ ptls_tcp_to_app_write (picotls_ctx_t *ptls_ctx, svm_fifo_t *app_rx_fifo,
 	  vec_validate (pm->rx_bufs[thread_index], min_buf_len);
 	  ptls_buffer_init (buf, pm->rx_bufs[thread_index], min_buf_len);
 	  ret = ptls_receive (ptls_ctx->tls, buf, tcp_fs[i].data, &deq_now);
-	  assert (ret == 0 || ret == PTLS_ERROR_IN_PROGRESS);
+	  if (PREDICT_FALSE (ret != 0))
+	    {
+	      rv = picotls_rx_error (ret);
+	      read += deq_now;
+	      goto do_checks;
+	    }
 
 	  left = ptls_copy_buf_to_fs (buf, buf->off, app_fs, &ai, n_fs_app);
 	  if (!left)
@@ -387,7 +500,7 @@ ptls_tcp_to_app_write (picotls_ctx_t *ptls_ctx, svm_fifo_t *app_rx_fifo,
 	    }
 	}
 
-      assert (deq_now <= tcp_fs[i].len);
+      ASSERT (deq_now <= tcp_fs[i].len);
       read += deq_now;
       if (deq_now < tcp_fs[i].len)
 	{
@@ -414,7 +527,8 @@ do_checks:
   if (wrote)
     svm_fifo_enqueue_nocopy (app_rx_fifo, wrote);
 
-  return wrote;
+  *n_wrote = wrote;
+  return rv;
 }
 
 static inline int
@@ -423,12 +537,27 @@ picotls_ctx_read (tls_ctx_t *ctx, session_t *tcp_session)
   picotls_ctx_t *ptls_ctx = (picotls_ctx_t *) ctx;
   svm_fifo_t *tcp_rx_fifo;
   session_t *app_session;
-  int wrote;
+  u32 wrote;
+  int rv;
 
   if (PREDICT_FALSE (!ptls_handshake_is_complete (ptls_ctx->tls)))
     {
-      picotls_do_handshake (ptls_ctx, tcp_session);
-      if (ctx->flags & TLS_CONN_F_HS_DONE)
+      if (picotls_do_handshake (ptls_ctx, tcp_session) < 0)
+	{
+	  if (ptls_is_server (ptls_ctx->tls))
+	    picotls_handle_handshake_failure (ctx);
+	  else
+	    {
+	      tls_notify_app_connected (ctx, SESSION_E_TLS_HANDSHAKE);
+	      tls_disconnect_transport (ctx);
+	    }
+	  return -1;
+	}
+
+      if (!ptls_handshake_is_complete (ptls_ctx->tls))
+	return 0;
+
+      if (!(ctx->flags & TLS_CONN_F_HS_DONE))
 	{
 	  if (ptls_is_server (ptls_ctx->tls))
 	    {
@@ -443,19 +572,31 @@ picotls_ctx_read (tls_ctx_t *ctx, session_t *tcp_session)
 	    {
 	      tls_notify_app_connected (ctx, SESSION_E_NONE);
 	    }
+
+	  ctx->flags |= TLS_CONN_F_HS_DONE;
 	}
 
-      ctx->flags |= TLS_CONN_F_HS_DONE;
       if (!svm_fifo_max_dequeue (tcp_session->rx_fifo))
 	return 0;
     }
 
   tcp_rx_fifo = tcp_session->rx_fifo;
   app_session = session_get_from_handle (ctx->app_session_handle);
-  wrote = ptls_tcp_to_app_write (ptls_ctx, app_session->rx_fifo, tcp_rx_fifo);
+  rv = ptls_tcp_to_app_write (ptls_ctx, app_session->rx_fifo, tcp_rx_fifo, &wrote);
 
   if (wrote)
     tls_notify_app_enqueue (ctx, app_session);
+
+  /* The peer sent us a close_notify or something we cannot parse. Tear the
+   * session down rather than asserting, this input is peer controlled. */
+  if (PREDICT_FALSE (rv != PICOTLS_RX_OK))
+    {
+      if (rv == PICOTLS_RX_PEER_CLOSED)
+	session_transport_closing_notify (&ctx->connection);
+      else
+	tls_notify_app_io_error (ctx);
+      return 0;
+    }
 
   if (ptls_ctx->read_buffer_offset || svm_fifo_max_dequeue (tcp_rx_fifo))
     tls_add_vpp_q_builtin_rx_evt (tcp_session);
@@ -529,12 +670,13 @@ ptls_app_to_tcp_write (picotls_ctx_t *ptls_ctx, session_t *app_session,
       if (app_fs[i].len < min_chunk && min_chunk < left)
 	{
 	  app_buf_len = app_fs[i].len + app_fs[i + 1].len;
-	  app_buf = pm->rx_bufs[thread_index];
-	  vec_validate (pm->rx_bufs[thread_index], app_buf_len);
-	  clib_memcpy_fast (pm->rx_bufs[thread_index], app_fs[i].data,
-			    app_fs[i].len);
-	  clib_memcpy_fast (pm->rx_bufs[thread_index] + app_fs[i].len,
-			    app_fs[i + 1].data, app_buf_len - app_fs[i].len);
+	  /* Read the vector only after vec_validate, it is NULL the first
+	   * time this thread gets here and may move when it grows. */
+	  vec_validate (pm->app_bufs[thread_index], app_buf_len);
+	  app_buf = pm->app_bufs[thread_index];
+	  clib_memcpy_fast (app_buf, app_fs[i].data, app_fs[i].len);
+	  clib_memcpy_fast (app_buf + app_fs[i].len, app_fs[i + 1].data,
+			    app_buf_len - app_fs[i].len);
 	  first_chunk_len = app_fs[i].len;
 	  i += 1;
 	}
@@ -553,28 +695,51 @@ ptls_app_to_tcp_write (picotls_ctx_t *ptls_ctx, session_t *app_session,
 				      max_enq, &is_nocopy);
       if (is_nocopy)
 	{
-	  ptls_buffer_init (buf, tcp_fs[ti].data, tcp_fs[ti].len);
+	  u8 *fs_data = tcp_fs[ti].data;
+
+	  ptls_buffer_init (buf, fs_data, tcp_fs[ti].len);
 	  rv = ptls_send (ptls_ctx->tls, buf, app_buf, deq_len);
+	  if (PREDICT_FALSE (rv != 0))
+	    {
+	      TLS_DBG (1, "ptls_send failed %d", rv);
+	      picotls_buf_dispose (buf);
+	      break;
+	    }
 
-	  assert (rv == 0);
-	  wrote += buf->off;
-
-	  tcp_fs[ti].len -= buf->off;
-	  tcp_fs[ti].data += buf->off;
-	  if (!tcp_fs[ti].len)
-	    ti += 1;
+	  if (PREDICT_TRUE (buf->base == fs_data))
+	    {
+	      wrote += buf->off;
+	      tcp_fs[ti].len -= buf->off;
+	      tcp_fs[ti].data += buf->off;
+	      if (!tcp_fs[ti].len)
+		ti += 1;
+	    }
+	  else
+	    {
+	      /* picotls would not write into the fifo and used a buffer of
+	       * its own, so the records are not where we asked for them */
+	      left = ptls_copy_buf_to_fs (buf, buf->off, tcp_fs, &ti, n_tcp_segs);
+	      wrote += buf->off - left;
+	      ASSERT (left == 0);
+	      picotls_buf_dispose (buf);
+	    }
 	}
       else
 	{
 	  vec_validate (pm->tx_bufs[thread_index], max_enq);
 	  ptls_buffer_init (buf, pm->tx_bufs[thread_index], max_enq);
 	  rv = ptls_send (ptls_ctx->tls, buf, app_buf, deq_len);
-
-	  assert (rv == 0);
-	  wrote += buf->off;
+	  if (PREDICT_FALSE (rv != 0))
+	    {
+	      TLS_DBG (1, "ptls_send failed %d", rv);
+	      picotls_buf_dispose (buf);
+	      break;
+	    }
 
 	  left = ptls_copy_buf_to_fs (buf, buf->off, tcp_fs, &ti, n_tcp_segs);
-	  assert (left == 0);
+	  wrote += buf->off - left;
+	  ASSERT (left == 0);
+	  picotls_buf_dispose (buf);
 	}
 
       read += deq_len;
@@ -659,6 +824,13 @@ picotls_ctx_init_server (tls_ctx_t * ctx)
   u32 ptls_lctx_idx = ctx->tls_ssl_ctx;
   picotls_listen_ctx_t *ptls_lctx;
 
+  /* The accept path builds this connection context by copying the listener
+   * context, so alpn_list is borrowed from the listener. Dropping the borrowed
+   * pointer leaves the listener as the only owner: it builds the list when it
+   * starts listening and frees it once when it stops. picotls does not
+   * negotiate ALPN, so the connection never reads the list either. */
+  ctx->alpn_list = NULL;
+
   ptls_lctx = picotls_lctx_get (ptls_lctx_idx);
   ptls_ctx->tls = ptls_new (ptls_lctx->ptls_ctx, 1);
   if (ptls_ctx->tls == NULL)
@@ -740,6 +912,7 @@ picotls_reinit_ca_chain (void)
 
 const static tls_engine_vft_t picotls_engine = {
   .ctx_alloc = picotls_ctx_alloc,
+  .ctx_alloc_w_thread = picotls_ctx_alloc_w_thread,
   .ctx_free = picotls_ctx_free,
   .ctx_get = picotls_ctx_get,
   .ctx_get_w_thread = picotls_ctx_get_w_thread,
@@ -768,6 +941,7 @@ tls_picotls_init (vlib_main_t * vm)
   vec_validate (pm->ctx_pool, num_threads - 1);
   vec_validate (pm->rx_bufs, num_threads - 1);
   vec_validate (pm->tx_bufs, num_threads - 1);
+  vec_validate (pm->app_bufs, num_threads - 1);
 
   clib_rwlock_init (&picotls_main.crypto_keys_rw_lock);
 

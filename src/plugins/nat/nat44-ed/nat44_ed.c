@@ -1098,6 +1098,7 @@ nat44_ed_add_static_mapping_internal (ip4_address_t l_addr,
     {
       if (nat44_ed_sm_i2o_lookup (sm, l_addr, l_port, fib_index, proto))
 	{
+	  fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, sm->fib_src_low);
 	  return VNET_API_ERROR_VALUE_EXIST;
 	}
     }
@@ -1203,8 +1204,12 @@ nat44_ed_del_static_mapping_internal (ip4_address_t l_addr,
 	    {
 	      local = pool_elt_at_index (m->locals, local - m->locals);
 	      fib_index = local->fib_index;
+	      /* the walk ends at the record it removes: it has nothing
+	       * left to look for, and pool_put frees and poisons the slot
+	       * it is standing on */
 	      pool_put (m->locals, local);
 	      found = 1;
+	      break;
 	    }
 	}
 
@@ -1530,6 +1535,7 @@ nat44_ed_add_del_lb_static_mapping_local (ip4_address_t e_addr, u16 e_port,
 				   proto))
 	    {
 	      nat_log_err ("sm i2o key add failed");
+	      fib_table_unlock (local->fib_index, FIB_PROTOCOL_IP4, sm->fib_src_low);
 	      pool_put (m->locals, local);
 	      return VNET_API_ERROR_UNSPECIFIED;
 	    }
@@ -2129,23 +2135,28 @@ snat_set_workers (uword * bitmap)
 }
 
 int
-nat44_ed_set_frame_queue_nelts (u32 frame_queue_nelts)
+nat44_ed_set_handoff_queue_size (u32 handoff_queue_size)
 {
-  fail_if_enabled ();
   snat_main_t *sm = &snat_main;
+
+  fail_if_enabled ();
+
+  if (handoff_queue_size == 0 || (handoff_queue_size & (handoff_queue_size - 1)))
+    return VNET_API_ERROR_INVALID_VALUE;
 
   if ((sm->fq_in2out_index != ~0) || (sm->fq_out2in_index != ~0) ||
       (sm->fq_in2out_output_index != ~0))
     {
-      // frame queu nelts can be set only before first
-      // call to nat44_plugin_enable after that it
-      // doesn't make sense
+      /*
+       * Frame queue size can be set only before first call to
+       * nat44_plugin_enable.
+       */
       nat_log_err ("Frame queue was already initialized. "
 		   "Change is not possible");
       return 1;
     }
 
-  sm->frame_queue_nelts = frame_queue_nelts;
+  sm->handoff_queue_size = handoff_queue_size;
   return 0;
 }
 
@@ -2334,7 +2345,7 @@ nat_init (vlib_main_t * vm)
   // convenience
   sm->ip4_main = &ip4_main;
 
-  // frame queue indices used for handoff
+  /* Handoff queue indices. */
   sm->fq_out2in_index = ~0;
   sm->fq_in2out_index = ~0;
   sm->fq_in2out_output_index = ~0;
@@ -2452,9 +2463,9 @@ nat44_plugin_enable (nat44_config_t c)
 
   vlib_zero_simple_counter (&sm->total_sessions, 0);
 
-  if (!sm->frame_queue_nelts)
+  if (!sm->handoff_queue_size)
     {
-      sm->frame_queue_nelts = NAT_FQ_NELTS_DEFAULT;
+      sm->handoff_queue_size = NAT_HQ_SIZE_DEFAULT;
     }
 
   if (sm->num_workers > 1)
@@ -2465,20 +2476,27 @@ nat44_plugin_enable (nat44_config_t c)
       if (sm->fq_in2out_index == ~0)
 	{
 	  node = vlib_get_node_by_name (vm, (u8 *) "nat44-ed-in2out");
-	  sm->fq_in2out_index =
-	    vlib_frame_queue_main_init (node->index, sm->frame_queue_nelts);
+	  sm->fq_in2out_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	    .node_index = node->index,
+	    .queue_size = sm->handoff_queue_size,
+	  });
 	}
       if (sm->fq_out2in_index == ~0)
 	{
 	  node = vlib_get_node_by_name (vm, (u8 *) "nat44-ed-out2in");
-	  sm->fq_out2in_index =
-	    vlib_frame_queue_main_init (node->index, sm->frame_queue_nelts);
+	  sm->fq_out2in_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	    .node_index = node->index,
+	    .queue_size = sm->handoff_queue_size,
+	  });
 	}
       if (sm->fq_in2out_output_index == ~0)
 	{
 	  node = vlib_get_node_by_name (vm, (u8 *) "nat44-ed-in2out-output");
 	  sm->fq_in2out_output_index =
-	    vlib_frame_queue_main_init (node->index, sm->frame_queue_nelts);
+	    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	      .node_index = node->index,
+	      .queue_size = sm->handoff_queue_size,
+	    });
 	}
     }
 
@@ -2679,6 +2697,9 @@ nat44_plugin_disable ()
   rc = nat44_ed_del_output_interfaces ();
   if (rc)
     error = VNET_API_ERROR_BUG;
+
+  fib_table_unlock (sm->inside_fib_index, FIB_PROTOCOL_IP4, sm->fib_src_hi);
+  fib_table_unlock (sm->outside_fib_index, FIB_PROTOCOL_IP4, sm->fib_src_hi);
 
   nat44_ed_del_vrf_tables ();
 
@@ -3070,7 +3091,8 @@ nat44_ed_get_out2in_worker_index (vlib_buffer_t *b, ip4_header_t *ip,
   snat_main_t *sm = &snat_main;
   clib_bihash_kv_16_8_t kv16, value16;
 
-  u8 proto, next_worker_index = 0;
+  u8 proto;
+  u32 next_worker_index = 0;
   u16 port;
   snat_static_mapping_t *m;
   u32 hash;
@@ -4033,15 +4055,14 @@ nat_syslog_nat44_sess (u32 ssubix, u32 sfibix, ip4_address_t *isaddr,
   if (syslog_severity_filter_block (SADD_SDEL_SEVERITY))
     return;
 
-  fib = fib_table_get (sfibix, FIB_PROTOCOL_IP4);
+  fib = fib_table_get_or_null (sfibix, FIB_PROTOCOL_IP4);
 
   syslog_msg_init (&syslog_msg, NAT_FACILITY, SADD_SDEL_SEVERITY, NAT_APPNAME,
 		   is_add ? SADD_MSGID : SDEL_MSGID);
 
   syslog_msg_sd_init (&syslog_msg, NSESS_SDID);
   syslog_msg_add_sd_param (&syslog_msg, SSUBIX_SDPARAM_NAME, "%d", ssubix);
-  syslog_msg_add_sd_param (&syslog_msg, SVLAN_SDPARAM_NAME, "%d",
-			   fib->ft_table_id);
+  syslog_msg_add_sd_param (&syslog_msg, SVLAN_SDPARAM_NAME, "%d", fib ? fib->ft_table_id : ~0);
   syslog_msg_add_sd_param (&syslog_msg, IATYP_SDPARAM_NAME, IATYP_IPV4);
   syslog_msg_add_sd_param (&syslog_msg, ISADDR_SDPARAM_NAME, "%U",
 			   format_ip4_address, isaddr);

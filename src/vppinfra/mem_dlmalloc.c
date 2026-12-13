@@ -79,11 +79,24 @@ clib_mem_create_heap_internal (void *base, uword size,
   h.size = size;
   h.log2_page_sz = log2_page_sz;
   h.mspace = create_mspace_with_base (base, size, is_locked);
+  if (h.mspace == 0)
+    {
+      if (h.unmap_on_destroy)
+	clib_mem_vm_unmap (base);
+      return 0;
+    }
   mspace_disable_expand (h.mspace);
   clib_mem_poison (mspace_least_addr (h.mspace), mspace_footprint (h.mspace));
 
   sz = round_pow2 (sizeof (clib_mem_heap_t) + strlen (name) + 1, align);
   hp = mspace_memalign (h.mspace, align, sz);
+  if (hp == 0)
+    {
+      destroy_mspace (h.mspace);
+      if (h.unmap_on_destroy)
+	clib_mem_vm_unmap (base);
+      return 0;
+    }
   clib_mem_unpoison (hp, sz);
   *hp = h;
 
@@ -151,8 +164,8 @@ clib_mem_destroy (void)
   if (heap == clib_mem_trace_get_current_heap ())
     clib_mem_trace_heap (heap, 0);
 
-  for (int i = vec_len (clib_mem_main.heaps) - 1; i >= 0; i--)
-    clib_mem_destroy_heap (clib_mem_main.heaps[i]);
+  for (u32 i = vec_len (clib_mem_main.heaps); i > 0; i--)
+    clib_mem_destroy_heap (clib_mem_main.heaps[i - 1]);
 
   clib_mem_set_heap (0);
   clib_mem_main.main_heap = 0;
@@ -322,7 +335,7 @@ clib_mem_create_heap (void *base, uword size, int is_locked, char *fmt, ...)
 __clib_export void
 clib_mem_destroy_heap (clib_mem_heap_t * h)
 {
-  if (h->mspace == clib_mem_trace_get_current_heap ())
+  if (h == clib_mem_trace_get_current_heap ())
     clib_mem_trace_heap (h, 0);
 
   for (u32 i = 0; i < vec_len (clib_mem_main.heaps); i++)

@@ -63,6 +63,18 @@ ethernet_build_rewrite (vnet_main_t * vnm,
   u8 *rewrite = NULL;
   u8 is_p2p = 0;
 
+  /*
+   * Only an ethernet hardware interface has its MAC address in the ethernet
+   * interface pool. A tunnel or a kernel tap allocates hw_instance from a
+   * counter of its own, so indexing the ethernet pool with it would read the
+   * address of an unrelated interface, or past the end of the pool. Callers
+   * that have such an interface get to the hardware class's own
+   * build_rewrite through vnet_build_rewrite_for_sw_interface.
+   */
+  ei = ethernet_get_interface (em, hw->hw_if_index);
+  if (PREDICT_FALSE (NULL == ei))
+    return NULL;
+
   if ((sub_sw->type == VNET_SW_INTERFACE_TYPE_P2P) ||
       (sub_sw->type == VNET_SW_INTERFACE_TYPE_PIPE))
     is_p2p = 1;
@@ -111,7 +123,6 @@ ethernet_build_rewrite (vnet_main_t * vnm,
 
   vec_validate (rewrite, n_bytes - 1);
   h = (ethernet_header_t *) rewrite;
-  ei = pool_elt_at_index (em->interfaces, hw->hw_instance);
   clib_memcpy (h->src_address, &ei->address, sizeof (h->src_address));
   if (is_p2p)
     {
@@ -223,11 +234,18 @@ ethernet_update_adjacency (vnet_main_t * vnm, u32 sw_if_index, u32 ai)
 
 	    break;
 	  }
+	case IP_LOOKUP_NEXT_MCAST_MIDCHAIN:
+	case IP_LOOKUP_NEXT_MIDCHAIN:
+	  /*
+	   * The adjacency of a tunnel that is an Ethernet interface, a
+	   * GRE TEB tunnel for one. Its rewrite is the tunnel's
+	   * encapsulation, which the tunnel maintains and which does not
+	   * hold the interface's MAC address: nothing to update.
+	   */
+	  break;
 	case IP_LOOKUP_NEXT_DROP:
 	case IP_LOOKUP_NEXT_PUNT:
 	case IP_LOOKUP_NEXT_LOCAL:
-	case IP_LOOKUP_NEXT_MCAST_MIDCHAIN:
-	case IP_LOOKUP_NEXT_MIDCHAIN:
 	case IP_LOOKUP_NEXT_ICMP_ERROR:
 	case IP_LOOKUP_N_NEXT:
 	  ASSERT (0);
@@ -366,8 +384,10 @@ vnet_eth_register_interface (vnet_main_t *vnm,
 			 ethernet_main.default_mtu + hi->frame_overhead;
   ;
 
-  /* Default ethernet MTU, 9000 unless set by ethernet_config see below */
-  vnet_sw_interface_set_mtu (vnm, hi->sw_if_index, em->default_mtu);
+  /* Default ethernet MTU, 9000 unless set by ethernet_config see below,
+   * limited to what the frame size of the interface allows */
+  vnet_sw_interface_set_mtu (vnm, hi->sw_if_index,
+			     clib_min (em->default_mtu, hi->max_frame_size - hi->frame_overhead));
 
   ethernet_set_mac (hi, ei, r->address);
   return hw_if_index;
@@ -384,6 +404,24 @@ ethernet_delete_interface (vnet_main_t * vnm, u32 hw_if_index)
   u32 idx;
 
   hi = vnet_get_hw_interface (vnm, hw_if_index);
+
+  /*
+   * Only an ethernet hardware interface owns a slot in the ethernet interface
+   * pool. A tunnel or another non-ethernet interface allocates hw_instance
+   * from a counter of its own, so using it here would select an unrelated
+   * interface, and the pool_put below would free that interface's slot.
+   */
+  if (hi->hw_class_index != ethernet_hw_interface_class.index)
+    return;
+
+  if (hi->hw_instance >= pool_len (em->interfaces))
+    {
+      clib_warning ("hw_if_index %u hw_instance %u is beyond the ethernet "
+		    "interface pool",
+		    hw_if_index, hi->hw_instance);
+      return;
+    }
+
   ei = pool_elt_at_index (em->interfaces, hi->hw_instance);
 
   /* Delete vlan mapping table for dot1q and dot1ad. */
@@ -1027,6 +1065,7 @@ vnet_create_sub_interface (u32 sw_if_index, u32 id,
   vnet_sw_interface_t template;
   uword *p;
   u64 *kp;
+  clib_error_t *error;
 
   hi = vnet_get_sup_hw_interface (vnm, sw_if_index);
 
@@ -1045,8 +1084,15 @@ vnet_create_sub_interface (u32 sw_if_index, u32 id,
   template.sub.eth.outer_vlan_id = outer_vlan_id;
   template.sub.eth.inner_vlan_id = inner_vlan_id;
 
-  if (vnet_create_sw_interface (vnm, &template, sub_sw_if_index))
-    return (VNET_API_ERROR_UNSPECIFIED);
+  error = vnet_create_sw_interface (vnm, &template, sub_sw_if_index);
+  if (error)
+    {
+      /* vnet_create_sw_interface() rolled back its own state. Report the
+       * error so the driver's message reaches the log, and keep the status
+       * callers expect. */
+      clib_error_report (error);
+      return (VNET_API_ERROR_UNSPECIFIED);
+    }
 
   kp = clib_mem_alloc (sizeof (*kp));
   *kp = sup_and_sub_key;

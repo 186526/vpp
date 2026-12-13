@@ -361,8 +361,12 @@ bond_member_add_del_mac_addrs (bond_if_t * bif, u32 mif_sw_if_index,
   s_hwif = vnet_get_sup_hw_interface (vnm, mif_sw_if_index);
 
   vec_foreach (sec_mac, b_ei->secondary_addrs)
-    vnet_hw_interface_add_del_mac_address (vnm, s_hwif->hw_if_index,
-					   sec_mac->mac.bytes, is_add);
+    {
+      clib_error_t *error = vnet_hw_interface_add_del_mac_address (vnm, s_hwif->hw_if_index,
+								   sec_mac->mac.bytes, is_add);
+      if (error)
+	clib_error_free (error);
+    }
 }
 
 static void
@@ -453,6 +457,9 @@ bond_delete_if (vlib_main_t * vm, u32 sw_if_index)
 
   ethernet_delete_interface (vnm, bif->hw_if_index);
 
+  vec_free (bif->members);
+  vec_free (bif->active_members);
+  clib_spinlock_free (&bif->lockp);
   clib_bitmap_free (bif->port_number_bitmap);
   hash_unset (bm->bond_by_sw_if_index, bif->sw_if_index);
   hash_unset (bm->id_used, bif->id);
@@ -1112,14 +1119,12 @@ bond_set_intf_weight (vlib_main_t * vm, bond_set_intf_weight_args_t * args)
   mif->weight = args->weight;
   vnm = vnet_get_main ();
   /*
-   * No need to sort the list if the affected member is not up (not in active
-   * member set), active member count is 1, or the current member is already the
-   * primary member and new weight > old weight.
+   * No need to sort the list if the affected member is not up, if the active
+   * member set holds fewer than two members, or if the current member is
+   * already the primary member and new weight > old weight.
    */
-  if (!vnet_sw_interface_is_up (vnm, mif->sw_if_index) ||
-      (vec_len (bif->active_members) == 1) ||
-      ((bif->active_members[0] == mif->sw_if_index) &&
-       (mif->weight >= old_weight)))
+  if (!vnet_sw_interface_is_up (vnm, mif->sw_if_index) || (vec_len (bif->active_members) <= 1) ||
+      ((bif->active_members[0] == mif->sw_if_index) && (mif->weight >= old_weight)))
     return;
 
   bond_sort_members (bif);

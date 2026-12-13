@@ -42,19 +42,27 @@ typedef void (vlib_buffer_enqueue_to_single_next_with_aux64_and_scalar_fn_t) (
   vlib_main_t *vm, vlib_node_runtime_t *node, u32 *buffers, u64 *aux_data, void *scalar_data,
   u16 scalar_size, u16 next_index, u32 count);
 
-typedef u32 (vlib_buffer_enqueue_to_thread_fn_t) (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-  u32 *buffer_indices, u16 *thread_indices, u32 n_packets,
-  int drop_on_congestion);
+typedef u32 (vlib_buffer_enqueue_to_thread_fn_t) (vlib_main_t *vm, vlib_node_runtime_t *node,
+						  u32 handoff_queue_index, u32 *buffer_indices,
+						  u16 *thread_indices, u32 n_packets);
 typedef u32 (vlib_buffer_enqueue_to_single_thread_fn_t) (vlib_main_t *vm, vlib_node_runtime_t *node,
-							 u32 frame_queue_index, u32 *buffer_indices,
+							 u32 handoff_queue_index,
+							 u32 *buffer_indices,
 							 clib_thread_index_t thread_index,
 							 u32 n_packets);
 
-typedef u32 (vlib_buffer_enqueue_to_thread_with_aux_fn_t) (
-  vlib_main_t *vm, vlib_node_runtime_t *node, u32 frame_queue_index,
-  u32 *buffer_indices, u32 *aux, u16 *thread_indices, u32 n_packets,
-  int drop_on_congestion);
+typedef u32 (vlib_buffer_enqueue_to_thread_with_aux_fn_t) (vlib_main_t *vm,
+							   vlib_node_runtime_t *node,
+							   u32 handoff_queue_index,
+							   u32 *buffer_indices, u32 *aux,
+							   u16 *thread_indices, u32 n_packets);
+
+vlib_buffer_enqueue_to_thread_fn_t vlib_buffer_enqueue_to_thread_fn;
+vlib_buffer_enqueue_to_single_thread_fn_t vlib_buffer_enqueue_to_single_thread_fn;
+vlib_buffer_enqueue_to_thread_with_aux_fn_t vlib_buffer_enqueue_to_thread_with_aux_fn;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_thread_fn_march_fn_registrations;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_single_thread_fn_march_fn_registrations;
+extern clib_march_fn_registration *vlib_buffer_enqueue_to_thread_with_aux_fn_march_fn_registrations;
 
 typedef struct
 {
@@ -165,7 +173,7 @@ vlib_buffer_copy_indices_to_ring (u32 * ring, u32 * src, u32 start,
 }
 
 static_always_inline void
-vlib_buffer_copy_template (vlib_buffer_t * b, vlib_buffer_t * bt)
+vlib_buffer_copy_template (vlib_buffer_t *b, const vlib_buffer_template_t *bt)
 {
 #if defined CLIB_HAVE_VEC512
   b->as_u8x64[0] = bt->as_u8x64[0];
@@ -353,8 +361,37 @@ vlib_get_next_buffer (vlib_main_t * vm, vlib_buffer_t * b)
 	  ? vlib_get_buffer (vm, b->next_buffer) : 0);
 }
 
-uword vlib_buffer_length_in_chain_slow_path (vlib_main_t * vm,
-					     vlib_buffer_t * b_first);
+uword vlib_buffer_length_in_chain_slow_path (vlib_main_t *vm, vlib_buffer_t *b_first,
+					     vlib_buffer_t **b_last, u16 *count);
+
+/** \brief Get length in bytes of the buffer chain return last
+
+    @param vm - (vlib_main_t *) vlib main data structure pointer
+    @param b - (void *) buffer pointer
+    @param lb - (vlib_buffer_t **) store last buffer pointer here
+    @param count - (u16 *) store buffer count here
+    @return - (uword) length of buffer chain, and a pointer to the
+	      last buffer in the chain
+*/
+always_inline uword
+vlib_buffer_length_in_chain_lb (vlib_main_t *vm, vlib_buffer_t *b, vlib_buffer_t **lb, u16 *count)
+{
+  uword len = b->current_length;
+
+  if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
+    {
+      if (lb)
+	*lb = b;
+      if (count)
+	*count = 1;
+      return len;
+    }
+
+  if (!lb && !count && PREDICT_TRUE (b->flags & VLIB_BUFFER_TOTAL_LENGTH_VALID))
+    return len + b->total_length_not_including_first_buffer;
+
+  return vlib_buffer_length_in_chain_slow_path (vm, b, lb, count);
+}
 
 /** \brief Get length in bytes of the buffer chain
 
@@ -363,17 +400,9 @@ uword vlib_buffer_length_in_chain_slow_path (vlib_main_t * vm,
     @return - (uword) length of buffer chain
 */
 always_inline uword
-vlib_buffer_length_in_chain (vlib_main_t * vm, vlib_buffer_t * b)
+vlib_buffer_length_in_chain (vlib_main_t *vm, vlib_buffer_t *b)
 {
-  uword len = b->current_length;
-
-  if (PREDICT_TRUE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) == 0))
-    return len;
-
-  if (PREDICT_TRUE (b->flags & VLIB_BUFFER_TOTAL_LENGTH_VALID))
-    return len + b->total_length_not_including_first_buffer;
-
-  return vlib_buffer_length_in_chain_slow_path (vm, b);
+  return vlib_buffer_length_in_chain_lb (vm, b, NULL, NULL);
 }
 
 /** \brief Get length in bytes of the buffer index buffer chain
@@ -1349,6 +1378,12 @@ vlib_buffer_clone_255 (vlib_main_t *vm, u32 src_buffer, u32 *buffers,
   n_buffers = vlib_buffer_alloc_from_pool (vm, buffers, n_buffers,
 					   s->buffer_pool_index);
 
+  if (PREDICT_FALSE (n_buffers == 0))
+    {
+      buffers[0] = src_buffer;
+      return 1;
+    }
+
   for (i = 0; i < n_buffers; i++)
     {
       vlib_buffer_t *d = vlib_get_buffer (vm, buffers[i]);
@@ -1377,11 +1412,16 @@ vlib_buffer_clone_255 (vlib_main_t *vm, u32 src_buffer, u32 *buffers,
       d->next_buffer = src_buffer;
     }
   vlib_buffer_advance (s, head_end_offset);
-  s->ref_count = n_buffers ? n_buffers : s->ref_count;
+  /* reset ref_count because it is now the tail of N new buffers */
+  s->ref_count = n_buffers;
+
   while (s->flags & VLIB_BUFFER_NEXT_PRESENT)
     {
       s = vlib_get_buffer (vm, s->next_buffer);
-      s->ref_count = n_buffers ? n_buffers : s->ref_count;
+      /* add to the ref_count of all tail buffers
+       * minus 1 because src_buffer became a tail
+       */
+      s->ref_count += (n_buffers - 1);
     }
 
   return n_buffers;
@@ -1411,10 +1451,18 @@ vlib_buffer_clone_at_offset (vlib_main_t * vm, u32 src_buffer, u32 * buffers,
   while (n_buffers > VLIB_BUFFER_MAX_CLONE)
     {
       vlib_buffer_t *copy;
+      u16 n_cloned_batch;
+
       copy = vlib_buffer_copy (vm, s);
-      n_cloned += vlib_buffer_clone_255 (
-	vm, vlib_get_buffer_index (vm, copy), (buffers + n_cloned),
-	VLIB_BUFFER_MAX_CLONE, head_end_offset, offset);
+      if (copy)
+	{
+	  n_cloned_batch = vlib_buffer_clone_255 (
+	    vm, vlib_get_buffer_index (vm, copy), buffers + n_cloned,
+	    VLIB_BUFFER_MAX_CLONE, head_end_offset, offset);
+	  if (n_cloned_batch == 0)
+	    vlib_buffer_free_one (vm, vlib_get_buffer_index (vm, copy));
+	  n_cloned += n_cloned_batch;
+	}
       n_buffers -= VLIB_BUFFER_MAX_CLONE;
     }
   n_cloned += vlib_buffer_clone_255 (vm, src_buffer, buffers + n_cloned,
@@ -1510,19 +1558,66 @@ vlib_buffer_chain_increase_length (vlib_buffer_t * first,
     first->total_length_not_including_first_buffer += len;
 }
 
+/* Room left for more data at the end of a chain buffer, computed in a signed
+ * type wide enough for any configured data size. current_data is signed and
+ * may point into pre_data, so an unsigned subtraction wraps to a huge value
+ * when the buffer already overruns its data area; negative means exactly
+ * that. Only meaningful once vlib_buffer_chain_extent_ok has accepted the
+ * buffer: below pre_data the same subtraction returns a positive, seemingly
+ * roomy value. */
+static_always_inline i64
+vlib_buffer_chain_room_left (vlib_main_t *vm, vlib_buffer_t *b)
+{
+  return (i64) vlib_buffer_get_default_data_size (vm) - b->current_data - b->current_length;
+}
+
+/* Whether the data extent of a chain buffer lies inside the buffer, from
+ * -VLIB_BUFFER_PRE_DATA_SIZE through the end of the data area. A negative room
+ * means current_data + current_length runs past the end. A current_data below
+ * the start of pre_data makes the room look large instead, while the copy
+ * destination lands before the buffer, in pre_data or earlier metadata; the
+ * matching bound inside vlib_buffer_get_current is an ASSERT that a release
+ * build compiles out, so both ends are checked here. */
+static_always_inline int
+vlib_buffer_chain_extent_ok (vlib_main_t *vm, vlib_buffer_t *b)
+{
+  if ((signed) b->current_data < (signed) -VLIB_BUFFER_PRE_DATA_SIZE)
+    return 0;
+  return vlib_buffer_chain_room_left (vm, b) >= 0;
+}
+
+/* Report a buffer whose data extent is outside the buffer, so the caller can
+ * return instead of copying outside it. */
+static_always_inline void
+vlib_buffer_chain_report_bad_extent (vlib_main_t *vm, vlib_buffer_t *b)
+{
+  clib_warning ("buffer 0x%x data extent is outside the buffer: "
+		"current data %d, length %d, data size %u",
+		vlib_get_buffer_index (vm, b), b->current_data, b->current_length,
+		vlib_buffer_get_default_data_size (vm));
+}
+
 /* Copy data to the end of the packet and increases its length.
  * It does not allocate new buffers.
- * Returns the number of copied bytes. */
+ * Returns the number of copied bytes, which is below data_len when the last
+ * buffer has less room left, and zero when the data extent of the last buffer
+ * lies outside the buffer altogether. */
 always_inline u16
 vlib_buffer_chain_append_data (vlib_main_t * vm,
 			       vlib_buffer_t * first,
 			       vlib_buffer_t * last, void *data, u16 data_len)
 {
-  u32 n_buffer_bytes = vlib_buffer_get_default_data_size (vm);
-  ASSERT (n_buffer_bytes >= last->current_length + last->current_data);
-  u16 len = clib_min (data_len,
-		      n_buffer_bytes - last->current_length -
-		      last->current_data);
+  i64 room_left;
+  u16 len;
+
+  if (PREDICT_FALSE (!vlib_buffer_chain_extent_ok (vm, last)))
+    {
+      vlib_buffer_chain_report_bad_extent (vm, last);
+      return 0;
+    }
+
+  room_left = vlib_buffer_chain_room_left (vm, last);
+  len = (u16) clib_min ((i64) data_len, room_left);
   clib_memcpy_fast (vlib_buffer_get_current (last) + last->current_length,
 		    data, len);
   vlib_buffer_chain_increase_length (first, last, len);
@@ -1531,7 +1626,9 @@ vlib_buffer_chain_append_data (vlib_main_t * vm,
 
 /* Copy data to the end of the packet and increases its length.
  * Allocates additional buffers from the free list if necessary.
- * Returns the number of copied bytes.
+ * Returns the number of copied bytes, which is below data_len when the pool
+ * cannot supply another buffer or the data extent of a buffer in the chain
+ * lies outside the buffer.
  * 'last' value is modified whenever new buffers are allocated and
  * chained and points to the last buffer in the chain. */
 u16

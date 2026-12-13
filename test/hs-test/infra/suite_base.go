@@ -2,8 +2,10 @@ package hst
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -39,19 +41,82 @@ var IsVerbose = flag.Bool("verbose", false, "verbose test output")
 var ParallelTotal = flag.Lookup("ginkgo.parallel.total")
 var IsVppDebug = flag.Bool("debug", false, "attach gdb to vpp")
 var DryRun = flag.Bool("dryrun", false, "set up containers but don't run tests")
+var IsPcap = flag.Bool("pcap", false, "capture packets on all VPP instances")
 var Timeout = flag.Int("timeout", 5, "test timeout override (in minutes)")
 var HostPpid = flag.Int("host_ppid", os.Getppid(), "automatically set in Makefile")
+var RunId = flag.String("run_id", "", "unique identifier of this test run, automatically set in Makefile")
+var ImageTag = flag.String("image_tag", "latest", "tag of the hs-test docker images to use, automatically set in Makefile")
 var CpuOffset = flag.Int("cpu_offset", 0, "initial CPU offset")
+var CpuOffsetNumaNode = flag.Int("cpu_offset_numa_node", 0, "NUMA node containing the initial CPU offset")
 var HyperThreading = flag.Bool("hyperthread", false, "whether to use hyperthreads in CPU allocation")
+var NumaPerProcess = flag.Bool("numa_per_process", false, "allocate each Ginkgo process from a separate NUMA node")
+var NumaWorkersPerNode = flag.Int("numa_workers_per_node", 1, "number of Ginkgo processes to allocate on each NUMA node")
 var NumaAwareCpuAlloc bool
 var TestTimeout time.Duration
 var RunningInCi bool
 var TestsThatWillRun int
+
+// Ppid names network objects and generates ports. It only has to be unique within
+// one run: those live in the run's own network namespace. Staying short respects
+// the interface name length limit and keeps port numbers numeric.
 var Ppid string
 
+// RunIdentity identifies the run. Unlike Ppid it must be unique across concurrent
+// runs, because docker object names are global to the daemon.
+var RunIdentity string
+
+// RunPathToken stands in for RunIdentity in filesystem paths. VPP's api socket is
+// reached through a container volume, so the path is limited to 107 bytes, of which
+// the per-test directory already uses most; a readable RunIdentity would not fit.
+var RunPathToken string
+
+// SetRunIdentity records the run id and derives its short path token.
+func SetRunIdentity(runIdentity string) {
+	RunIdentity = runIdentity
+	hash := fnv.New32a()
+	hash.Write([]byte(runIdentity))
+	RunPathToken = fmt.Sprintf("%04x", hash.Sum32()&0xffff)
+}
+
+// GinkgoContainerName is the container test containers join for their network
+// namespace, which is what keeps concurrent runs' topologies apart. Must match
+// the name used in the Makefile.
+func GinkgoContainerName() string {
+	return "ginkgo-" + RunIdentity
+}
+
+// cpusPerWorker is the CPU budget assumed for one Ginkgo process. Must match
+// CPUS_PER_WORKER in hs_test.sh, which uses it to size PARALLEL=auto.
+const cpusPerWorker = 4
+
+// hsTestImagePrefix identifies the images hs-test builds, which carry a per-run tag.
+const hsTestImagePrefix = "hs-test/"
+
+// imageHasTag reports whether a reference already names a tag. Only the part after
+// the last '/' can hold one - a registry host may contain a colon too.
+func imageHasTag(image string) bool {
+	if i := strings.LastIndex(image, "/"); i != -1 {
+		return strings.Contains(image[i+1:], ":")
+	}
+	return strings.Contains(image, ":")
+}
+
+// ImageReference adds this run's tag to images hs-test builds, so two checkouts
+// testing different VPP versions do not overwrite each other's. References that
+// already name a tag, and images from elsewhere, are returned unchanged.
+func ImageReference(image string) string {
+	if !strings.HasPrefix(image, hsTestImagePrefix) || imageHasTag(image) {
+		return image
+	}
+	return image + ":" + *ImageTag
+}
+
 const (
-	LogDir    string = "/tmp/hs-test/"
-	VolumeDir string = "/vol"
+	// kept short because the per-test volume path below it carries VPP's api
+	// socket, which sun_path limits to 107 usable bytes
+	LogDir      string = "/tmp/hst/"
+	VolumeDir   string = "/vol"
+	MWWideLabel string = "MWWide"
 )
 
 type HstSuite struct {
@@ -180,14 +245,35 @@ func (s *HstSuite) newDockerClient() {
 	Log("docker client created")
 }
 
+// settleCpuReservation agrees this run's share with the other runs on the machine
+// and narrows the allocator to it. A run holding everything is left alone, so a
+// machine with a single run behaves as it did before reservations existed.
+func (s *HstSuite) settleCpuReservation() {
+	if RunIdentity == "" {
+		return
+	}
+	reserved, err := s.reserveCpus(s.CpuAllocator.allocatableCpus())
+	if err != nil {
+		var busy busyError
+		if errors.As(err, &busy) {
+			Skip("not enough CPUs for this run: " + busy.Error())
+		}
+		Fail("could not reserve CPUs: " + fmt.Sprint(err))
+	}
+	s.CpuAllocator.applyReservation(reserved)
+}
+
+// AllocateCpus takes the unscoped name, so a run id containing "vpp" cannot make
+// every container look like a VPP one.
 func (s *HstSuite) AllocateCpus(containerName string) []int {
 	var cpuCtx *CpuContext
 	var err error
 
 	if strings.Contains(containerName, "vpp") {
 		// CPUs are allocated sequentially using 'lastCpu' as the offset.
-		// Each parallel Ginkgo process gets a non-overlapping slot via
-		// lastCpu = (GinkgoParallelProcess() - 1) * 4 set in SetupTest().
+		// Each parallel Ginkgo process gets a non-overlapping CPU block via
+		// lastCpu = CpuAllocator.WorkerOffset(GinkgoParallelProcess()) set in
+		// SetupTest(), which spaces the processes over the cores this run holds.
 		// In the NUMA-aware path, if the allocation doesn't fit in numa0,
 		// it falls back to numa1 with an independent offset.
 		// 'lastCpu' is reset on test teardown.make
@@ -209,6 +295,27 @@ func (s *HstSuite) Skip(args string) {
 	Skip(args)
 }
 
+func MWParallelEnabled() bool {
+	return strings.EqualFold(os.Getenv("HST_MW_PARALLEL"), "true")
+}
+
+func MWWideLabels(labels ...string) []string {
+	if MWParallelEnabled() {
+		return append(labels, MWWideLabel)
+	}
+	return labels
+}
+
+func DescribeMWSuite(text string, labels []string, body func()) bool {
+	decorators := []any{Ordered, ContinueOnFailure}
+	if !MWParallelEnabled() {
+		decorators = append(decorators, Serial)
+	}
+	decorators = append(decorators, Label(labels...))
+	decorators = append(decorators, body)
+	return Describe(text, decorators...)
+}
+
 func (s *HstSuite) SetupSuite() {
 	RegisterFailHandler(func(message string, callerSkip ...int) {
 		s.HstFail()
@@ -221,10 +328,11 @@ func (s *HstSuite) SetupSuite() {
 
 	var err error
 	s.CpuAllocator, err = CpuAllocator()
-	s.CpuAllocator.suite = s
 	if err != nil {
 		Fail("failed to init cpu allocator: " + fmt.Sprint(err))
 	}
+	s.CpuAllocator.suite = s
+	s.settleCpuReservation()
 	s.CpusPerContainer = *NConfiguredCpus
 	s.CpusPerVppContainer = *NConfiguredVppCpus
 	s.CoverageRun = *IsCoverage
@@ -252,8 +360,15 @@ func (s *HstSuite) TeardownSuite() {
 func (s *HstSuite) SetupTest() {
 	TestCounterFunc()
 	Log("[* TEST SETUP]")
-	// doesn't impact MW/solo tests
-	s.CpuAllocator.lastCpu = (GinkgoParallelProcess() - 1) * 4
+	// another run may have started or finished since the last test, changing this
+	// run's share; settle it before any container is pinned
+	s.settleCpuReservation()
+	if *NumaPerProcess {
+		s.CpuAllocator.lastCpu = 0
+	} else {
+		// doesn't impact MW/solo tests
+		s.CpuAllocator.lastCpu = s.CpuAllocator.WorkerOffset(GinkgoParallelProcess())
+	}
 	s.StartedContainers = s.StartedContainers[:0]
 	s.SetupContainers()
 }
@@ -267,11 +382,29 @@ func (s *HstSuite) TeardownTest() {
 	// reset to defaults
 	s.CpusPerContainer = *NConfiguredCpus
 	s.CpusPerVppContainer = *NConfiguredVppCpus
+	s.CollectPcapTraces()
 	coreDump := s.WaitForCoreDump()
 	s.ResetContainers()
 
 	if coreDump {
 		Fail("VPP crashed")
+	}
+}
+
+// CollectPcapTraces saves the packet capture of every VPP instance still running one
+func (s *HstSuite) CollectPcapTraces() {
+	for _, container := range s.StartedContainers {
+		vpp := container.VppInstance
+		if vpp == nil || !vpp.pcapTraceEnabled {
+			continue
+		}
+		// only VPP itself can write the capture out, and failing to reach it here
+		// would mask the crash that killed it
+		if !vpp.isRunning() {
+			Log("%s: VPP is not running, skipping pcap trace collection", container.Name)
+			continue
+		}
+		vpp.CollectPcapTrace()
 	}
 }
 
@@ -361,6 +494,17 @@ func (s *HstSuite) SkipIfArm() {
 	}
 }
 
+// SkipIfLDPreloadASan skips LD_PRELOAD-based VCL tests on ASAN builds. The VCL
+// shim (and its dependencies) are instrumented and reference __asan_* symbols
+// that are only provided by the statically-sanitized VPP executable. When the
+// shim is LD_PRELOADed into a non-sanitized binary (iperf3, redis, nginx, etc.)
+// the loader cannot resolve them and the process aborts on start.
+func (s *HstSuite) SkipIfLDPreloadASan() {
+	if IsAsanBuild() {
+		s.Skip("LD_PRELOAD VCL tests are not supported on ASAN builds")
+	}
+}
+
 type coreInfo struct {
 	file    string
 	binPath string
@@ -414,33 +558,24 @@ func (s *HstSuite) WaitForCoreDump() bool {
 				if *IsDebugBuild {
 					debug = "_debug"
 				}
-				var binPath, libPath string
+				libDir := fmt.Sprintf("%s/build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu",
+					*VppSourceFileDir, debug, archStr)
+				var binPath string
 				if strings.Contains(core.binPath, "vpp") {
 					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vpp", debug)
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu/vpp_plugins",
-						debug, archStr)
-				} else if strings.Contains(core.binPath, "vcl_test_client") {
-					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vcl_test_client", debug)
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu/vpp_plugins",
-						debug, archStr)
-				} else if strings.Contains(core.binPath, "vcl_test_server") {
-					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vcl_test_server", debug)
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu/vpp_plugins",
-						debug, archStr)
-				} else if strings.Contains(core.binPath, "vcl_test_cl_udp") {
-					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vcl_test_cl_udp", debug)
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu/vpp_plugins",
-						debug, archStr)
+				} else if strings.Contains(core.binPath, "vperf_client") {
+					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vperf_client", debug)
+				} else if strings.Contains(core.binPath, "vperf_server") {
+					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vperf_server", debug)
+				} else if strings.Contains(core.binPath, "vperf_cl_udp") {
+					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vperf_cl_udp", debug)
 				} else if strings.Contains(core.binPath, "vpp_echo") {
 					binPath = fmt.Sprintf("../../build-root/build-vpp%s-native/vpp/bin/vpp_echo", debug)
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu/vpp_plugins",
-						debug, archStr)
 				} else {
 					binPath = core.binPath
-					// this was most likely LDP and we want symbol table
-					libPath = fmt.Sprintf("build-root/build-vpp%s-native/vpp/lib/%s-linux-gnu", debug, archStr)
 				}
-				cmd := fmt.Sprintf("sudo gdb %s -c %s -ex 'set solib-search-path %s/%s' -ex 'bt full' -batch", binPath, corePath, *VppSourceFileDir, libPath)
+				cmd := fmt.Sprintf("sudo gdb %s -c %s -ex 'set solib-search-path %s:%s/vpp_plugins:%s/vpp_crypto_engines' -ex 'thread apply all bt full' -batch",
+					binPath, corePath, libDir, libDir, libDir)
 				Log(cmd)
 				output, _ := exechelper.Output(cmd)
 				if strings.Contains(core.binPath, "vpp") {
@@ -473,6 +608,7 @@ func (s *HstSuite) WaitForCoreDump() bool {
 }
 
 func (s *HstSuite) ResetContainers() {
+	defer s.ReleaseCpuClaims()
 	s.CpuAllocator.lastCpu = 0
 	for _, container := range s.StartedContainers {
 		container.stop()
@@ -494,8 +630,14 @@ func (s *HstSuite) GetInterfaceByName(name string) *NetInterface {
 	return s.NetInterfaces[s.ProcessIndex+name+Ppid]
 }
 
+// ScopedContainerName returns a docker container name that is unique both across
+// the Ginkgo processes of this run and across concurrent hs-test runs.
+func (s *HstSuite) ScopedContainerName(name string) string {
+	return s.ProcessIndex + name + "-" + RunIdentity
+}
+
 func (s *HstSuite) GetContainerByName(name string) *Container {
-	return s.AllContainers[s.ProcessIndex+name+Ppid]
+	return s.AllContainers[s.ScopedContainerName(name)]
 }
 
 /*
@@ -503,7 +645,7 @@ func (s *HstSuite) GetContainerByName(name string) *Container {
  * are not able to modify the original container and affect other tests by doing that
  */
 func (s *HstSuite) GetTransientContainerByName(name string) *Container {
-	containerCopy := *s.AllContainers[s.ProcessIndex+name+Ppid]
+	containerCopy := *s.AllContainers[s.ScopedContainerName(name)]
 	return &containerCopy
 }
 
@@ -522,7 +664,7 @@ func (s *HstSuite) LoadContainerTopology(topologyName string) {
 	for _, elem := range yamlTopo.Containers {
 		newContainer, err := newContainer(s, elem)
 		newContainer.Suite = s
-		newContainer.Name = newContainer.Suite.ProcessIndex + newContainer.Name + Ppid
+		newContainer.Name = s.ScopedContainerName(newContainer.BaseName)
 		if err != nil {
 			Fail("container config error: " + fmt.Sprint(err))
 		}
@@ -582,6 +724,9 @@ func (s *HstSuite) loadNetworkTopology(topologyName string) bool {
 
 		if _, ok := elem["netns"]; ok {
 			elem["netns"] = s.ProcessIndex + elem["netns"].(string) + Ppid
+		}
+		if _, ok := elem["bridge"]; ok {
+			elem["bridge"] = s.ProcessIndex + elem["bridge"].(string) + Ppid
 		}
 
 		if _, ok := elem["interfaces"]; ok {
@@ -685,7 +830,11 @@ func (s *HstSuite) GetTestId() string {
 	}
 
 	if _, ok := s.TestIds[testName]; !ok {
-		s.TestIds[testName] = time.Now().Format("060102_150405")
+		// the run token is part of the id because the timestamp only has second
+		// resolution: two concurrent runs starting the same test within the same
+		// second would otherwise share the directory that gets bind-mounted into
+		// their containers, and fight over each other's config files and sockets
+		s.TestIds[testName] = time.Now().Format("060102_150405") + "-" + RunPathToken
 	}
 
 	return s.TestIds[testName]

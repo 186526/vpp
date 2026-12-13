@@ -2,6 +2,7 @@
 """IP{4,6} over IP{v,6} tunnel functional tests"""
 
 import unittest
+from config import config
 from scapy.layers.inet6 import IPv6, Ether, IP, UDP, IPv6ExtHdrFragment, Raw
 from scapy.contrib.mpls import MPLS
 from scapy.all import fragment, fragment6, RandShort, defragment6
@@ -28,14 +29,14 @@ IPIP tests.
 """
 
 
-def ipip_add_tunnel(test, src, dst, table_id=0, dscp=0x0, flags=0):
+def ipip_add_tunnel(test, src, dst, table_id=0, dscp=0x0, flags=0, instance=0xFFFFFFFF):
     """Add a IPIP tunnel"""
     return test.vapi.ipip_add_tunnel(
         tunnel={
             "src": src,
             "dst": dst,
             "table_id": table_id,
-            "instance": 0xFFFFFFFF,
+            "instance": instance,
             "dscp": dscp,
             "flags": flags,
         }
@@ -47,6 +48,7 @@ def ipip_add_tunnel(test, src, dst, table_id=0, dscp=0x0, flags=0):
 N_PACKETS = 64 - 1
 
 
+@unittest.skipIf("ipip" in config.excluded_plugins, "Exclude IPIP plugin tests")
 class TestIPIP(VppTestCase):
     """IPIP Test Case"""
 
@@ -687,7 +689,118 @@ class TestIPIP(VppTestCase):
             ipip_if.unconfig_ip4()
             ipip_if.set_table_ip4(0)
 
+    def test_teib_on_interface_past_tunnel_mapping(self):
+        """a TEIB entry on an interface past the tunnel mapping is ignored"""
 
+        #
+        # the mapping from sw_if_index to tunnel grows to cover every index a
+        # tunnel ever took, so the index equal to its length is the one with no
+        # slot at all.  The loopbacks created first take every free interface
+        # index, which leaves the tunnel created next at the top of the
+        # interface pool, and the loopback created after it takes exactly the
+        # index one past the end of the mapping.  The TEIB entry added on that
+        # loopback reaches the ipip teib callback with such an index.  An
+        # index further past the end is rejected before the read, so the index
+        # has to be this one.
+        #
+        loops = self.create_loopback_interfaces(32)
+
+        tun = VppIpIpTunInterface(
+            self,
+            self.pg0,
+            self.pg0.local_ip4,
+            "0.0.0.0",
+            mode=(VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_MP),
+        )
+        tun.add_vpp_config()
+        self.logger.info("ipip tunnel sw_if_index=%d" % tun.sw_if_index)
+
+        lo = self.create_loopback_interfaces(1)[0]
+        loops.append(lo)
+
+        #
+        # the loopback created before the tunnel and the tunnel itself have to
+        # be consecutive, otherwise a free interface index survived the
+        # loopbacks, the tunnel did not take the top of the pool, and the
+        # mapping can already reach past the index of the loopback created
+        # after it, which would leave the entry below short of the read.
+        #
+        self.assertEqual(loops[-2].sw_if_index + 1, tun.sw_if_index)
+        self.assertEqual(lo.sw_if_index, tun.sw_if_index + 1)
+
+        teib = VppTeib(self, lo, "10.0.0.1", self.pg0.remote_ip4)
+        teib.add_vpp_config()
+        self.assertTrue(teib.query_vpp_config())
+
+        #
+        # the loopback is not a tunnel, so the tunnel database must still
+        # hold the one tunnel; before the bound was fixed the lookup ran off
+        # the end of the mapping and registered a key built from whatever
+        # followed it.
+        #
+        self.assertEqual(
+            len(self.vapi.cli("show ipip tunnel-hash").strip().splitlines()), 1
+        )
+
+        teib.remove_vpp_config()
+        for loop in loops:
+            loop.remove_vpp_config()
+        tun.remove_vpp_config()
+
+    def test_route_via_mipip_subif(self):
+        """a route via a sub-interface on a stale tunnel mapping slot"""
+
+        #
+        # ipip deletes a tunnel by putting the invalid sentinel in its slot
+        # of the sw_if_index to tunnel mapping and leaving the mapping at its
+        # length, so the next interface to be created reuses the sentinel's
+        # sw_if_index.  The adjacency of a p2mp tunnel is built through the
+        # tunnel's update_adjacency callback, which is handed that interface's
+        # own index; unguarded it dereferenced the sentinel as a pool index.
+        #
+        t1 = VppIpIpTunInterface(
+            self,
+            self.pg0,
+            self.pg0.local_ip4,
+            "0.0.0.0",
+            mode=(VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_MP),
+        )
+        t1.add_vpp_config()
+        t1_index = t1.sw_if_index
+
+        t2 = VppIpIpTunInterface(
+            self,
+            self.pg0,
+            "10.9.9.9",
+            "0.0.0.0",
+            mode=(VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_MP),
+        )
+        t2.add_vpp_config()
+        t2.admin_up()
+
+        t1.remove_vpp_config()
+
+        r = self.vapi.create_vlan_subif(t2.sw_if_index, 100)
+        sub_index = r.sw_if_index
+        self.assertEqual(sub_index, t1_index)
+
+        route = VppIpRoute(
+            self, "10.99.0.0", 24, [VppRoutePath("192.0.2.1", sub_index)]
+        )
+        route.add_vpp_config()
+
+        #
+        # the interface is not a tunnel, so the next hop stays unresolved and
+        # the route must be installed as a drop rather than taking the tunnel
+        # from the slot the index pointed at.
+        #
+        self.assertIn("dpo-drop ip4", self.vapi.cli("show ip fib 10.99.0.0/24"))
+
+        route.remove_vpp_config()
+        t2.remove_vpp_config()
+
+
+@unittest.skipIf("ipip" in config.excluded_plugins, "Exclude IPIP plugin tests")
 class TestIPIP6(VppTestCase):
     """IPIP6 Test Case"""
 
@@ -1332,6 +1445,7 @@ class TestIPIP6(VppTestCase):
         return "x" * len
 
 
+@unittest.skipIf("ipip" in config.excluded_plugins, "Exclude IPIP plugin tests")
 class TestIPIPMPLS(VppTestCase):
     """MPLS Test Case"""
 
@@ -1483,6 +1597,111 @@ class TestIPIPMPLS(VppTestCase):
 
         tun4.disable_mpls()
         tun6.disable_mpls()
+
+
+@unittest.skipIf("ipip" in config.excluded_plugins, "Exclude IPIP plugin tests")
+class TestIPIP6rdTunnelDelete(VppTestCase):
+    """6RD tunnel delete test case"""
+
+    # src/vnet/error.h: VNET_API_ERROR_INVALID_VALUE
+    VNET_API_ERROR_INVALID_VALUE = -7
+
+    def setUp(self):
+        super(TestIPIP6rdTunnelDelete, self).setUp()
+        self.ip4_table = VppIpTable(self, 4).add_vpp_config()
+        self.ip6_table = VppIpTable(self, 6, True).add_vpp_config()
+
+    def add_6rd_tunnel(self):
+        """Add a 6RD tunnel in the two tables of setUp()"""
+        return self.vapi.ipip_6rd_add_tunnel(
+            ip6_table_id=self.ip6_table.table_id,
+            ip4_table_id=self.ip4_table.table_id,
+            ip6_prefix="2002::/16",
+            ip4_prefix="0.0.0.0/0",
+            ip4_src="10.0.0.1",
+            security_check=True,
+        )
+
+    def assert_ip6_table_freed(self):
+        """The ip6 table of setUp() is gone once its locks are released"""
+        self.ip6_table.remove_vpp_config()
+        self.assertNotIn(
+            self.ip6_table.table_id,
+            [t.table.table_id for t in self.vapi.ip_table_dump() if t.table.is_ip6],
+        )
+
+    def test_sixrd_del_tunnel_rejects_plain_ipip_tunnel(self):
+        """delete a plain IPIP tunnel through the 6RD entry point"""
+        tunnel = ipip_add_tunnel(self, "1.1.1.1", "2.2.2.2", instance=100)
+        sw_if_index = tunnel.sw_if_index
+
+        with self.vapi.assert_known_api_retval(
+            retvals=[self.VNET_API_ERROR_INVALID_VALUE]
+        ):
+            self.vapi.ipip_6rd_del_tunnel(sw_if_index=sw_if_index)
+
+        self.assertFalse(self.vpp_dead)
+        tunnels = self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index)
+        self.assertEqual(1, len(tunnels))
+        self.assertEqual(sw_if_index, tunnels[0].tunnel.sw_if_index)
+
+        self.vapi.ipip_del_tunnel(sw_if_index=sw_if_index)
+
+    def test_sixrd_del_tunnel_cli_rejects_plain_ipip_tunnel(self):
+        """delete a plain IPIP tunnel through the 6RD CLI entry point"""
+        tunnel = ipip_add_tunnel(self, "3.3.3.3", "4.4.4.4", instance=101)
+        sw_if_index = tunnel.sw_if_index
+
+        self.vapi.cli("delete 6rd tunnel sw_if_index %d" % sw_if_index)
+
+        self.assertFalse(self.vpp_dead)
+        tunnels = self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index)
+        self.assertEqual(1, len(tunnels))
+
+        self.vapi.ipip_del_tunnel(sw_if_index=sw_if_index)
+
+    def test_sixrd_del_tunnel_removes_6rd_tunnel(self):
+        """delete a 6RD tunnel through the 6RD entry point"""
+        tunnel = self.add_6rd_tunnel()
+        sw_if_index = tunnel.sw_if_index
+
+        self.vapi.ipip_6rd_del_tunnel(sw_if_index=sw_if_index)
+
+        self.assertEqual([], self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index))
+        self.assert_ip6_table_freed()
+
+    def test_ipip_del_tunnel_rejects_6rd_tunnel(self):
+        """delete a 6RD tunnel through the generic IPIP entry point"""
+        tunnel = self.add_6rd_tunnel()
+        sw_if_index = tunnel.sw_if_index
+
+        with self.vapi.assert_known_api_retval(
+            retvals=[self.VNET_API_ERROR_INVALID_VALUE]
+        ):
+            self.vapi.ipip_del_tunnel(sw_if_index=sw_if_index)
+
+        self.assertFalse(self.vpp_dead)
+        tunnels = self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index)
+        self.assertEqual(1, len(tunnels))
+        self.assertEqual(sw_if_index, tunnels[0].tunnel.sw_if_index)
+
+        self.vapi.ipip_6rd_del_tunnel(sw_if_index=sw_if_index)
+        self.assertEqual([], self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index))
+        self.assert_ip6_table_freed()
+
+    def test_ipip_del_tunnel_cli_rejects_6rd_tunnel(self):
+        """delete a 6RD tunnel through the generic IPIP CLI entry point"""
+        tunnel = self.add_6rd_tunnel()
+        sw_if_index = tunnel.sw_if_index
+
+        self.vapi.cli("delete ipip tunnel sw_if_index %d" % sw_if_index)
+
+        self.assertFalse(self.vpp_dead)
+        tunnels = self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index)
+        self.assertEqual(1, len(tunnels))
+
+        self.vapi.ipip_6rd_del_tunnel(sw_if_index=sw_if_index)
+        self.assertEqual([], self.vapi.ipip_tunnel_dump(sw_if_index=sw_if_index))
 
 
 if __name__ == "__main__":

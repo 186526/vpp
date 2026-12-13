@@ -14,17 +14,31 @@
 #include <vnet/session/session.h>
 
 quic_quicly_main_t quic_quicly_main;
+quic_plugin_methods_t quic_mvt;
 
 /* quicly assume that the buffer provided by the caller of quicly_send is no greater than the burst
  * size of the pacer (10 packets) */
 #define QUIC_QUICLY_SEND_PACKET_VEC_SIZE 10
 
-#define QUIC_QUICLY_RCV_MAX_PACKETS 16
+#define QUIC_QUICLY_RCV_MAX_DGRAMS  16
+#define QUIC_QUICLY_RCV_MAX_PACKETS 64
+#define QUIC_QUICLY_TX_FIFO_MIN_ALLOC_CAP (16 << 10)
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
   .description = "Quicly QUIC Engine",
 };
+
+typedef enum quic_quicly_rx_error_
+{
+  QUIC_QUICLY_RX_ERROR_NONE = 0,
+  QUIC_QUICLY_RX_ERROR_CRITICAL = -1,
+  QUIC_QUICLY_RX_ERROR_WARNING = 1,
+} quic_quicly_rx_error_t;
+
+typedef quic_quicly_rx_error_t (*quic_quicly_rx_handler) (quic_ctx_t *ctx,
+							  quic_quicly_rx_packet_ctx_t *pctx,
+							  struct sockaddr *src_addr);
 
 static_always_inline quicly_context_t *
 quic_quicly_get_quicly_ctx_from_ctx (quic_ctx_t *ctx)
@@ -42,6 +56,39 @@ quic_quicly_get_quicly_ctx_from_udp (u64 udp_session_handle)
   return quic_quicly_get_quicly_ctx_from_ctx (ctx);
 }
 
+static_always_inline quic_ctx_t *
+quic_quicly_get_quic_ctx_if_valid (u32 ctx_index, clib_thread_index_t thread_index)
+{
+  quic_worker_ctx_t *wrk_ctx = quic_wrk_ctx_get (quic_quicly_main.qm, thread_index);
+
+  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
+    return 0;
+  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
+}
+
+/* Resolve the listener ctx of an accepted connection. The listener ctx lives
+ * on thread 0 and quic_stop_listen () frees it before the accept finishes, so
+ * the slot may be free or already reused. The listener ctx records the listen
+ * session handle it was created for, which is also what the accepted UDP
+ * session stores in listener_handle; comparing them rejects a ctx that belongs
+ * to a different listener instance. */
+static_always_inline quic_ctx_t *
+quic_quicly_get_listener_ctx (quic_ctx_t *ctx)
+{
+  quic_ctx_t *lctx;
+  session_t *udp_session;
+
+  lctx = quic_quicly_get_quic_ctx_if_valid (ctx->listener_ctx_id, 0);
+  if (!lctx || !quic_ctx_is_listener (lctx))
+    return 0;
+
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
+  if (lctx->udp_session_handle != udp_session->listener_handle)
+    return 0;
+
+  return lctx;
+}
+
 static_always_inline int
 quic_quicly_sendable_packet_count (session_t *udp_session)
 {
@@ -51,20 +98,9 @@ quic_quicly_sendable_packet_count (session_t *udp_session)
   return clib_min (max_enqueue / packet_size, QUIC_QUICLY_SEND_PACKET_VEC_SIZE);
 }
 
-static_always_inline void
-quic_quicly_make_connection_key (clib_bihash_kv_16_8_t *kv,
-				 const quicly_cid_plaintext_t *id)
-{
-  kv->key[0] = ((u64) id->master_id) << 32 | (u64) id->thread_id;
-  kv->key[1] = id->node_id;
-}
-
 static void
 quic_quicly_connection_delete (quic_ctx_t *ctx)
 {
-  clib_bihash_kv_16_8_t kv;
-  clib_bihash_kv_24_8_t accepting_key = {};
-  quicly_conn_t *conn;
   quic_quicly_main_t *qqm = &quic_quicly_main;
   quic_main_t *qm = qqm->qm;
 
@@ -77,23 +113,23 @@ quic_quicly_connection_delete (quic_ctx_t *ctx)
   QUIC_DBG (2, "Deleting connection %u", ctx->c_c_index);
 
   QUIC_ASSERT (!quic_ctx_is_stream (ctx));
-  quic_stop_ctx_timer (
-    &quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx);
+  quic_mvt.conn_tx_timer_stop (quic_wrk_ctx_get (qm, ctx->c_thread_index), ctx);
   QUIC_DBG (4, "Stopped timer for ctx %u", ctx->c_c_index);
 
-  /*  Delete the connection from the connection map */
-  conn = ctx->conn;
-  ctx->conn = NULL;
-  quic_quicly_make_connection_key (&kv, quicly_get_master_id (conn));
-  QUIC_DBG (2, "Deleting conn with id %lu %lu from map", kv.key[0], kv.key[1]);
-  clib_bihash_add_del_16_8 (&qqm->connection_hash, &kv, 0 /* is_del */);
-  const quicly_cid_t *rcid = quicly_get_remote_cid (conn);
-  clib_memcpy_fast (&accepting_key.key, rcid->cid, rcid->len);
-  clib_bihash_add_del_24_8 (&qqm->conn_accepting_hash, &accepting_key,
-			    0 /* is del */);
-
+  quic_increment_counter (qm, QUIC_ERROR_CLOSED_CONNECTION, 1);
   quic_disconnect_transport (ctx, qm->app_index);
-  quicly_free (conn);
+  quicly_free (ctx->conn);
+  ctx->conn = NULL;
+
+  /* The handshake data is gone with the quicly connection, so nothing can read
+   * the peer certificate any more. Releasing it here covers every close path,
+   * including the ones where the app never confirms the close. */
+  if (ctx->peer_cert)
+    {
+      X509_free ((X509 *) ctx->peer_cert);
+      ctx->peer_cert = 0;
+    }
+
   if (ctx->c_s_index != QUIC_SESSION_INVALID && !(ctx->flags & QUIC_F_NO_APP_SESSION))
     session_transport_delete_notify (&ctx->connection);
 }
@@ -227,56 +263,10 @@ quic_quicly_connection_closed (quic_ctx_t *ctx)
 static void
 quic_quicly_reschedule_ctx (quic_ctx_t *ctx)
 {
+  ASSERT (!quic_ctx_is_stream (ctx));
   int64_t next_timeout = quicly_get_first_timeout (ctx->conn);
-  QUIC_ASSERT (!quic_ctx_is_stream (ctx));
-  quic_update_timer (
-    quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index), ctx,
-    next_timeout);
-}
-
-static int
-quic_quicly_send_datagram (session_t *udp_session, struct iovec *packet,
-			   ip46_address_t *rmt_ip, u16 rmt_port)
-{
-  u32 max_enqueue, len;
-  session_dgram_hdr_t hdr;
-  svm_fifo_t *f;
-  transport_connection_t *tc;
-  int ret;
-
-  len = packet->iov_len;
-  f = udp_session->tx_fifo;
-  tc = session_get_transport (udp_session);
-  max_enqueue = svm_fifo_max_enqueue (f);
-  ASSERT (max_enqueue >= SESSION_CONN_HDR_LEN + len);
-
-  /*  Build packet header for fifo */
-  hdr.data_length = len;
-  hdr.data_offset = 0;
-  hdr.is_ip4 = tc->is_ip4;
-  clib_memcpy (&hdr.lcl_ip, &tc->lcl_ip, sizeof (ip46_address_t));
-  hdr.lcl_port = tc->lcl_port;
-  hdr.gso_size = 0;
-
-  hdr.rmt_port = rmt_port;
-  if (hdr.is_ip4)
-    {
-      hdr.rmt_ip.ip4.as_u32 = rmt_ip->ip4.as_u32;
-    }
-  else
-    {
-      clib_memcpy_fast (&hdr.rmt_ip.ip6, &rmt_ip->ip6, sizeof (rmt_ip->ip6));
-    }
-
-  svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) },
-			     { packet->iov_base, len } };
-
-  ret = svm_fifo_enqueue_segments (f, segs, 2, 0 /* allow partial */);
-  ASSERT (ret > 0);
-
-  quic_increment_counter (quic_quicly_main.qm, QUIC_ERROR_TX_PACKETS, 1);
-
-  return 0;
+  quic_mvt.conn_tx_timer_update (quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index), ctx,
+				 next_timeout);
 }
 
 static_always_inline void
@@ -293,26 +283,7 @@ quic_quicly_set_udp_tx_evt (session_t *udp_session)
     }
 }
 
-static_always_inline void
-quic_quicly_addr_to_ip46_addr (quicly_address_t *quicly_addr,
-			       ip46_address_t *ip46_addr, u16 *ip46_port)
-{
-  if (quicly_addr->sa.sa_family == AF_INET)
-    {
-      struct sockaddr_in *sa4 = (struct sockaddr_in *) &quicly_addr->sa;
-      *ip46_port = sa4->sin_port;
-      ip46_addr->ip4.as_u32 = sa4->sin_addr.s_addr;
-    }
-  else
-    {
-      QUIC_ASSERT (quicly_addr->sa.sa_family == AF_INET6);
-      struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *) &quicly_addr->sa;
-      *ip46_port = sa6->sin6_port;
-      clib_memcpy_fast (&ip46_addr->ip6, &sa6->sin6_addr, 16);
-    }
-}
-
-static int
+static void
 quic_quicly_send_packets (quic_ctx_t *ctx)
 {
   quic_quicly_main_t *qqm = &quic_quicly_main;
@@ -320,115 +291,91 @@ quic_quicly_send_packets (quic_ctx_t *ctx)
   session_t *udp_session;
   quicly_conn_t *conn;
   size_t num_packets, i, max_packets;
-  u32 n_sent = 0, buf_size;
-  int err = 0;
+  quicly_error_t err;
   quicly_address_t quicly_rmt_ip, quicly_lcl_ip;
   u8 *buf = qqm->tx_bufs[ctx->c_thread_index];
+  session_dgram_hdr_t hdr;
+  int ret;
 
   ASSERT (vec_len (buf) >= (QUIC_QUICLY_SEND_PACKET_VEC_SIZE * QUIC_MAX_PACKET_SIZE));
   ASSERT (vec_len (packets) >= QUIC_QUICLY_SEND_PACKET_VEC_SIZE);
+  ASSERT (!quic_ctx_is_stream (ctx));
 
-  /* We have sctx, get qctx */
-  if (quic_ctx_is_stream (ctx))
-    {
-      ctx = quic_quicly_get_quic_ctx (ctx->quic_connection_ctx_id,
-				      ctx->c_thread_index);
-    }
-
-  QUIC_ASSERT (!quic_ctx_is_stream (ctx));
-
-  udp_session = session_get_from_handle_if_valid (ctx->udp_session_handle);
-  if (PREDICT_FALSE (!udp_session))
-    goto quicly_error;
-
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
   if (PREDICT_FALSE (udp_session->session_state == SESSION_STATE_TRANSPORT_DELETED))
-    return 0;
+    return;
 
   conn = ctx->conn;
   ASSERT (conn);
 
-  /* TODO : quicly can assert it can send min_packets up to 2 */
   max_packets = quic_quicly_sendable_packet_count (udp_session);
-  if (max_packets < 2)
+  if (PREDICT_FALSE (max_packets < 2))
     {
       svm_fifo_add_want_deq_ntf (udp_session->tx_fifo,
 				 SVM_FIFO_WANT_DEQ_NOTIF);
-      return 0;
+      return;
     }
 
-  /* Shrink buf_size if we have less dgrams than QUIC_QUICLY_SEND_PACKET_VEC_SIZE */
-  buf_size = clib_min (vec_len (buf), max_packets * QUIC_MAX_PACKET_SIZE);
-
   /* If under memory pressure and chunks cannot be allocated try reschedule */
-  if (svm_fifo_provision_chunks (udp_session->tx_fifo, 0, 0, buf_size))
+  if (svm_fifo_provision_chunks (udp_session->tx_fifo, 0, 0,
+				 max_packets * (QUIC_MAX_PACKET_SIZE + SESSION_CONN_HDR_LEN)))
     {
       quic_worker_ctx_t *wc = quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index);
-      quic_update_timer (wc, ctx, wc->time_now + 1);
-      return 0;
+      quic_mvt.conn_tx_timer_update (wc, ctx, wc->time_now + 1);
+      return;
     }
 
   num_packets = max_packets;
-  if ((err = quicly_send (conn, &quicly_rmt_ip, &quicly_lcl_ip, packets,
-			  &num_packets, buf, buf_size)))
-    goto quicly_error;
-
-  QUIC_DBG (3, "num_packets %u, packets %p, buf %p, buf_size %u", num_packets,
-	    packets, buf, sizeof (buf));
-  if (num_packets > 0)
+  err =
+    quicly_send (conn, &quicly_rmt_ip, &quicly_lcl_ip, packets, &num_packets, buf, vec_len (buf));
+  if (PREDICT_FALSE (err))
     {
-      quic_quicly_addr_to_ip46_addr (&quicly_rmt_ip, &ctx->rmt_ip,
-				     &ctx->rmt_port);
-      for (i = 0; i < num_packets; i++)
-	{
-	  if ((err = quic_quicly_send_datagram (udp_session, &packets[i],
-						&ctx->rmt_ip, ctx->rmt_port)))
-	    goto quicly_error;
-	}
-      n_sent += num_packets;
+      QUIC_DBG (2, "quicly_send error %U'", quic_quicly_format_err, err);
+      goto conn_close;
     }
 
-  if (n_sent)
-    quic_quicly_set_udp_tx_evt (udp_session);
+  QUIC_DBG (3, "num_packets %u, packets %p, buf %p, buf_size %u", num_packets, packets, buf,
+	    sizeof (buf));
+
+  if (PREDICT_FALSE (!num_packets))
+    goto reschedule;
+
+  hdr.data_offset = 0;
+  hdr.gso_size = 0;
+  for (i = 0; i < num_packets; i++)
+    {
+      hdr.data_length = packets[i].iov_len;
+      svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) },
+				 { packets[i].iov_base, packets[i].iov_len } };
+      ret = svm_fifo_enqueue_segments (udp_session->tx_fifo, segs, 2, 0 /* allow partial */);
+      ASSERT (ret > 0);
+    }
+
+  quic_increment_counter (quic_quicly_main.qm, QUIC_ERROR_TX_PACKETS, num_packets);
+  quic_quicly_set_udp_tx_evt (udp_session);
 
   QUIC_DBG (3, "%u[TX] %u[RX]", svm_fifo_max_dequeue (udp_session->tx_fifo),
 	    svm_fifo_max_dequeue (udp_session->rx_fifo));
 
+reschedule:
   quic_quicly_reschedule_ctx (ctx);
 
-  return n_sent;
+  return;
 
-quicly_error:
-
-  if (err && err != QUICLY_ERROR_PACKET_IGNORED &&
-      err != QUICLY_ERROR_FREE_CONNECTION)
-    QUIC_ERR ("Quic error '%U'.", quic_quicly_format_err, err);
+conn_close:
+  QUIC_DBG (2, "connection closed, ctx_index %u, thread_index %u", ctx->c_c_index,
+	    ctx->c_thread_index);
   quic_quicly_connection_closed (ctx);
-  return 0;
-}
-
-static_always_inline void
-quic_quicly_timer_expired (u32 conn_index)
-{
-  quic_ctx_t *ctx;
-
-  ctx = quic_quicly_get_quic_ctx (conn_index, vlib_get_thread_index ());
-  ctx->timer_handle = QUIC_TIMER_HANDLE_INVALID;
-  quic_quicly_send_packets (ctx);
 }
 
 static void
-quic_quicly_expired_timers_dispatch (u32 *expired_timers)
+quic_quicly_tx_timer_expired (u32 conn_index, clib_thread_index_t thread_index)
 {
-  int i;
-#if QUIC_DEBUG >= 1
-  int64_t time_now =
-    quic_wrk_ctx_get (quic_quicly_main.qm, vlib_get_thread_index ())->time_now;
-#endif
-  for (i = 0; i < vec_len (expired_timers); i++)
-    {
-      QUIC_DBG (4, "Timer expired for conn %u at %ld", i, time_now);
-      quic_quicly_timer_expired (expired_timers[i]);
-    }
+  quic_ctx_t *ctx;
+
+  ctx = quic_quicly_get_quic_ctx (conn_index, thread_index);
+  ctx->timers[QUIC_TIMER_TX] = QUIC_TIMER_HANDLE_INVALID;
+  quic_quicly_send_packets (ctx);
 }
 
 static_always_inline session_t *
@@ -446,26 +393,44 @@ get_stream_session_and_ctx_from_stream (quicly_stream_t *stream,
 /* Quicly callbacks */
 
 static void
+quic_quicly_stream_shutdown_tx (quic_ctx_t *ctx, session_t *stream_session)
+{
+  quicly_stream_t *stream = ctx->stream;
+  int rv;
+
+  /* quicly ignore STOP_SENDING once final_size is set, keep send side open
+   * until all queued data is acknowledged, so peer can cancel blocked stream */
+  if (svm_fifo_max_dequeue (stream_session->tx_fifo))
+    return;
+
+  quicly_sendstate_shutdown (&stream->sendstate, ctx->bytes_written);
+  rv = quicly_stream_sync_sendbuf (stream, 1);
+  ASSERT (!rv);
+  quic_quicly_reschedule_ctx (
+    quic_quicly_get_quic_ctx (ctx->quic_connection_ctx_id, ctx->c_thread_index));
+}
+
+static void
 quic_quicly_on_stream_destroy (quicly_stream_t *stream, quicly_error_t err)
 {
   quic_stream_data_t *stream_data = (quic_stream_data_t *) stream->data;
   quic_ctx_t *sctx =
     quic_quicly_get_quic_ctx (stream_data->ctx_id, stream_data->thread_index);
 
-  QUIC_DBG (
-    2,
-    "DESTROYED_STREAM: stream_session handle 0x%lx, sctx_index %u, "
-    "thread %u, err %U",
-    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)),
-    sctx->c_c_index, sctx->c_thread_index, quic_quicly_format_err, err);
+  QUIC_DBG (2,
+	    "DESTROYED_STREAM: stream_session handle 0x%lx, sctx_index %u, "
+	    "thread %u, flags 0x%x, err %U",
+	    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)), sctx->c_c_index,
+	    sctx->c_thread_index, quic_quicly_format_err, err);
 
   sctx->flags |= QUIC_F_STREAM_TX_CLOSED;
   sctx->stream = 0;
   sctx->udp_session_handle = SESSION_INVALID_HANDLE;
 
   /* free stream only when app already closed, otherwise it might has unread
-   * data */
-  if (sctx->flags & QUIC_F_APP_CLOSED)
+   * data, or if we have unsend data (we receive stop sending) */
+  if ((sctx->flags & QUIC_F_APP_CLOSED) ||
+      svm_fifo_max_dequeue_cons (get_stream_session_and_ctx_from_stream (stream, &sctx)->tx_fifo))
     {
       session_transport_closed_notify (&sctx->connection);
       session_transport_delete_notify (&sctx->connection);
@@ -491,10 +456,10 @@ quic_quicly_fifo_egress_shift (quicly_stream_t *stream, size_t delta)
   stream_session = get_stream_session_and_ctx_from_stream (stream, &sctx);
   f = stream_session->tx_fifo;
 
-  QUIC_ASSERT (stream_data->app_tx_data_len >= delta);
+  ASSERT (stream_data->app_tx_data_len >= delta);
   sctx->bytes_written += delta;
   rv = svm_fifo_dequeue_drop (f, delta);
-  QUIC_ASSERT (rv == delta);
+  ASSERT (rv == delta);
 
   if (svm_fifo_needs_deq_ntf (f, delta))
     session_dequeue_notify (stream_session);
@@ -505,7 +470,7 @@ quic_quicly_fifo_egress_shift (quicly_stream_t *stream, size_t delta)
       if (max_deq > stream_data->app_tx_data_len - delta)
 	{
 	  rv = quicly_stream_sync_sendbuf (stream, 1);
-	  QUIC_ASSERT (!rv);
+	  ASSERT (!rv);
 	  sctx->flags &= ~QUIC_F_STREAM_TX_DRAINED;
 	  quic_quicly_reschedule_ctx (quic_quicly_get_quic_ctx (
 	    sctx->quic_connection_ctx_id, sctx->c_thread_index));
@@ -529,6 +494,8 @@ quic_quicly_fifo_egress_shift (quicly_stream_t *stream, size_t delta)
 	    quic_quicly_reschedule_ctx (quic_quicly_get_quic_ctx (
 	      sctx->quic_connection_ctx_id, sctx->c_thread_index));
 	  }
+      if ((sctx->flags & QUIC_F_APP_CLOSED_TX) && quicly_sendstate_is_open (&stream->sendstate))
+	quic_quicly_stream_shutdown_tx (sctx, stream_session);
     }
 }
 
@@ -549,7 +516,7 @@ quic_quicly_fifo_egress_emit (quicly_stream_t *stream, size_t off, void *dst,
   QUIC_DBG (3, "Emitting %u, offset %u", *len, off);
 
   deq_max = svm_fifo_max_dequeue_cons (f);
-  QUIC_ASSERT (off <= deq_max);
+  ASSERT (off <= deq_max);
   if (off + *len < deq_max)
     {
       *wrote_all = 0;
@@ -563,7 +530,7 @@ quic_quicly_fifo_egress_emit (quicly_stream_t *stream, size_t off, void *dst,
 		      QUIC_F_STREAM_TX_DRAINED | QUIC_F_STREAM_TX_CLOSED :
 		      QUIC_F_STREAM_TX_DRAINED;
     }
-  QUIC_ASSERT (*len > 0);
+  ASSERT (*len > 0);
 
   if (off + *len > stream_data->app_tx_data_len)
     {
@@ -579,10 +546,9 @@ quic_quicly_on_stop_sending (quicly_stream_t *stream, quicly_error_t quicly_erro
   quic_ctx_t *sctx =
     quic_quicly_get_quic_ctx (stream_data->ctx_id, stream_data->thread_index);
 
-  QUIC_DBG (
-    2, "STOP_SENDING: session 0x%lx (%U)",
-    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)),
-    quic_quicly_format_err, quicly_error);
+  QUIC_DBG (2, "STOP_SENDING: session 0x%lx, sctx_index %u, thread %u, flags 0x%x, err %U",
+	    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)), sctx->c_c_index,
+	    sctx->c_thread_index, sctx->flags, quic_quicly_format_err, quicly_error);
 
   if (!(sctx->flags & QUIC_F_APP_CLOSED))
     {
@@ -602,7 +568,7 @@ quic_quicly_ack_rx_data (session_t *stream_session)
 
   sctx = quic_quicly_get_quic_ctx (stream_session->connection_index,
 				   stream_session->thread_index);
-  QUIC_ASSERT (quic_ctx_is_stream (sctx));
+  ASSERT (quic_ctx_is_stream (sctx));
   if (!sctx->stream)
     return;
   stream = sctx->stream;
@@ -611,7 +577,7 @@ quic_quicly_ack_rx_data (session_t *stream_session)
   f = stream_session->rx_fifo;
   max_deq = svm_fifo_max_dequeue (f);
 
-  QUIC_ASSERT (stream_data->app_rx_data_len >= max_deq);
+  ASSERT (stream_data->app_rx_data_len >= max_deq);
   quicly_stream_sync_recvbuf (stream, stream_data->app_rx_data_len - max_deq);
   QUIC_DBG (3, "Acking %u bytes", stream_data->app_rx_data_len - max_deq);
   stream_data->app_rx_data_len = max_deq;
@@ -697,7 +663,7 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
 		stream_session->session_index, stream_session->app_wrk_index,
 		stream_session->thread_index, f, len, rlen, off, max_enq);
       stream_data->app_rx_data_len += rlen;
-      QUIC_ASSERT (rlen >= len);
+      ASSERT (rlen >= len);
       ASSERT (stream_data->app_rx_data_len ==
 	      quicly_recvstate_bytes_available (&stream->recvstate));
     }
@@ -712,7 +678,7 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
 	   */
 	  return;
 	}
-      QUIC_ASSERT (rlen == 0);
+      ASSERT (rlen == 0);
       ASSERT (stream_data->app_rx_data_len ==
 	      quicly_recvstate_bytes_available (&stream->recvstate));
     }
@@ -736,7 +702,10 @@ check_eos:
   if (!(sctx->flags & QUIC_F_APP_CLOSED_TX) &&
       quicly_recvstate_transfer_complete (&stream->recvstate))
     {
-      QUIC_DBG (2, "stream half-close: rcv side closed, ctx_index %u, thread_index %u",
+      QUIC_DBG (2,
+		"stream half-close: rcv side closed, stream_session handle 0x%lx, ctx_index "
+		"%u, thread_index %u",
+		session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)),
 		sctx->c_c_index, sctx->c_thread_index);
       session_transport_closing_notify (&sctx->connection);
     }
@@ -749,10 +718,11 @@ quic_quicly_on_receive_reset (quicly_stream_t *stream, quicly_error_t quicly_err
   quic_ctx_t *sctx =
     quic_quicly_get_quic_ctx (stream_data->ctx_id, stream_data->thread_index);
 
-  QUIC_DBG (
-    2, "RESET_STREAM: session 0x%lx (%U)",
-    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)),
-    quic_quicly_format_err, quicly_error);
+  QUIC_DBG (2,
+	    "RESET_STREAM: stream_session handle 0x%lx, sctx_index %u, "
+	    "thread %u, flags 0x%x, err %U",
+	    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)), sctx->c_c_index,
+	    sctx->c_thread_index, sctx->flags, quic_quicly_format_err, quicly_error);
 
   if (!(sctx->flags & QUIC_F_APP_CLOSED))
     {
@@ -785,6 +755,113 @@ quic_quicly_store_conn_ctx (void *conn, quic_ctx_t *ctx)
     (void *) (((u64) ctx->c_thread_index) << 32 | (u64) ctx->c_c_index);
 }
 
+static void
+quic_quicly_conn_app_init_failed (quic_ctx_t *ctx, const char *reason_phrase)
+{
+  ctx->flags |= QUIC_F_NO_APP_SESSION;
+  /* use 0 as error code because we can't pass quic transport error codes to
+   * quicly */
+  quicly_close (ctx->conn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0), reason_phrase);
+  quic_quicly_reschedule_ctx (ctx);
+}
+
+static void
+quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
+{
+  session_t *quic_session;
+  app_worker_t *app_wrk;
+  quic_ctx_t *lctx;
+  int rv;
+
+  /* The listener may have been stopped while this handshake was completing:
+   * quic_stop_listen () frees the listener ctx before the worker finishes the
+   * accept. Refuse the connection without touching the freed slot. */
+  lctx = quic_quicly_get_listener_ctx (ctx);
+  if (PREDICT_FALSE (!lctx))
+    {
+      QUIC_DBG (2, "Refusing accept, listener %u ctx is gone", ctx->listener_ctx_id);
+      /* quic_quicly_try_establish () sets READY before resuming the accept, and
+       * with no app session to confirm the close the READY arm of
+       * quic_quicly_connection_closed () would park the ctx for good. Restore
+       * the state the initial accept path has, so the close reaches
+       * quic_quicly_connection_delete () and releases the connection. */
+      ctx->conn_state = QUIC_CONN_STATE_OPENED;
+      quic_quicly_conn_app_init_failed (ctx, "listener closed");
+      return;
+    }
+
+  quic_session = session_alloc (ctx->c_thread_index);
+  QUIC_DBG (2,
+	    "Accept connection (new quic_session): session 0x%lx, "
+	    "session_index %u, ctx_index %u, thread %u",
+	    session_handle (quic_session), quic_session->session_index, ctx->c_c_index,
+	    ctx->c_thread_index);
+  ctx->c_s_index = quic_session->session_index;
+
+  quic_session->connection_index = ctx->c_c_index;
+  quic_session->session_type =
+    session_type_from_proto_and_ip (TRANSPORT_PROTO_QUIC, ctx->udp_is_ip4);
+  quic_session->listener_handle = lctx->c_s_index;
+
+  if (lctx->alpn_protos[0])
+    {
+      const char *proto = ptls_get_negotiated_protocol (quicly_get_tls (ctx->conn));
+      if (proto)
+	{
+	  tls_alpn_proto_id_t id = { .base = (u8 *) proto, .len = strlen (proto) };
+	  ctx->alpn_selected = tls_alpn_proto_by_str (&id);
+	}
+    }
+
+  /* If notify fails, reset connection immediatly */
+  rv = app_worker_init_accepted (quic_session);
+  if (rv)
+    {
+      QUIC_ERR ("Accept connection: failed to allocate fifos");
+      quic_quicly_conn_app_init_failed (ctx, "failed to allocate fifos");
+      return;
+    }
+
+  svm_fifo_init_ooo_lookup (quic_session->rx_fifo, 0 /* ooo enq */);
+  svm_fifo_init_ooo_lookup (quic_session->tx_fifo, 1 /* ooo deq */);
+
+  app_wrk = app_worker_get (quic_session->app_wrk_index);
+  quic_session->session_state = SESSION_STATE_ACCEPTING;
+  rv = app_worker_accept_notify (app_wrk, quic_session);
+  if (rv)
+    {
+      QUIC_ERR ("Accept connection: failed to notify accept worker app");
+      quic_quicly_conn_app_init_failed (ctx, "failed to notify app worker");
+      return;
+    }
+
+  ctx->parent_app_wrk_id = quic_session->app_wrk_index;
+  ctx->conn_state = QUIC_CONN_STATE_READY;
+}
+
+static_always_inline void
+quic_quicly_try_establish (quic_ctx_t *ctx)
+{
+  /* Conn may be set to null if the connection is terminated */
+  if (!ctx->conn || ctx->conn_state != QUIC_CONN_STATE_HANDSHAKE)
+    return;
+
+  if (!quic_quicly_handshake_is_complete (ctx->conn))
+    return;
+
+  ctx->conn_state = QUIC_CONN_STATE_READY;
+  ctx->opaque = quic_quicly_crypto_engine_is_vpp () ? QUIC_QUICLY_RX_STATE_READY_VPP_CRYPTO :
+						      QUIC_QUICLY_RX_STATE_READY;
+
+  if (quicly_is_client (ctx->conn))
+    {
+      if (quic_quicly_notify_app_connected (ctx, SESSION_E_NONE))
+	quic_quicly_conn_app_init_failed (ctx, "notify app connected failed");
+    }
+  else
+    quic_quicly_on_quic_session_accepted (ctx);
+}
+
 static quicly_error_t
 quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
 {
@@ -808,6 +885,9 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
    * initiated stream */
   if (quicly_stream_is_self_initiated (stream))
     {
+      /* Only quicly_open_stream () reports a locally initiated stream, and it
+       * returns to quic_quicly_connect_stream (), which fills stream_data in
+       * before any callback can reach on_receive () */
       QUIC_DBG (2, "Nothing to do on locally initiated stream");
       return 0;
     }
@@ -825,8 +905,14 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
 
   if (qctx->c_s_index == QUIC_SESSION_INVALID)
     {
+      /* The stream outlives this callback with no session behind it, so drop
+       * the stream data and hand the stream back without callbacks that would
+       * reach on_receive () with an unresolvable ctx_id */
       QUIC_DBG (2, "Invalid session index on quic c_index %u",
 		qctx->c_c_index);
+      stream->callbacks = &quicly_stream_noop_callbacks;
+      clib_mem_free (stream->data);
+      stream->data = 0;
       return 0;
     }
   stream_session = session_alloc (qctx->c_thread_index);
@@ -951,10 +1037,25 @@ quic_quicly_get_crypto_context (quic_ctx_t *ctx)
   return &crctx->ctx;
 }
 
+static quic_quicly_crypto_ctx_t *
+quic_quicly_crypto_context_get_if_valid (u32 cr_index)
+{
+  quic_quicly_crypto_main_t *qqcm = &quic_quicly_crypto_main;
+  quic_quicly_crypto_ctx_t **crctx;
+  u32 idx = QUIC_CRCTX_CTX_INDEX_DECODE_INDEX (cr_index);
+
+  if (pool_is_free_index (qqcm->crypto_ctx_pool, idx))
+    return 0;
+  crctx = pool_elt_at_index (qqcm->crypto_ctx_pool, idx);
+  return *crctx;
+}
+
 static_always_inline int
 quic_quicly_crypto_ctx_get_or_init (quic_ctx_t *ctx)
 {
   quic_quicly_crypto_ctx_t *crctx = quic_quicly_crypto_context_get_or_alloc (ctx);
+  if (!crctx)
+    return -1;
   if (PREDICT_FALSE (!crctx->quicly_ctx.stream_open))
     {
       crctx->quicly_ctx.stream_open = &on_stream_open;
@@ -978,9 +1079,20 @@ quic_quicly_crypto_context_acquire_accept (quic_ctx_t *ctx)
   quic_quicly_crypto_ctx_t *crctx;
 
   /* listener already created data */
-  lctx = quic_quicly_get_quic_ctx (ctx->listener_ctx_id, 0);
+  lctx = quic_quicly_get_listener_ctx (ctx);
+  if (!lctx)
+    {
+      QUIC_ERR ("listener %u ctx is not allocated", ctx->listener_ctx_id);
+      return -1;
+    }
   ctx->crypto_context_index = lctx->crypto_context_index;
-  crctx = quic_quicly_crypto_context_get (ctx->crypto_context_index);
+  crctx = quic_quicly_crypto_context_get_if_valid (ctx->crypto_context_index);
+  if (!crctx)
+    {
+      QUIC_ERR ("listener %u crypto context 0x%x is not allocated", ctx->listener_ctx_id,
+		ctx->crypto_context_index);
+      return -1;
+    }
   quic_quicly_crypto_context_reserve_data (crctx);
   return 0;
 }
@@ -1008,7 +1120,6 @@ quic_quicly_connection_migrate_rpc (quic_ctx_t *ctx)
 {
   u32 new_ctx_index, thread_index = vlib_get_thread_index ();
   quic_ctx_t *new_ctx;
-  clib_bihash_kv_16_8_t kv;
   quicly_conn_t *conn;
   session_t *udp_session;
 
@@ -1027,20 +1138,14 @@ quic_quicly_connection_migrate_rpc (quic_ctx_t *ctx)
 
   conn = new_ctx->conn;
   quic_quicly_store_conn_ctx (conn, new_ctx);
-  quic_quicly_make_connection_key (&kv, quicly_get_master_id (conn));
-  kv.value = ((u64) thread_index) << 32 | (u64) new_ctx_index;
-  QUIC_DBG (2, "Registering conn: key value 0x%llx, ctx_index %u, thread %u",
-	    kv.value, new_ctx_index, thread_index);
-
-  clib_bihash_add_del_16_8 (&quic_quicly_main.connection_hash, &kv,
-			    1 /* is_add */);
-  new_ctx->timer_handle = QUIC_TIMER_HANDLE_INVALID;
+  new_ctx->timers[QUIC_TIMER_TX] = QUIC_TIMER_HANDLE_INVALID;
 
   quic_quicly_reschedule_ctx (new_ctx);
 
   udp_session = session_get_from_handle (new_ctx->udp_session_handle);
   udp_session->opaque = new_ctx_index;
-  udp_session->flags &= ~SESSION_F_IS_MIGRATING;
+  udp_session->tx_fifo->shr->min_alloc =
+    clib_min (QUIC_QUICLY_TX_FIFO_MIN_ALLOC_CAP, udp_session->tx_fifo->shr->min_alloc);
 
   /* app might detach meanwhile */
   if (session_half_open_migrated_notify (&new_ctx->connection))
@@ -1050,33 +1155,23 @@ quic_quicly_connection_migrate_rpc (quic_ctx_t *ctx)
       quic_quicly_reschedule_ctx (new_ctx);
       return;
     }
-
-  /*  Trigger write on this connection if necessary */
-  if (svm_fifo_max_dequeue (udp_session->tx_fifo))
-    {
-      quic_quicly_set_udp_tx_evt (udp_session);
-    }
+  session_migrate_accept (udp_session);
 }
 
-static int
-quic_quicly_reset_connection (session_handle_t udp_session_handle,
-			      quic_quicly_rx_packet_ctx_t *pctx)
+static void
+quic_quicly_stateless_reset (session_handle_t udp_session_handle, quic_quicly_rx_packet_ctx_t *pctx)
 {
   /* short header packet; potentially a dead connection. No need to check the
    * length of the incoming packet, because loop is prevented by authenticating
-   * the CID (by checking node_id and thread_id). If the peer is also sending a
+   * the CID (by checking thread_id). If the peer is also sending a
    * reset, then the next CID is highly likely to contain a non-authenticating
    * CID, ... */
   QUIC_DBG (2, "Sending stateless reset");
   quic_quicly_main_t *qqm = &quic_quicly_main;
-  int rv;
   session_t *udp_session;
   quicly_context_t *quicly_ctx;
-  if (pctx->packet.cid.dest.plaintext.node_id != 0 ||
-      pctx->packet.cid.dest.plaintext.thread_id != 0)
-    {
-      return 0;
-    }
+  session_dgram_hdr_t hdr;
+
   quicly_ctx = quic_quicly_get_quicly_ctx_from_udp (udp_session_handle);
   udp_session = session_get_from_handle (udp_session_handle);
 
@@ -1084,35 +1179,20 @@ quic_quicly_reset_connection (session_handle_t udp_session_handle,
   size_t payload_len =
     quicly_send_stateless_reset (quicly_ctx, pctx->packet.cid.dest.encrypted.base, payload);
   if (payload_len == 0)
-    {
-      return 1;
-    }
+    return;
 
-  struct iovec packet;
-  packet.iov_len = payload_len;
-  packet.iov_base = payload;
-
-  rv = quic_quicly_send_datagram (udp_session, &packet, &pctx->ph.rmt_ip, pctx->ph.rmt_port);
+  hdr.data_length = payload_len;
+  hdr.data_offset = 0;
+  hdr.gso_size = 0;
+  svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) }, { payload, payload_len } };
+  svm_fifo_enqueue_segments (udp_session->tx_fifo, segs, 2, 0 /* allow partial */);
   quic_quicly_set_udp_tx_evt (udp_session);
-  return rv;
-}
-
-static_always_inline quic_ctx_t *
-quic_quicly_get_quic_ctx_if_valid (u32 ctx_index,
-				   clib_thread_index_t thread_index)
-{
-  quic_worker_ctx_t *wrk_ctx =
-    quic_wrk_ctx_get (quic_quicly_main.qm, thread_index);
-
-  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
-    return 0;
-  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
+  return;
 }
 
 static void
 quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
 {
-  int rv;
   quic_ctx_t *ctx =
     quic_quicly_get_quic_ctx_if_valid (ctx_index, thread_index);
   if (!ctx)
@@ -1128,10 +1208,12 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
     {
       if (!ctx->stream)
 	{
-	  QUIC_DBG (2,
-		    "App confirm stream close going to free ctx, ctx_index %u "
-		    "thread_index %u",
-		    ctx->c_c_index, ctx->c_thread_index);
+	  QUIC_DBG (
+	    2,
+	    "App confirm stream close going to free ctx: stream_session handle 0x%lx, ctx_index %u "
+	    "thread_index %u",
+	    session_handle (session_get (ctx->c_s_index, ctx->c_thread_index)), ctx->c_c_index,
+	    ctx->c_thread_index);
 	  session_transport_closed_notify (&ctx->connection);
 	  session_transport_delete_notify (&ctx->connection);
 	  quic_ctx_free (quic_quicly_main.qm, ctx);
@@ -1150,26 +1232,11 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
 	  QUIC_DBG (2, "send side already closed");
 	  return;
 	}
-      QUIC_DBG (2, "App closed stream, ctx_index %u thread_index %u",
-		ctx->c_c_index, ctx->c_thread_index);
-      quicly_sendstate_shutdown (
-	&stream->sendstate,
-	ctx->bytes_written + svm_fifo_max_dequeue (stream_session->tx_fifo));
+      QUIC_DBG (2, "App closed stream, ctx_index %u thread_index %u", ctx->c_c_index,
+		ctx->c_thread_index);
       ctx->flags |= QUIC_F_APP_CLOSED_TX;
-      rv = quicly_stream_sync_sendbuf (stream, 1);
-      ASSERT (!rv);
-      quic_quicly_reschedule_ctx (quic_quicly_get_quic_ctx (
-	ctx->quic_connection_ctx_id, ctx->c_thread_index));
+      quic_quicly_stream_shutdown_tx (ctx, stream_session);
       return;
-    }
-  else
-    {
-      /* Cleaning up now to avoid ossl dependency in quic.c */
-      if (ctx->peer_cert)
-	{
-	  X509_free ((X509 *) ctx->peer_cert);
-	  ctx->peer_cert = 0;
-	}
     }
 
   switch (ctx->conn_state)
@@ -1181,9 +1248,6 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
       quicly_conn_t *conn = ctx->conn;
       /* Start connection closing. Keep sending packets until quicly_send
 	 returns QUICLY_ERROR_FREE_CONNECTION */
-
-      quic_increment_counter (quic_quicly_main.qm,
-			      QUIC_ERROR_CLOSED_CONNECTION, 1);
       quicly_close (
 	conn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (ctx->app_err_code),
 	"shutting down");
@@ -1237,15 +1301,10 @@ quic_quicly_on_app_closed_tx (u32 ctx_index, clib_thread_index_t thread_index)
     }
 
   stream_session = session_get (ctx->c_s_index, ctx->c_thread_index);
-  QUIC_DBG (2, "App half-closing session 0x%lx ctx_index %u",
-	    session_handle (stream_session), ctx->c_c_index);
-  quicly_sendstate_shutdown (&stream->sendstate,
-			     ctx->bytes_written +
-			       svm_fifo_max_dequeue (stream_session->tx_fifo));
+  QUIC_DBG (2, "App half-closing session 0x%lx ctx_index %u", session_handle (stream_session),
+	    ctx->c_c_index);
   ctx->flags |= QUIC_F_APP_CLOSED_TX;
-  quicly_stream_sync_sendbuf (stream, 1);
-  quic_quicly_reschedule_ctx (quic_quicly_get_quic_ctx (
-    ctx->quic_connection_ctx_id, ctx->c_thread_index));
+  quic_quicly_stream_shutdown_tx (ctx, stream_session);
 }
 
 static void
@@ -1261,8 +1320,8 @@ quic_quicly_on_app_reset (u32 ctx_index, clib_thread_index_t thread_index)
     }
   if (!quic_ctx_is_stream (ctx))
     {
-      /* TODO: handle as connection close? */
-      QUIC_ERR ("Trying to reset connection");
+      /* quic has no connection reset, close it */
+      quic_quicly_on_app_closed (ctx_index, thread_index);
       return;
     }
 
@@ -1296,211 +1355,52 @@ quic_quicly_on_app_reset (u32 ctx_index, clib_thread_index_t thread_index)
     }
 }
 
-/*
- * Returns 0 if a matching connection is found and is on the right thread.
- * Otherwise returns -1.
- * If a connection is found, even on the wrong thread, ctx_thread and ctx_index
- * will be set.
- */
-static_always_inline int
-quic_quicly_find_packet_ctx (quic_quicly_rx_packet_ctx_t *pctx,
-			     u32 caller_thread_index)
-{
-  clib_bihash_kv_16_8_t kv;
-  clib_bihash_16_8_t *h;
-  clib_bihash_kv_24_8_t accepting_key = {};
-  quic_ctx_t *ctx;
-  u32 index, thread_id;
-  quic_quicly_main_t *qqm = &quic_quicly_main;
-
-  h = &qqm->connection_hash;
-  quic_quicly_make_connection_key (&kv, &pctx->packet.cid.dest.plaintext);
-  QUIC_DBG (3, "Searching conn with id 0x%llx", *(u64 *) kv.key);
-
-  if (clib_bihash_search_16_8 (h, &kv, &kv))
-    {
-      if (QUICLY_PACKET_IS_LONG_HEADER (pctx->packet.octets.base[0]))
-	{
-	  QUIC_DBG (3, "Searching in accepting connections");
-	  clib_memcpy_fast (&accepting_key.key, pctx->packet.cid.src.base,
-			    pctx->packet.cid.src.len);
-	  if (!clib_bihash_search_24_8 (&qqm->conn_accepting_hash,
-					&accepting_key, &accepting_key))
-	    {
-	      index = accepting_key.value & UINT32_MAX;
-	      thread_id = accepting_key.value >> 32;
-	      goto conn_found;
-	    }
-	}
-      QUIC_DBG (3, "connection not found");
-      return QUIC_PACKET_TYPE_NONE;
-    }
-
-  index = kv.value & UINT32_MAX;
-  thread_id = kv.value >> 32;
-  /* Check if this connection belongs to this thread, otherwise
-   * ask for it to be moved */
-conn_found:
-  if (thread_id != caller_thread_index)
-    {
-      QUIC_DBG (2, "Connection is on wrong thread");
-      /* Cannot make full check with quicly_is_destination... */
-      pctx->ctx_index = index;
-      pctx->thread_index = thread_id;
-      return QUIC_PACKET_TYPE_MIGRATE;
-    }
-  ctx = quic_quicly_get_quic_ctx (index, vlib_get_thread_index ());
-  if (!ctx->conn)
-    {
-      QUIC_ERR ("ctx has no conn");
-      return QUIC_PACKET_TYPE_NONE;
-    }
-  if (!quicly_is_destination (ctx->conn, NULL, &pctx->sa, &pctx->packet))
-    {
-      return QUIC_PACKET_TYPE_NONE;
-    }
-
-  QUIC_DBG (3, "Connection found");
-  pctx->ctx_index = index;
-  pctx->thread_index = thread_id;
-  return QUIC_PACKET_TYPE_RECEIVE;
-}
-
-static void
-quic_quicly_conn_app_init_failed (quic_ctx_t *ctx, const char *reason_phrase)
-{
-  ctx->flags |= QUIC_F_NO_APP_SESSION;
-  /* use 0 as error code because we can't pass quic transport error codes to
-   * quicly */
-  quicly_close (ctx->conn, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0),
-		reason_phrase);
-  quic_quicly_reschedule_ctx (ctx);
-}
-
-static void
-quic_quicly_on_quic_session_accepted (quic_ctx_t *ctx)
-{
-  session_t *quic_session;
-  app_worker_t *app_wrk;
-  quic_ctx_t *lctx;
-  int rv;
-
-  quic_session = session_alloc (ctx->c_thread_index);
-  QUIC_DBG (2,
-	    "Accept connection (new quic_session): session 0x%lx, "
-	    "session_index %u, ctx_index %u, thread %u",
-	    session_handle (quic_session), quic_session->session_index,
-	    ctx->c_c_index, ctx->c_thread_index);
-  ctx->c_s_index = quic_session->session_index;
-
-  lctx = quic_quicly_get_quic_ctx (ctx->listener_ctx_id, 0);
-
-  quic_session->connection_index = ctx->c_c_index;
-  quic_session->session_type =
-    session_type_from_proto_and_ip (TRANSPORT_PROTO_QUIC, ctx->udp_is_ip4);
-  quic_session->listener_handle = lctx->c_s_index;
-
-  if (lctx->alpn_protos[0])
-    {
-      const char *proto =
-	ptls_get_negotiated_protocol (quicly_get_tls (ctx->conn));
-      if (proto)
-	{
-	  tls_alpn_proto_id_t id = { .base = (u8 *) proto,
-				     .len = strlen (proto) };
-	  ctx->alpn_selected = tls_alpn_proto_by_str (&id);
-	}
-    }
-
-  /* If notify fails, reset connection immediatly */
-  rv = app_worker_init_accepted (quic_session);
-  if (rv)
-    {
-      QUIC_ERR ("Accept connection: failed to allocate fifos");
-      quic_quicly_conn_app_init_failed (ctx, "failed to allocate fifos");
-      return;
-    }
-
-  svm_fifo_init_ooo_lookup (quic_session->rx_fifo, 0 /* ooo enq */);
-  svm_fifo_init_ooo_lookup (quic_session->tx_fifo, 1 /* ooo deq */);
-
-  app_wrk = app_worker_get (quic_session->app_wrk_index);
-  quic_session->session_state = SESSION_STATE_ACCEPTING;
-  rv = app_worker_accept_notify (app_wrk, quic_session);
-  if (rv)
-    {
-      QUIC_ERR ("Accept connection: failed to notify accept worker app");
-      quic_quicly_conn_app_init_failed (ctx, "failed to notify app worker");
-      return;
-    }
-
-  ctx->parent_app_wrk_id = quic_session->app_wrk_index;
-  ctx->conn_state = QUIC_CONN_STATE_READY;
-}
-
-static void
-quic_quicly_accept_connection (quic_quicly_rx_packet_ctx_t *pctx)
+static quic_quicly_rx_error_t
+quic_quicly_accept_connection (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+			       struct sockaddr *src_addr)
 {
   quicly_context_t *quicly_ctx;
-  clib_bihash_kv_16_8_t kv;
-  clib_bihash_kv_24_8_t accepting_key = {};
   quicly_conn_t *conn;
-  quic_ctx_t *ctx;
-  int rv, quicly_state;
+  int quicly_state;
+  quicly_error_t rv;
   quic_quicly_main_t *qqm = &quic_quicly_main;
   quic_main_t *qm = qqm->qm;
+  session_t *udp_session;
 
-  QUIC_DBG (2, "Accept connection: pkt ctx_index %u, thread %u",
-	    pctx->ctx_index, pctx->thread_index);
+  QUIC_DBG (2, "Accept connection: pkt ctx_index %u, thread %u", ctx->c_c_index,
+	    ctx->c_thread_index);
 
-  /* new connection, accept and create context if packet is valid
-   * TODO: check if socket is actually listening? */
-  ctx = quic_quicly_get_quic_ctx (pctx->ctx_index, pctx->thread_index);
-  if (ctx->c_s_index != QUIC_SESSION_INVALID)
-    {
-      QUIC_DBG (
-	2, "Accept connection (already accepted): session_index %u, thread %u",
-	ctx->c_s_index, ctx->c_thread_index);
-      return;
-    }
+  ASSERT (ctx->c_s_index == QUIC_SESSION_INVALID);
+
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
+  udp_session->tx_fifo->shr->min_alloc =
+    clib_min (QUIC_QUICLY_TX_FIFO_MIN_ALLOC_CAP, udp_session->tx_fifo->shr->min_alloc);
 
   quicly_ctx = quic_quicly_get_quicly_ctx_from_ctx (ctx);
-  rv = quicly_accept (&conn, quicly_ctx, NULL, &pctx->sa, &pctx->packet, NULL,
-		      &qqm->next_cid[pctx->thread_index], NULL, NULL);
+  rv = quicly_accept (&conn, quicly_ctx, NULL, src_addr, &pctx->packet, NULL,
+		      &qqm->next_cid[ctx->c_thread_index], NULL,
+		      (void *) (((u64) ctx->c_thread_index) << 32 | (u64) ctx->c_c_index));
+  quic_mvt.conn_accept_timer_stop (quic_wrk_ctx_get (qm, ctx->c_thread_index), ctx);
   if (rv)
     {
       /* Invalid packet, pass */
-      assert (conn == NULL);
-      QUIC_ERR ("Accept connection: failed with %U", quic_quicly_format_err,
-		rv);
-      /* Mark packet as drop and close UDP session */
-      pctx->ptype = QUIC_PACKET_TYPE_DROP;
+      ASSERT (conn == NULL);
+      QUIC_ERR ("Accept connection: failed with %U", quic_quicly_format_err, rv);
+      /* close UDP session */
       if (ctx->conn_state < QUIC_CONN_STATE_CLOSED)
 	{
 	  ctx->conn_state = QUIC_CONN_STATE_CLOSED;
 	  quic_disconnect_transport (ctx, qm->app_index);
 	}
-      return;
+      return QUIC_QUICLY_RX_ERROR_CRITICAL;
     }
   ASSERT (conn != NULL);
 
-  ++qqm->next_cid[pctx->thread_index].master_id;
-  /* Save ctx handle in quicly connection */
-  quic_quicly_store_conn_ctx (conn, ctx);
+  ++qqm->next_cid[ctx->c_thread_index].master_id;
   ctx->conn = conn;
+  quic_increment_counter (qm, QUIC_ERROR_ACCEPTED_CONNECTION, 1);
 
-  /* Register connection in connections map */
-  quic_quicly_make_connection_key (&kv, quicly_get_master_id (conn));
-  kv.value = ((u64) pctx->thread_index) << 32 | (u64) pctx->ctx_index;
-  clib_bihash_add_del_16_8 (&qqm->connection_hash, &kv, 1 /* is_add */);
-  clib_memcpy_fast (&accepting_key.key, pctx->packet.cid.src.base,
-		    pctx->packet.cid.src.len);
-  accepting_key.value = kv.value;
-  clib_bihash_add_del_24_8 (&qqm->conn_accepting_hash, &accepting_key,
-			    1 /* is add */);
-  QUIC_DBG (
-    2, "Accept connection: conn key value 0x%llx, ctx_index %u, thread %u",
-    kv.value, pctx->ctx_index, pctx->thread_index);
+  QUIC_DBG (2, "Accept connection: ctx_index %u, thread %u", ctx->c_c_index, ctx->c_thread_index);
 
   quicly_state = quicly_get_state (conn);
   /* if handshake failed (e.g. ALPN negotiation failed) quicly connection is in
@@ -1511,92 +1411,102 @@ quic_quicly_accept_connection (quic_quicly_rx_packet_ctx_t *pctx)
       QUIC_DBG (2, "Handshake failed, closing: ctx_index %u, thread %u",
 		ctx->c_c_index, ctx->c_thread_index);
       ctx->conn_state = QUIC_CONN_STATE_ACTIVE_CLOSING;
-      return;
+      return QUIC_QUICLY_RX_ERROR_WARNING;
     }
   if (!quic_quicly_handshake_is_complete (conn))
     {
-      QUIC_DBG (2, "Handshake not yet completed: ctx_index %u, thread %u",
-		ctx->c_c_index, ctx->c_thread_index);
+      QUIC_DBG (2, "Handshake not yet completed: ctx_index %u, thread %u", ctx->c_c_index,
+		ctx->c_thread_index);
+      ctx->opaque = quic_quicly_crypto_engine_is_vpp () ?
+		      QUIC_QUICLY_RX_STATE_HANDSHAKE_VPP_CRYPTO :
+		      QUIC_QUICLY_RX_STATE_HANDSHAKE;
       ctx->conn_state = QUIC_CONN_STATE_HANDSHAKE;
-      return;
+      return QUIC_QUICLY_RX_ERROR_NONE;
     }
 
+  ctx->opaque = quic_quicly_crypto_engine_is_vpp () ? QUIC_QUICLY_RX_STATE_READY_VPP_CRYPTO :
+						      QUIC_QUICLY_RX_STATE_READY;
   quic_quicly_on_quic_session_accepted (ctx);
+  return QUIC_QUICLY_RX_ERROR_NONE;
 }
 
-static int
-quic_quicly_process_one_rx_packet (session_t *us, u32 fifo_offset,
-				   quic_quicly_rx_packet_ctx_t *pctx)
+static_always_inline int
+quic_quicly_process_one_rx_dgram (quic_ctx_t *ctx, quicly_context_t *quicly_ctx,
+				  svm_fifo_t *rx_fifo, u32 data_length, u32 fifo_offset,
+				  u32 *packets_num, quic_quicly_rx_dgram_ctx_t *dctx,
+				  session_handle_t udp_session_handle)
 {
-  clib_thread_index_t thread_index = us->thread_index;
-  u32 cur_deq = svm_fifo_max_dequeue (us->rx_fifo) - fifo_offset;
-  quicly_context_t *quicly_ctx;
-  u32 full_len, ret;
-  quic_ctx_t *ctx;
+  clib_thread_index_t thread_index = ctx->c_thread_index;
   size_t plen;
   int rv;
+  quic_quicly_rx_packet_ctx_t *pctx;
+  quic_quicly_main_t *qqm = &quic_quicly_main;
 
-  ret = svm_fifo_peek (us->rx_fifo, fifo_offset, SESSION_CONN_HDR_LEN, (u8 *) &pctx->ph);
-  QUIC_ASSERT (ret == SESSION_CONN_HDR_LEN);
-  QUIC_ASSERT (pctx->ph.data_offset == 0);
-  full_len = pctx->ph.data_length + SESSION_CONN_HDR_LEN;
-  if (full_len > cur_deq)
+  /* data_length is the payload length advertised in the received IP/UDP headers, so it is peer
+   * controlled and may exceed the size of dctx->data. Drop such datagrams instead of letting
+   * svm_fifo_peek write past the end of the buffer. */
+  if (PREDICT_FALSE (data_length > sizeof (dctx->data)))
     {
-      QUIC_ERR ("Not enough data in fifo RX");
+      QUIC_DBG (2, "RX datagram too big: %u > %u", data_length, (u32) sizeof (dctx->data));
+      quic_increment_counter (qqm->qm, QUIC_ERROR_PACKET_DROP, 1);
       return 1;
     }
 
-  /* Quicly can read len bytes from the fifo at offset:
-   * ph.data_offset + SESSION_CONN_HDR_LEN */
-  ret = svm_fifo_peek (us->rx_fifo, SESSION_CONN_HDR_LEN + fifo_offset, pctx->ph.data_length,
-		       pctx->data);
-  if (ret != pctx->ph.data_length)
-    {
-      QUIC_ERR ("Not enough data peeked in RX");
-      return 1;
-    }
+  rv = svm_fifo_peek (rx_fifo, fifo_offset, data_length, dctx->data);
+  ASSERT (rv == data_length);
 
-  quic_increment_counter (quic_quicly_main.qm, QUIC_ERROR_RX_PACKETS, 1);
-  quic_build_sockaddr (&pctx->sa, &pctx->salen, &pctx->ph.rmt_ip,
-		       pctx->ph.rmt_port, pctx->ph.is_ip4);
-  ctx = quic_quicly_get_quic_ctx (us->opaque, us->thread_index);
-  quicly_ctx = quic_quicly_get_quicly_ctx_from_ctx (ctx);
   size_t off = 0;
-  plen = quicly_decode_packet (quicly_ctx, &pctx->packet, pctx->data,
-			       pctx->ph.data_length, &off);
-  if (plen == SIZE_MAX)
-    {
-      QUIC_ERR ("invalid plen");
-      return 1;
-    }
 
-  rv = quic_quicly_find_packet_ctx (pctx, thread_index);
-  if (rv == QUIC_PACKET_TYPE_RECEIVE)
+  /* quic packets might be coalesced into single udp datagram */
+  while (off < data_length)
     {
-      pctx->ptype = QUIC_PACKET_TYPE_RECEIVE;
-      if (quic_quicly_crypto_engine_is_vpp ())
+      /* a single datagram can hold more coalesced packets than the rx packets vector has room
+       * for, so bound the decode by the vector length and drop the rest of the datagram */
+      if (PREDICT_FALSE (*packets_num >= vec_len (qqm->rx_packets[thread_index])))
 	{
-	  quic_ctx_t *qctx =
-	    quic_quicly_get_quic_ctx (pctx->ctx_index, thread_index);
-	  quic_quicly_crypto_decrypt_packet (qctx, pctx);
+	  QUIC_DBG (2, "RX datagram truncated, packet vector full: %u", *packets_num);
+	  quic_increment_counter (qqm->qm, QUIC_ERROR_PACKET_DROP, 1);
+	  break;
 	}
-      return 0;
+      pctx = vec_elt_at_index (qqm->rx_packets[thread_index], *packets_num);
+      plen = quicly_decode_packet (quicly_ctx, &pctx->packet, dctx->data, data_length, &off);
+      if (plen == SIZE_MAX)
+	{
+	  QUIC_ERR ("packet decode failed");
+	  return 1;
+	}
+      (*packets_num)++;
+
+      if (ctx->conn)
+	{
+	  const quicly_cid_plaintext_t *our_cid = quicly_get_master_id (ctx->conn);
+	  if (our_cid->master_id != pctx->packet.cid.dest.plaintext.master_id ||
+	      our_cid->thread_id != pctx->packet.cid.dest.plaintext.thread_id)
+	    {
+	      if (QUICLY_PACKET_IS_LONG_HEADER (pctx->packet.octets.base[0]))
+		{
+		  const quicly_cid_t *odcid = quicly_get_original_dcid (ctx->conn);
+		  if (!(odcid->len == pctx->packet.cid.dest.encrypted.len &&
+			0 == clib_memcmp (odcid->cid, pctx->packet.cid.dest.encrypted.base,
+					  odcid->len)))
+		    goto stateless_reset;
+		}
+	      else
+		goto stateless_reset;
+	    }
+	}
+      else
+	{
+	  if (!pctx->packet.cid.dest.might_be_client_generated ||
+	      !QUICLY_PACKET_IS_LONG_HEADER (pctx->packet.octets.base[0]))
+	    goto stateless_reset;
+	}
     }
-  else if (rv == QUIC_PACKET_TYPE_MIGRATE)
-    {
-      /*  Connection found but on wrong thread, ask move */
-      pctx->ptype = QUIC_PACKET_TYPE_MIGRATE;
-    }
-  else if (QUICLY_PACKET_IS_LONG_HEADER (pctx->packet.octets.base[0]))
-    {
-      pctx->ptype = QUIC_PACKET_TYPE_ACCEPT;
-      pctx->ctx_index = us->opaque;
-      pctx->thread_index = thread_index;
-    }
-  else
-    {
-      pctx->ptype = QUIC_PACKET_TYPE_RESET;
-    }
+  return 0;
+
+stateless_reset:
+  quic_quicly_stateless_reset (udp_session_handle, pctx);
+  (*packets_num)--;
   return 1;
 }
 
@@ -1604,44 +1514,57 @@ static int
 quic_quicly_connect (quic_ctx_t *ctx, u32 ctx_index,
 		     clib_thread_index_t thread_index, struct sockaddr *sa)
 {
-  clib_bihash_kv_16_8_t kv;
-  quicly_context_t *quicly_ctx;
-  ptls_iovec_t alpn_list[4];
+  quic_quicly_crypto_ctx_t *crctx = quic_quicly_crypto_context_get (ctx->crypto_context_index);
   ptls_handshake_properties_t hs_properties = {
-    .client.negotiated_protocols.list = alpn_list
+    .client.negotiated_protocols.list = crctx->alpn_list,
+    .client.negotiated_protocols.count = crctx->alpn_count,
   };
-  const tls_alpn_proto_id_t *alpn_proto;
   quic_quicly_main_t *qqm = &quic_quicly_main;
-  int ret, i;
+  quicly_error_t ret;
+  session_t *udp_session;
+  size_t num_packets = 1;
+  quicly_error_t err;
+  quicly_conn_t *conn;
+  quicly_address_t quicly_rmt_ip, quicly_lcl_ip;
+  session_dgram_hdr_t hdr;
+  struct iovec *packets = qqm->tx_packets[ctx->c_thread_index];
+  u8 *buf = qqm->tx_bufs[ctx->c_thread_index];
 
-  /* build alpn list if app provided something */
-  for (i = 0; i < sizeof (ctx->alpn_protos) && ctx->alpn_protos[i]; i++)
-    {
-      alpn_proto = &tls_alpn_proto_ids[ctx->alpn_protos[i]];
-      alpn_list[i].base = alpn_proto->base;
-      alpn_list[i].len = (size_t) alpn_proto->len;
-      hs_properties.client.negotiated_protocols.count++;
-    }
-  quicly_ctx = quic_quicly_get_quicly_ctx_from_ctx (ctx);
-  ret = quicly_connect ((quicly_conn_t **) &ctx->conn, quicly_ctx,
-			(char *) ctx->srv_hostname, sa, NULL,
-			&qqm->next_cid[thread_index],
-			ptls_iovec_init (NULL, 0), &hs_properties, NULL, NULL);
+  ctx->opaque = quic_quicly_crypto_engine_is_vpp () ? QUIC_QUICLY_RX_STATE_HANDSHAKE_VPP_CRYPTO :
+						      QUIC_QUICLY_RX_STATE_HANDSHAKE;
+
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
+  udp_session->tx_fifo->shr->min_alloc =
+    clib_min (QUIC_QUICLY_TX_FIFO_MIN_ALLOC_CAP, udp_session->tx_fifo->shr->min_alloc);
+
+  ret = quicly_connect ((quicly_conn_t **) &ctx->conn, &crctx->quicly_ctx,
+			(char *) ctx->srv_hostname, sa, NULL, &qqm->next_cid[thread_index],
+			ptls_iovec_init (NULL, 0), &hs_properties, NULL,
+			(void *) (((u64) ctx->c_thread_index) << 32 | (u64) ctx->c_c_index));
   ++qqm->next_cid[thread_index].master_id;
-  /*  save context handle in quicly connection */
-  quic_quicly_store_conn_ctx (ctx->conn, ctx);
   ASSERT (ret == 0);
 
-  /*  Register connection in connections map */
-  quic_quicly_make_connection_key (
-    &kv, quicly_get_master_id ((quicly_conn_t *) ctx->conn));
-  kv.value = ((u64) thread_index) << 32 | (u64) ctx_index;
-  QUIC_DBG (
-    2, "UDP Session connected: conn key value 0x%llx, ctx_index %u, thread %u",
-    kv.value, ctx_index, thread_index);
-  clib_bihash_add_del_16_8 (&qqm->connection_hash, &kv, 1 /* is_add */);
+  conn = ctx->conn;
 
-  return (ret);
+  err = quicly_send (conn, &quicly_rmt_ip, &quicly_lcl_ip, packets, &num_packets, buf,
+		     QUIC_MAX_PACKET_SIZE);
+  ASSERT (!err);
+  ASSERT (num_packets);
+  hdr.data_offset = 0;
+  hdr.gso_size = 0;
+  hdr.data_length = packets[0].iov_len;
+  svm_fifo_seg_t segs[2] = { { (u8 *) &hdr, sizeof (hdr) },
+			     { packets[0].iov_base, packets[0].iov_len } };
+  /* this should not fail, it's fresh fifo with 4kB chunk and we send only one datagram with 1280B
+   * payload */
+  ret = svm_fifo_enqueue_segments (udp_session->tx_fifo, segs, 2, 0 /* allow partial */);
+  ASSERT (ret > 0);
+  quic_increment_counter (quic_quicly_main.qm, QUIC_ERROR_TX_PACKETS, 1);
+  quic_quicly_set_udp_tx_evt (udp_session);
+  quic_quicly_reschedule_ctx (ctx);
+
+  quic_increment_counter (qqm->qm, QUIC_ERROR_OPENED_CONNECTION, 1);
+  return 0;
 }
 
 static quic_stream_id_t
@@ -1684,6 +1607,8 @@ quic_quicly_format_stream_stats (u8 *s, va_list *args)
 	}
       if (quicly_stream_has_send_side (is_client, stream->stream_id))
 	{
+	  if (ctx->flags & QUIC_F_APP_CLOSED_TX)
+	    s = format (s, " app-tx-closed\n");
 	  if (!quicly_sendstate_is_open (&stream->sendstate))
 	    s = format (s, " snd-side-closed\n");
 	  s = format (s, " snd-blocked %u\n", stream->_send_aux.blocked);
@@ -1798,25 +1723,75 @@ quic_quicly_format_connection_stats (u8 *s, va_list *args)
   s = format (s, " cwnd-init %u cwnd-min %u cwnd-max %u\n",
 	      quicly_stats.cc.cwnd_initial, quicly_stats.cc.cwnd_minimum,
 	      quicly_stats.cc.cwnd_maximum);
+  s = format (s, " delivery-rate: latest %lu smoothed %lu stdev %lu\n",
+	      quicly_stats.delivery_rate.latest, quicly_stats.delivery_rate.smoothed,
+	      quicly_stats.delivery_rate.stdev);
   s = format (s, " rx frames: %U", quic_quicly_format_rx_frame_stats, &quicly_stats);
   s = format (s, " tx frames: %U", quic_quicly_format_tx_frame_stats, &quicly_stats);
+  s = format (s, " alpn-selected: %U crctx: %u\n", format_tls_alpn_proto, ctx->alpn_selected,
+	      ctx->crypto_context_index);
   return s;
 }
 
-static_always_inline int
-quic_quicly_receive_a_packet (quic_ctx_t *ctx,
-			      quic_quicly_rx_packet_ctx_t *pctx)
+static_always_inline quic_quicly_rx_error_t
+quic_quicly_receive_a_packet (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+			      struct sockaddr *src_addr, u8 is_vpp_crypto, u8 try_establish)
 {
-  int rv = quicly_receive (ctx->conn, NULL, &pctx->sa, &pctx->packet);
-  if (rv && rv != QUICLY_ERROR_PACKET_IGNORED)
+  QUIC_DBG (2, "ctx_index %u, thread_index %u, vpp_crypto %u, try_establish %u", ctx->c_c_index,
+	    ctx->c_thread_index, is_vpp_crypto, try_establish);
+
+  if (is_vpp_crypto)
+    quic_quicly_crypto_decrypt_packet (ctx, pctx);
+
+  quicly_error_t rv = quicly_receive (ctx->conn, NULL, src_addr, &pctx->packet);
+  /* bail out if fatal error */
+  if (rv == QUICLY_ERROR_STATE_EXHAUSTION || rv == PTLS_ERROR_NO_MEMORY)
     {
       QUIC_ERR ("quicly_receive return error %U", quic_quicly_format_err, rv);
+      /* close UDP session */
+      if (ctx->conn_state < QUIC_CONN_STATE_CLOSED)
+	{
+	  quic_quicly_main_t *qqm = &quic_quicly_main;
+	  quic_main_t *qm = qqm->qm;
+	  ctx->conn_state = QUIC_CONN_STATE_CLOSED;
+	  quic_increment_counter (qm, QUIC_ERROR_CLOSED_CONNECTION, 1);
+	  quic_disconnect_transport (ctx, qm->app_index);
+	}
+      return QUIC_QUICLY_RX_ERROR_CRITICAL;
     }
 
-  /* FIXME: Don't return quicly error codes here.
-   * TODO: Define appropriate QUIC return values for QUIC VFT's!
-   */
-  return rv;
+  if (try_establish)
+    quic_quicly_try_establish (ctx);
+
+  return QUIC_QUICLY_RX_ERROR_NONE;
+}
+
+static quic_quicly_rx_error_t
+quic_quicly_rx_state_ready (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+			    struct sockaddr *src_addr)
+{
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 0, 0);
+}
+
+static quic_quicly_rx_error_t
+quic_quicly_rx_state_handshake (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+				struct sockaddr *src_addr)
+{
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 0, 1);
+}
+
+static quic_quicly_rx_error_t
+quic_quicly_rx_state_ready_vpp_crypto (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+				       struct sockaddr *src_addr)
+{
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 1, 0);
+}
+
+static quic_quicly_rx_error_t
+quic_quicly_rx_state_handshake_vpp_crypto (quic_ctx_t *ctx, quic_quicly_rx_packet_ctx_t *pctx,
+					   struct sockaddr *src_addr)
+{
+  return quic_quicly_receive_a_packet (ctx, pctx, src_addr, 1, 1);
 }
 
 static_always_inline int
@@ -1856,7 +1831,7 @@ quic_quicly_stream_tx (quic_ctx_t *ctx, session_t *stream_session)
 
   if (ctx->flags & QUIC_F_STREAM_TX_CLOSED)
     {
-      QUIC_ERR ("tried to send on tx-closed stream");
+      QUIC_DBG (1, "tried to send on tx-closed stream");
       return 0;
     }
 
@@ -1864,7 +1839,7 @@ quic_quicly_stream_tx (quic_ctx_t *ctx, session_t *stream_session)
   ASSERT (stream);
   stream_data = (quic_stream_data_t *) stream->data;
   max_deq = svm_fifo_max_dequeue (stream_session->tx_fifo);
-  QUIC_ASSERT (max_deq >= stream_data->app_tx_data_len);
+  ASSERT (max_deq >= stream_data->app_tx_data_len);
 
   /* Spurious send, nothing else to do */
   if (max_deq == stream_data->app_tx_data_len)
@@ -1891,66 +1866,39 @@ quic_quicly_engine_init (quic_main_t *qm)
 {
   quic_quicly_main_t *qqm = &quic_quicly_main;
   quicly_cid_plaintext_t *next_cid;
-  tw_timer_wheel_1t_3w_1024sl_ov_t *tw;
   u32 i;
 
   QUIC_DBG (2, "Quic engine init: quicly");
   qm->default_crypto_engine = CRYPTO_ENGINE_PICOTLS;
   qm->default_quic_cc = QUIC_CC_RENO;
   qm->max_packets_per_key = DEFAULT_MAX_PACKETS_PER_KEY;
-  qqm->session_cache.super.cb = quic_quicly_encrypt_ticket_cb;
   qqm->qm = qm;
 
   vec_validate (qqm->next_cid, qm->num_threads - 1);
   vec_validate (qqm->rx_packets, qm->num_threads - 1);
+  vec_validate (qqm->rx_dgrams, qm->num_threads - 1);
   vec_validate (qqm->tx_packets, qm->num_threads - 1);
   vec_validate (qqm->tx_bufs, qm->num_threads - 1);
   next_cid = qqm->next_cid;
-  clib_bihash_init_16_8 (&qqm->connection_hash,
-			 "quic (quicly engine) connections", 1024, 4 << 20);
-  clib_bihash_init_24_8 (&qqm->conn_accepting_hash,
-			 "quic (quicly engine) accepting connections", 1024,
-			 4 << 20);
   quic_quicly_crypto_init (qqm);
 
-  /* TODO: Review comment from Florin
-   * Should we move this to quic timers and have quic framework call it?
-   * If we have dependencies issues, at least move it to quic framework.
-   */
   for (i = 0; i < qm->num_threads; i++)
     {
-      tw = &quic_wrk_ctx_get (qm, i)->timer_wheel;
-      tw_timer_wheel_init_1t_3w_1024sl_ov (tw,
-					   quic_quicly_expired_timers_dispatch,
-					   1e-3 /* timer period 1ms */, ~0);
-      tw->last_run_time = vlib_time_now (vlib_get_main ());
       next_cid[i].thread_id = i;
-      vec_validate (qqm->rx_packets[i], QUIC_QUICLY_RCV_MAX_PACKETS);
-      vec_validate (qqm->tx_packets[i], QUIC_QUICLY_SEND_PACKET_VEC_SIZE);
+      vec_validate (qqm->rx_packets[i], QUIC_QUICLY_RCV_MAX_PACKETS - 1);
+      vec_validate (qqm->rx_dgrams[i], QUIC_QUICLY_RCV_MAX_DGRAMS - 1);
+      vec_validate (qqm->tx_packets[i], QUIC_QUICLY_SEND_PACKET_VEC_SIZE - 1);
       vec_validate (qqm->tx_bufs[i], QUIC_QUICLY_SEND_PACKET_VEC_SIZE * QUIC_MAX_PACKET_SIZE);
     }
 }
 
-void
-quic_quicly_try_establish (quic_ctx_t *ctx)
-{
-  /* Conn may be set to null if the connection is terminated */
-  if (!ctx->conn || ctx->conn_state != QUIC_CONN_STATE_HANDSHAKE)
-    return;
-
-  if (!quic_quicly_handshake_is_complete (ctx->conn))
-    return;
-
-  ctx->conn_state = QUIC_CONN_STATE_READY;
-
-  if (quicly_is_client (ctx->conn))
-    {
-      if (quic_quicly_notify_app_connected (ctx, SESSION_E_NONE))
-	quic_quicly_conn_app_init_failed (ctx, "notify app connected failed");
-    }
-  else
-    quic_quicly_on_quic_session_accepted (ctx);
-}
+static quic_quicly_rx_handler quic_quicly_rx_state_funcs[QUIC_QUICLY_RX_N_STATES] = {
+  quic_quicly_accept_connection,
+  quic_quicly_rx_state_ready,
+  quic_quicly_rx_state_handshake,
+  quic_quicly_rx_state_ready_vpp_crypto,
+  quic_quicly_rx_state_handshake_vpp_crypto,
+};
 
 static int
 quic_quicly_udp_session_rx_packets (session_t *us)
@@ -1960,121 +1908,105 @@ quic_quicly_udp_session_rx_packets (session_t *us)
   clib_thread_index_t thread_index = us->thread_index;
   quic_worker_ctx_t *wc = quic_wrk_ctx_get (qqm->qm, thread_index);
   session_handle_t udp_session_handle = session_handle (us);
-  u32 cur_deq, fifo_offset, max_packets, i, max_deq;
-  quic_ctx_t *ctx = NULL, *prev_ctx = NULL;
+  u32 fifo_offset, i, max_deq, left_deq, packets_num, full_len;
+  quic_ctx_t *ctx;
   quic_quicly_rx_packet_ctx_t *packet_ctx;
-  int rv = 0;
+  quic_quicly_rx_dgram_ctx_t *dgram_ctx;
+  int rv;
+  transport_connection_t *tc;
+  quicly_address_t src_addr;
+  svm_fifo_t *rx_fifo = us->rx_fifo;
+  u32 opaque = us->opaque;
+  quicly_context_t *quicly_ctx;
+  session_dgram_pre_hdr_t ph; /* only pre-header dgram because the session is connected */
 
   ASSERT (thread_index == vlib_get_thread_index ());
   ASSERT (vec_len (qqm->rx_packets[thread_index]) >= QUIC_QUICLY_RCV_MAX_PACKETS);
 
-  if (us->flags & SESSION_F_IS_MIGRATING)
+  if (PREDICT_FALSE (us->flags & SESSION_F_IS_MIGRATING))
     {
       QUIC_DBG (3, "RX on migrating udp session");
       return 0;
     }
 
-rx_start:
   max_deq = svm_fifo_max_dequeue (us->rx_fifo);
-  if (max_deq == 0)
+  if (PREDICT_FALSE (max_deq < SESSION_CONN_HDR_LEN))
     {
       return 0;
     }
-
+  left_deq = max_deq;
   fifo_offset = 0;
-  max_packets = QUIC_QUICLY_RCV_MAX_PACKETS;
 
-  for (i = 0; i < max_packets; i++)
+  /* we can do it here because the session is connected */
+  tc = session_get_transport (us);
+  quic_build_sockaddr (&src_addr.sa, &tc->rmt_ip, tc->rmt_port, tc->is_ip4);
+
+  ctx = quic_quicly_get_quic_ctx (opaque, thread_index);
+  ASSERT (!quic_ctx_is_stream (ctx));
+  quicly_ctx = quic_quicly_get_quicly_ctx_from_ctx (ctx);
+
+rx_start:
+
+  packets_num = 0;
+
+  /* expect worst case 4 coalesced quic packets in udp datagram (1-RTT packet can be only the last
+   * because it doesn't have length field) */
+  for (i = 0; i < QUIC_QUICLY_RCV_MAX_DGRAMS && packets_num < (QUIC_QUICLY_RCV_MAX_PACKETS - 4) &&
+	      left_deq > SESSION_CONN_HDR_LEN;
+       i++)
     {
-      packet_ctx = vec_elt_at_index (qqm->rx_packets[thread_index], i);
-      packet_ctx->thread_index = UINT32_MAX;
-      packet_ctx->ctx_index = UINT32_MAX;
-      packet_ctx->ptype = QUIC_PACKET_TYPE_DROP;
-
-      cur_deq = max_deq - fifo_offset;
-
-      if (cur_deq < SESSION_CONN_HDR_LEN)
+      dgram_ctx = vec_elt_at_index (qqm->rx_dgrams[thread_index], i);
+      rv = svm_fifo_peek (rx_fifo, fifo_offset, sizeof (ph), (u8 *) &ph);
+      ASSERT (rv == sizeof (ph));
+      ASSERT (ph.data_offset == 0);
+      full_len = ph.data_length + SESSION_CONN_HDR_LEN;
+      if (full_len > left_deq)
 	{
-	  if (cur_deq == 0)
-	    {
-	      max_packets = i;
-	      break;
-	    }
-	  fifo_offset = max_deq;
-	  max_packets = i + 1;
-	  QUIC_ERR ("Fifo %d < header size in RX", cur_deq);
+	  QUIC_DBG (3, "Not enough data in fifo RX");
+	  left_deq = 0;
 	  break;
 	}
-      rv = quic_quicly_process_one_rx_packet (us, fifo_offset, packet_ctx);
-      if (packet_ctx->ptype != QUIC_PACKET_TYPE_MIGRATE)
-	{
-	  fifo_offset += SESSION_CONN_HDR_LEN + packet_ctx->ph.data_length;
-	}
+      fifo_offset += SESSION_CONN_HDR_LEN;
+      left_deq -= full_len;
+      rv = quic_quicly_process_one_rx_dgram (ctx, quicly_ctx, rx_fifo, ph.data_length, fifo_offset,
+					     &packets_num, dgram_ctx, udp_session_handle);
+      fifo_offset += ph.data_length;
       if (rv)
-	{
-	  max_packets = i + 1;
-	  break;
-	}
+	break;
     }
+  quic_increment_counter (qqm->qm, QUIC_ERROR_RX_PACKETS, packets_num);
 
-  for (i = 0; i < max_packets; i++)
+  for (i = 0; i < packets_num; i++)
     {
       packet_ctx = vec_elt_at_index (qqm->rx_packets[thread_index], i);
-      switch (packet_ctx->ptype)
+      ctx = quic_quicly_get_quic_ctx (opaque, thread_index);
+      rv = quic_quicly_rx_state_funcs[ctx->opaque](ctx, packet_ctx, &src_addr.sa);
+      if (PREDICT_FALSE (rv))
 	{
-	case QUIC_PACKET_TYPE_RECEIVE:
-	  ctx = quic_quicly_get_quic_ctx (packet_ctx->ctx_index, thread_index);
-	  /* FIXME: Process return value and handle errors. */
-	  quic_quicly_receive_a_packet (ctx, packet_ctx);
-	  break;
-	case QUIC_PACKET_TYPE_ACCEPT:
-	  /* FIXME: Process return value and handle errors. */
-	  quic_quicly_accept_connection (packet_ctx);
-	  break;
-	case QUIC_PACKET_TYPE_RESET:
-	  /* FIXME: Process return value and handle errors. */
-	  quic_quicly_reset_connection (udp_session_handle, packet_ctx);
-	  break;
+	  /* connection closed? */
+	  if (rv == QUIC_QUICLY_RX_ERROR_CRITICAL)
+	    return -1;
+	  /* otherwise stop processing and send response */
+	  left_deq = 0;
+	  goto send;
 	}
     }
-  ctx = prev_ctx = NULL;
-  for (i = 0; i < max_packets; i++)
+
+send:
+  /* pool might grow */
+  ctx = quic_quicly_get_quic_ctx (opaque, thread_index);
+  if (PREDICT_TRUE (ctx->conn != NULL))
     {
-      packet_ctx = vec_elt_at_index (qqm->rx_packets[thread_index], i);
-      prev_ctx = ctx;
-      switch (packet_ctx->ptype)
-	{
-	case QUIC_PACKET_TYPE_RECEIVE:
-	  ctx = quic_quicly_get_quic_ctx (packet_ctx->ctx_index, packet_ctx->thread_index);
-	  if (ctx->conn_state <= QUIC_CONN_STATE_HANDSHAKE)
-	    {
-	      quic_quicly_try_establish (ctx);
-	      ctx = quic_quicly_get_quic_ctx (packet_ctx->ctx_index, packet_ctx->thread_index);
-	    }
-	  break;
-	case QUIC_PACKET_TYPE_ACCEPT:
-	  ctx = quic_quicly_get_quic_ctx (packet_ctx->ctx_index, packet_ctx->thread_index);
-	  break;
-	default:
-	  continue; /* this exits the for loop since other packet types are
-		     * necessarily the last in the batch */
-	}
-      if (ctx != prev_ctx)
-	{
-	  ASSERT (!quic_ctx_is_stream (ctx));
-	  if (quicly_get_first_timeout (ctx->conn) <= wc->time_now)
-	    quic_quicly_send_packets (ctx);
-	  else
-	    quic_quicly_reschedule_ctx (ctx);
-	}
+      if (quicly_get_first_timeout (ctx->conn) <= wc->time_now)
+	quic_quicly_send_packets (ctx);
+      else
+	quic_quicly_reschedule_ctx (ctx);
     }
 
-  /* session alloc might have happened, so get session again */
-  us = session_get_from_handle (udp_session_handle);
-  svm_fifo_dequeue_drop (us->rx_fifo, fifo_offset);
-
-  if (svm_fifo_max_dequeue (us->rx_fifo))
+  if (left_deq > SESSION_CONN_HDR_LEN)
     goto rx_start;
+
+  svm_fifo_dequeue_drop (rx_fifo, fifo_offset);
 
   return 0;
 }
@@ -2095,12 +2027,24 @@ quic_quicly_ctx_attribute (quic_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *a
     {
     case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
       {
+	u32 requested = attr->tls_peer_cert.flags;
+
+	attr->tls_peer_cert.cert = 0;
+	attr->tls_peer_cert.chain = 0;
+	attr->tls_peer_cert.flags = 0;
+
+	if (!requested)
+	  requested = TLS_CERT_F_LEAF;
+	if (!(requested & TLS_CERT_F_LEAF))
+	  return -1;
+
 	if (quic_ctx_is_stream (ctx))
 	  ctx = quic_quicly_get_quic_ctx (ctx->quic_connection_ctx_id, ctx->c_thread_index);
 	X509 *peer_cert = quic_quicly_crypto_get_peer_cert (ctx);
 	if (peer_cert)
 	  {
 	    attr->tls_peer_cert.cert = peer_cert;
+	    attr->tls_peer_cert.flags = TLS_CERT_F_LEAF;
 	    return 0;
 	  }
 	return -1;
@@ -2173,22 +2117,17 @@ const static quic_engine_vft_t quic_quicly_engine_vft = {
   .proto_on_reset = quic_quicly_on_app_reset,
   .transport_closed = quic_quicly_transport_closed,
   .ctx_attribute = quic_quicly_ctx_attribute,
+  .conn_tx_timer_expired = quic_quicly_tx_timer_expired,
 };
 
 static clib_error_t *
 quic_quicly_init (vlib_main_t *vm)
 {
-  quic_register_engine_fn register_engine;
+  clib_error_t *err = quic_plugin_exports_init (&quic_mvt);
+  if (err)
+    return err;
 
-  register_engine =
-    vlib_get_plugin_symbol ("quic_plugin.so", "quic_register_engine");
-  if (register_engine == 0)
-    {
-      clib_warning ("quic_plugin.so not loaded...");
-      return clib_error_return (0, "Unable to get plugin symbol: "
-				   "'quic_register_engine'");
-    }
-  (*register_engine) (&quic_quicly_engine_vft, QUIC_ENGINE_QUICLY);
+  quic_mvt.register_engine (&quic_quicly_engine_vft, QUIC_ENGINE_QUICLY);
 
   return 0;
 }

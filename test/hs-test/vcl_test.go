@@ -13,13 +13,13 @@ import (
 )
 
 func init() {
-	RegisterVethTests(XEchoVclClientUdpTest, XEchoVclClientTcpTest, XEchoVclServerUdpTest, VclQuicUnidirectionalStreamTest,
-		XEchoVclServerTcpTest, VclEchoTcpTest, VclEchoUdpTest, VclHttpPostTest, VclClUdpDscpTest,
+	RegisterVclTests(XVperfVclClientUdpTest, XVperfVclClientTcpTest, XVperfVclServerUdpTest, VclQuicUnidirectionalStreamTest,
+		XVperfVclServerTcpTest, VclVperfTcpTest, VclVperfUdpTest, VclHttpPostTest, VclClUdpDscpTest,
 		VclQuicBidirectionalStreamTest, VclQuicUnidirectionalStreamClientResetTest,
 		VclQuicUnidirectionalStreamServerResetTest, VclQuicBidirectionalStreamClientResetTest,
 		VclQuicBidirectionalStreamServerResetTest, VclQuicClientCloseConnectionTest, VclQuicServerCloseConnectionTest,
 		VclDtlsOverMTUTest, VclRetryAttachTest)
-	RegisterVethMWTests(VclQuicUnidirectionalStreamsMWTest)
+	RegisterVclMWTests(VclQuicUnidirectionalStreamsMWTest)
 }
 
 func vclGetLabelValue(output, label string) (int, error) {
@@ -50,44 +50,44 @@ func getVclConfig(c *Container, ns_id_optional ...string) string {
 	return s.Close().ToString()
 }
 
-func XEchoVclClientUdpTest(s *VethsSuite) {
-	testXEchoVclClient(s, "udp")
+func XVperfVclClientUdpTest(s *VclSuite) {
+	testXVperfVclClient(s, "udp")
 }
 
-func XEchoVclClientTcpTest(s *VethsSuite) {
-	testXEchoVclClient(s, "tcp")
+func XVperfVclClientTcpTest(s *VclSuite) {
+	testXVperfVclClient(s, "tcp")
 }
 
-func testXEchoVclClient(s *VethsSuite, proto string) {
+func testXVperfVclClient(s *VclSuite, proto string) {
 	s.SetupAppContainers()
 
 	serverVpp := s.Containers.ServerVpp.VppInstance
 
-	serverVpp.Vppctl("test echo server uri %s://%s/%s fifo-size 64k", proto, s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	serverVpp.Vppctl("vperf server uri %s://%s/%s fifo-size 64k", proto, s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
 
-	echoClnContainer := s.GetTransientContainerByName("client-app")
-	echoClnContainer.CreateFile("/vcl.conf", getVclConfig(echoClnContainer))
+	vperfClnContainer := s.GetTransientContainerByName("client-app")
+	vperfClnContainer.CreateFile("/vcl.conf", getVclConfig(vperfClnContainer))
 
-	testClientCommand := fmt.Sprintf("vcl_test_client -N 100 -p %s %s %s 2>&1 | tee %s",
-		proto, s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1, VclTestClnLogFileName(echoClnContainer))
+	testClientCommand := fmt.Sprintf("vperf_client -N 100 -p %s %s %s 2>&1 | tee %s",
+		proto, s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1, VclTestClnLogFileName(vperfClnContainer))
 	Log(testClientCommand)
-	echoClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	o, err := echoClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
+	vperfClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
+	o, err := vperfClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
 	AssertNil(err)
 	AssertNotContains(o, "aborting test")
 	Log(o)
 	AssertContains(o, "CLIENT RESULTS")
 }
 
-func XEchoVclServerUdpTest(s *VethsSuite) {
-	testXEchoVclServer(s, "udp")
+func XVperfVclServerUdpTest(s *VclSuite) {
+	testXVperfVclServer(s, "udp")
 }
 
-func XEchoVclServerTcpTest(s *VethsSuite) {
-	testXEchoVclServer(s, "tcp")
+func XVperfVclServerTcpTest(s *VclSuite) {
+	testXVperfVclServer(s, "tcp")
 }
 
-func testXEchoVclServer(s *VethsSuite, proto string) {
+func testXVperfVclServer(s *VclSuite, proto string) {
 	s.SetupAppContainers()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -99,7 +99,7 @@ func testXEchoVclServer(s *VethsSuite, proto string) {
 
 	srvAppCont.CreateFile("/vcl.conf", getVclConfig(srvVppCont))
 	srvAppCont.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	vclSrvCmd := fmt.Sprintf("vcl_test_server -p %s -B %s %s", proto, serverVethAddress, s.Ports.Port1)
+	vclSrvCmd := fmt.Sprintf("vperf_server -p %s -B %s %s", proto, serverVethAddress, s.Ports.Port1)
 	wg.Go(func() {
 		defer GinkgoRecover()
 		o, oErr, err := srvAppCont.ExecLineBuffered(ctx, true, vclSrvCmd)
@@ -108,16 +108,23 @@ func testXEchoVclServer(s *VethsSuite, proto string) {
 		AssertNil(err, o+oErr)
 	})
 
-	srvVppCont.VppInstance.WaitForApp("vcl_test_server", 3)
+	srvVppCont.VppInstance.WaitForApp("vperf_srv_vcl", 3)
 	clientVpp := s.Containers.ClientVpp.VppInstance
-	o := clientVpp.Vppctl("test echo client uri %s://%s/%s fifo-size 64k verbose bytes 2m", proto, serverVethAddress, s.Ports.Port1)
+	testBytes := ""
+	if proto == "udp" {
+		// Suppress the VCL server's one-byte migration probe; it can race
+		// the builtin client's teardown.
+		testBytes = " test-bytes"
+	}
+	o := clientVpp.Vppctl("vperf client uri %s://%s/%s fifo-size 64k verbose bytes 2m%s",
+		proto, serverVethAddress, s.Ports.Port1, testBytes)
 	cancel()
 	wg.Wait()
 	Log(o)
 	AssertContains(o, "Test finished at")
 }
 
-func testVclEcho(s *VethsSuite, proto string, extraArgs ...string) (string, string) {
+func testVclVperf(s *VclSuite, proto string, extraArgs ...string) (string, string) {
 	s.SetupAppContainers()
 
 	extras := ""
@@ -131,11 +138,11 @@ func testVclEcho(s *VethsSuite, proto string, extraArgs ...string) (string, stri
 
 	srvAppCont.CreateFile("/vcl.conf", getVclConfig(srvVppCont))
 	srvAppCont.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	vclSrvCmd := fmt.Sprintf("vcl_test_server -p %s -B %s %s > %s 2>&1",
+	vclSrvCmd := fmt.Sprintf("vperf_server -p %s -B %s %s > %s 2>&1",
 		proto, serverVethAddress, s.Ports.Port1, VclTestSrvLogFileName(srvAppCont))
 
 	srvAppCont.ExecServer(true, WrapCmdWithLineBuffering(vclSrvCmd))
-	srvVppCont.VppInstance.WaitForApp("vcl_test_server", 3)
+	srvVppCont.VppInstance.WaitForApp("vperf_srv_vcl", 3)
 
 	if proto == "quic" {
 		o := s.Containers.ServerVpp.VppInstance.Vppctl("show quic crypto context")
@@ -143,14 +150,14 @@ func testVclEcho(s *VethsSuite, proto string, extraArgs ...string) (string, stri
 		AssertNotEmpty(o)
 		AssertContains(o, "n_sub: 1")
 	}
-	echoClnContainer := s.GetTransientContainerByName("client-app")
-	echoClnContainer.CreateFile("/vcl.conf", getVclConfig(echoClnContainer))
+	vperfClnContainer := s.GetTransientContainerByName("client-app")
+	vperfClnContainer.CreateFile("/vcl.conf", getVclConfig(vperfClnContainer))
 
-	testClientCommand := fmt.Sprintf("vcl_test_client -X -S %s-p %s %s %s 2>&1 | tee %s",
-		extras, proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(echoClnContainer))
-	echoClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
+	testClientCommand := fmt.Sprintf("vperf_client -X -S %s-p %s %s %s 2>&1 | tee %s",
+		extras, proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(vperfClnContainer))
+	vperfClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
 
-	o, err := echoClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
+	o, err := vperfClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
 	Log("****** Client output:\n%s\n******", o)
 
 	oSrv, errSrv := srvAppCont.Exec(false, "cat %s", VclTestSrvLogFileName(srvAppCont))
@@ -162,16 +169,16 @@ func testVclEcho(s *VethsSuite, proto string, extraArgs ...string) (string, stri
 	return o, oSrv
 }
 
-func VclEchoTcpTest(s *VethsSuite) {
-	testVclEcho(s, "tcp")
+func VclVperfTcpTest(s *VclSuite) {
+	testVclVperf(s, "tcp")
 }
 
-func VclEchoUdpTest(s *VethsSuite) {
-	testVclEcho(s, "udp")
+func VclVperfUdpTest(s *VclSuite) {
+	testVclVperf(s, "udp")
 }
 
-func VclQuicUnidirectionalStreamTest(s *VethsSuite) {
-	_, oSrv := testVclEcho(s, "quic", "-N 1000")
+func VclQuicUnidirectionalStreamTest(s *VclSuite) {
+	_, oSrv := testVclVperf(s, "quic", "-N 1000")
 	AssertNotContains(oSrv, "ERROR: expected unidirectional stream")
 	minBytes, err := vclGetLabelValue(oSrv, "client tx bytes")
 	AssertNil(err)
@@ -180,10 +187,10 @@ func VclQuicUnidirectionalStreamTest(s *VethsSuite) {
 	AssertGreaterEqual(serverRxBytes, minBytes, "server receive less data")
 }
 
-func VclQuicUnidirectionalStreamsMWTest(s *VethsSuite) {
+func VclQuicUnidirectionalStreamsMWTest(s *VclSuite) {
 	s.CpusPerVppContainer = 3
 	s.SetupTest()
-	_, oSrv := testVclEcho(s, "quic", "-s 80 -q 10 -N 1000")
+	_, oSrv := testVclVperf(s, "quic", "-s 80 -q 10 -N 1000")
 	AssertNotContains(oSrv, "ERROR: expected unidirectional stream")
 	o := s.Containers.ClientVpp.VppInstance.Vppctl("show quic crypto context")
 	AssertEmpty(o)
@@ -191,8 +198,8 @@ func VclQuicUnidirectionalStreamsMWTest(s *VethsSuite) {
 	AssertEmpty(o)
 }
 
-func VclQuicBidirectionalStreamTest(s *VethsSuite) {
-	_, oSrv := testVclEcho(s, "quic", "-B -N 1000")
+func VclQuicBidirectionalStreamTest(s *VclSuite) {
+	_, oSrv := testVclVperf(s, "quic", "-B -N 1000")
 	minBytes, err := vclGetLabelValue(oSrv, "client tx bytes")
 	AssertNil(err)
 	serverRxBytes, err := vclGetLabelValue(oSrv, "rx bytes")
@@ -203,8 +210,8 @@ func VclQuicBidirectionalStreamTest(s *VethsSuite) {
 	AssertGreaterEqual(serverTxBytes, minBytes, "server send less data")
 }
 
-func VclQuicUnidirectionalStreamClientResetTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-N 1000 -t client-rst-stream")
+func VclQuicUnidirectionalStreamClientResetTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-N 1000 -t client-rst-stream")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oSrv, "invalid application error code")
 	serverRstCount, err := vclGetLabelValue(oSrv, "reset count")
@@ -215,8 +222,8 @@ func VclQuicUnidirectionalStreamClientResetTest(s *VethsSuite) {
 	AssertEqual(clientRstCount, 0, "client stream should not receive reset")
 }
 
-func VclQuicUnidirectionalStreamServerResetTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-N 1000 -t server-rst-stream")
+func VclQuicUnidirectionalStreamServerResetTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-N 1000 -t server-rst-stream")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oCln, "invalid application error code")
 	serverRstCount, err := vclGetLabelValue(oSrv, "reset count")
@@ -227,8 +234,8 @@ func VclQuicUnidirectionalStreamServerResetTest(s *VethsSuite) {
 	AssertEqual(clientRstCount, 1, "client stream should receive reset")
 }
 
-func VclQuicBidirectionalStreamClientResetTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-B -N 1000 -t client-rst-stream")
+func VclQuicBidirectionalStreamClientResetTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-B -N 1000 -t client-rst-stream")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oSrv, "invalid application error code")
 	serverRstCount, err := vclGetLabelValue(oSrv, "reset count")
@@ -239,8 +246,8 @@ func VclQuicBidirectionalStreamClientResetTest(s *VethsSuite) {
 	AssertEqual(clientRstCount, 0, "client stream should not receive reset")
 }
 
-func VclQuicBidirectionalStreamServerResetTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-B -N 1000 -t server-rst-stream")
+func VclQuicBidirectionalStreamServerResetTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-B -N 1000 -t server-rst-stream")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oCln, "invalid application error code")
 	serverRstCount, err := vclGetLabelValue(oSrv, "reset count")
@@ -251,8 +258,8 @@ func VclQuicBidirectionalStreamServerResetTest(s *VethsSuite) {
 	AssertEqual(clientRstCount, 1, "client stream should receive reset")
 }
 
-func VclQuicClientCloseConnectionTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-B -N 1000 -t client-close-conn")
+func VclQuicClientCloseConnectionTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-B -N 1000 -t client-close-conn")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oSrv, "invalid application error code")
 	serverCloseCount, err := vclGetLabelValue(oSrv, "close count")
@@ -263,8 +270,8 @@ func VclQuicClientCloseConnectionTest(s *VethsSuite) {
 	AssertEqual(clientCloseCount, 0, "client connection shloud not be closed by server")
 }
 
-func VclQuicServerCloseConnectionTest(s *VethsSuite) {
-	oCln, oSrv := testVclEcho(s, "quic", "-B -N 1000 -t server-close-conn")
+func VclQuicServerCloseConnectionTest(s *VclSuite) {
+	oCln, oSrv := testVclVperf(s, "quic", "-B -N 1000 -t server-close-conn")
 	AssertNotContains(oSrv, "ctrl session went away")
 	AssertNotContains(oCln, "invalid application error code")
 	serverCloseCount, err := vclGetLabelValue(oSrv, "close count")
@@ -275,11 +282,11 @@ func VclQuicServerCloseConnectionTest(s *VethsSuite) {
 	AssertEqual(clientCloseCount, 1, "client connection shloud be closed by server")
 }
 
-func VclHttpPostTest(s *VethsSuite) {
-	testVclEcho(s, "http")
+func VclHttpPostTest(s *VclSuite) {
+	testVclVperf(s, "http")
 }
 
-func VclDtlsOverMTUTest(s *VethsSuite) {
+func VclDtlsOverMTUTest(s *VclSuite) {
 	s.SetupAppContainers()
 	srvVppCont := s.Containers.ServerVpp
 	srvAppCont := s.Containers.ServerApp
@@ -287,58 +294,58 @@ func VclDtlsOverMTUTest(s *VethsSuite) {
 
 	srvAppCont.CreateFile("/vcl.conf", getVclConfig(srvVppCont))
 	srvAppCont.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	vclSrvCmd := fmt.Sprintf("vcl_test_server -p dtls -B %s %s > %s 2>&1",
+	vclSrvCmd := fmt.Sprintf("vperf_server -p dtls -B %s %s > %s 2>&1",
 		serverVethAddress, s.Ports.Port1, VclTestSrvLogFileName(srvAppCont))
 	srvAppCont.ExecServer(true, WrapCmdWithLineBuffering(vclSrvCmd))
-	srvVppCont.VppInstance.WaitForApp("vcl_test_server", 3)
+	srvVppCont.VppInstance.WaitForApp("vperf_srv_vcl", 3)
 
-	echoClnContainer := s.GetTransientContainerByName("client-app")
-	echoClnContainer.CreateFile("/vcl.conf", getVclConfig(echoClnContainer))
+	vperfClnContainer := s.GetTransientContainerByName("client-app")
+	vperfClnContainer.CreateFile("/vcl.conf", getVclConfig(vperfClnContainer))
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
-	testClientCommand := fmt.Sprintf("vcl_test_client -p dtls -N 1 -b 8192 %s %s 2>&1 | tee %s",
-		serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(echoClnContainer))
-	echoClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	_, err := echoClnContainer.ExecContext(ctx, true, WrapCmdWithLineBuffering(testClientCommand))
+	testClientCommand := fmt.Sprintf("vperf_client -p dtls -N 1 -b 8192 %s %s 2>&1 | tee %s",
+		serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(vperfClnContainer))
+	vperfClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
+	_, err := vperfClnContainer.ExecContext(ctx, true, WrapCmdWithLineBuffering(testClientCommand))
 	AssertNil(err)
 }
 
-func VclRetryAttachTest(s *VethsSuite) {
+func VclRetryAttachTest(s *VclSuite) {
 	testRetryAttach(s, "tcp")
 }
 
-func testRetryAttach(s *VethsSuite, proto string) {
+func testRetryAttach(s *VclSuite, proto string) {
 	s.SetupAppContainers()
 
 	srvVppContainer := s.GetTransientContainerByName("server-vpp")
-	echoSrvContainer := s.Containers.ServerApp
+	vperfSrvContainer := s.Containers.ServerApp
 	serverVethAddress := s.Interfaces.Server.Ip4AddressString()
 
-	echoSrvContainer.CreateFile("/vcl.conf", getVclConfig(echoSrvContainer))
-	echoSrvContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
+	vperfSrvContainer.CreateFile("/vcl.conf", getVclConfig(vperfSrvContainer))
+	vperfSrvContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
 
-	vclSrvCmd := fmt.Sprintf("vcl_test_server -p %s -B %s %s > %s 2>&1",
-		proto, serverVethAddress, s.Ports.Port1, VclTestSrvLogFileName(echoSrvContainer))
-	echoSrvContainer.ExecServer(true, WrapCmdWithLineBuffering(vclSrvCmd))
-	srvVppContainer.VppInstance.WaitForApp("vcl_test_server", 3)
+	vclSrvCmd := fmt.Sprintf("vperf_server -p %s -B %s %s > %s 2>&1",
+		proto, serverVethAddress, s.Ports.Port1, VclTestSrvLogFileName(vperfSrvContainer))
+	vperfSrvContainer.ExecServer(true, WrapCmdWithLineBuffering(vclSrvCmd))
+	srvVppContainer.VppInstance.WaitForApp("vperf_srv_vcl", 3)
 
 	Log("This whole test case can take around 3 minutes to run. Please be patient.")
-	Log("... Running first echo client test, before disconnect.")
+	Log("... Running first vperf client test, before disconnect.")
 
-	echoClnContainer := s.GetTransientContainerByName("client-app")
-	echoClnContainer.CreateFile("/vcl.conf", getVclConfig(echoClnContainer))
+	vperfClnContainer := s.GetTransientContainerByName("client-app")
+	vperfClnContainer.CreateFile("/vcl.conf", getVclConfig(vperfClnContainer))
 
-	testClientCommand := fmt.Sprintf("vcl_test_client -U -p %s %s %s 2>&1 | tee %s",
-		proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(echoClnContainer))
-	echoClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
-	o, err := echoClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
+	testClientCommand := fmt.Sprintf("vperf_client -U -p %s %s %s 2>&1 | tee %s",
+		proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(vperfClnContainer))
+	vperfClnContainer.AddEnvVar("VCL_CONFIG", "/vcl.conf")
+	o, err := vperfClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
 	AssertNil(err)
 	AssertNotContains(o, "aborting test")
 	Log(o)
 	Log("... First test ended. Stopping VPP server now.")
 
-	// Stop server-vpp-instance, start it again and then run vcl-test-client once more
+	// Stop server-vpp-instance, start it again and then run vperf_client once more
 	srvVppContainer.VppInstance.Disconnect()
 	srvVppContainer.VppInstance.Stop()
 
@@ -347,13 +354,13 @@ func testRetryAttach(s *VethsSuite, proto string) {
 	Log("... VPP server is starting again, so waiting for a bit.")
 	time.Sleep(30 * time.Second) // Wait a moment for the re-attachment to happen
 
-	Log("... Running second echo client test, after disconnect and re-attachment.")
-	testClientCommand = fmt.Sprintf("vcl_test_client -U -X -p %s %s %s 2>&1 | tee %s",
-		proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(echoClnContainer))
-	o, err = echoClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
+	Log("... Running second vperf client test, after disconnect and re-attachment.")
+	testClientCommand = fmt.Sprintf("vperf_client -U -X -p %s %s %s 2>&1 | tee %s",
+		proto, serverVethAddress, s.Ports.Port1, VclTestClnLogFileName(vperfClnContainer))
+	o, err = vperfClnContainer.Exec(true, WrapCmdWithLineBuffering(testClientCommand))
 	Log("****** Client output:\n%s\n******", o)
 
-	oSrv, errSrv := echoSrvContainer.Exec(false, "cat %s", VclTestSrvLogFileName(echoSrvContainer))
+	oSrv, errSrv := vperfSrvContainer.Exec(false, "cat %s", VclTestSrvLogFileName(vperfSrvContainer))
 	Log("****** Server output:\n%s\n******", oSrv)
 
 	AssertNil(err, o)
@@ -362,7 +369,7 @@ func testRetryAttach(s *VethsSuite, proto string) {
 	Log("Done.")
 }
 
-func VclClUdpDscpTest(s *VethsSuite) {
+func VclClUdpDscpTest(s *VclSuite) {
 	s.SetupAppContainers()
 
 	srvVppCont := s.Containers.ServerVpp
@@ -372,9 +379,9 @@ func VclClUdpDscpTest(s *VethsSuite) {
 	serverVethAddress := s.Interfaces.Server.Ip4AddressString()
 
 	// DSCP 40 - Class selector 5 - Signalling
-	vclSrvCmd := fmt.Sprintf("vcl_test_cl_udp -s %s -d 40", serverVethAddress)
+	vclSrvCmd := fmt.Sprintf("vperf_cl_udp -s %s -d 40", serverVethAddress)
 	srvAppCont.ExecServer(true, vclSrvCmd)
-	srvVppCont.VppInstance.WaitForApp("vcl_test_cl_udp", 3)
+	srvVppCont.VppInstance.WaitForApp("vperf_cl_udp", 3)
 
 	cliVppCont := s.Containers.ClientVpp
 	cliAppCont := s.Containers.ClientApp
@@ -382,11 +389,11 @@ func VclClUdpDscpTest(s *VethsSuite) {
 	cliAppCont.AddEnvVar("VCL_CONFIG", "/vcl.conf")
 	cliVppCont.VppInstance.Vppctl("arping %s %s", serverVethAddress, s.Interfaces.Client.VppName())
 
-	cliVppCont.VppInstance.Vppctl("trace add af-packet-input 10")
-	srvVppCont.VppInstance.Vppctl("trace add af-packet-input 10")
+	cliVppCont.VppInstance.Vppctl("trace add tap-input 10")
+	srvVppCont.VppInstance.Vppctl("trace add tap-input 10")
 
 	// DSCP 16 - Class selector 2 - Network operations
-	cliSrvCmd := fmt.Sprintf("vcl_test_cl_udp -c %s -d 16", serverVethAddress)
+	cliSrvCmd := fmt.Sprintf("vperf_cl_udp -c %s -d 16", serverVethAddress)
 	o, err := cliAppCont.Exec(true, cliSrvCmd)
 	AssertNil(err, o)
 

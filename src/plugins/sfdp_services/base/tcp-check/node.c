@@ -49,10 +49,9 @@ format_sfdp_tcp_check_trace (u8 *s, va_list *args)
 
 SFDP_SERVICE_DECLARE (drop)
 static_always_inline void
-update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
-		      sfdp_tcp_check_session_state_t *tcp_session,
-		      sfdp_session_t *session, f64 current_time, u8 dir,
-		      u16 *to_next, vlib_buffer_t **b, u32 *sf, u32 *nsf)
+update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant, u8 fsol_non_syn_security,
+		      sfdp_tcp_check_session_state_t *tcp_session, sfdp_session_t *session,
+		      f64 current_time, u8 dir, u16 *to_next, vlib_buffer_t **b, u32 *sf, u32 *nsf)
 {
   /* Parse the packet */
   /* TODO: !!! Broken with IP options !!! */
@@ -94,8 +93,29 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
   u8 flags = tcph->flags & SFDP_TCP_CHECK_TCP_FLAGS_MASK;
   u32 acknum = clib_net_to_host_u32 (tcph->ack_number);
   u32 seqnum = clib_net_to_host_u32 (tcph->seq_number);
+  u16 tcp_payload_len;
+  u16 tcp_hdr_len = tcp_header_bytes (tcph);
   u32 next_timeout = 0;
   u8 remove_session = 0;
+
+  if (session->type == SFDP_SESSION_TYPE_IP4)
+    {
+      u16 total_len = clib_net_to_host_u16 (ip4->length);
+      u16 ip_hdr_len = ip4_header_bytes (ip4);
+
+      /* Verify that computed tcp_payload_len does not underflow */
+      /* otherwise, clamp to zero */
+      tcp_payload_len =
+	(total_len > ip_hdr_len + tcp_hdr_len) ? total_len - ip_hdr_len - tcp_hdr_len : 0;
+    }
+  else
+    {
+      u16 payload_len = clib_net_to_host_u16 (ip6->payload_length);
+      u16 tcp_offset = (u8 *) tcph - (u8 *) (ip6 + 1);
+      tcp_payload_len =
+	(payload_len > tcp_offset + tcp_hdr_len) ? payload_len - tcp_offset - tcp_hdr_len : 0;
+    }
+
   if (PREDICT_FALSE (tcp_session->version != session->session_version))
     {
       tcp_session->version = session->session_version;
@@ -103,11 +123,22 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
       tcp_session->as_u64_0 = 0;
       if (flags != SFDP_TCP_CHECK_TCP_FLAGS_SYN)
 	{
-	  /* Abnormal, put the session in blocked state */
-	  session->bitmaps[SFDP_FLOW_FORWARD] = SFDP_SERVICE_MASK (drop);
-	  session->bitmaps[SFDP_FLOW_REVERSE] = SFDP_SERVICE_MASK (drop);
-	  sfdp_buffer (b[0])->service_bitmap = SFDP_SERVICE_MASK (drop);
-	  tcp_session->flags = SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED;
+	  if (fsol_non_syn_security)
+	    {
+	      /* Abnormal, put the session in blocked state */
+	      session->bitmaps[SFDP_FLOW_FORWARD] = SFDP_SERVICE_MASK (drop);
+	      session->bitmaps[SFDP_FLOW_REVERSE] = SFDP_SERVICE_MASK (drop);
+	      sfdp_buffer (b[0])->service_bitmap = SFDP_SERVICE_MASK (drop);
+	      tcp_session->flags = SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED;
+	      sf[0] = nsf[0] = SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED;
+	    }
+	  else
+	    {
+	      /* Abnormal, tag session for removal */
+	      sf[0] = nsf[0] = SFDP_TCP_CHECK_SESSION_FLAG_REMOVING;
+	      remove_session = 1;
+	    }
+	  goto out;
 	}
     }
   nsf[0] = (sf[0] = tcp_session->flags);
@@ -115,6 +146,11 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
     {
       if (sf[0] & SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED)
 	goto out;
+      if (sf[0] & SFDP_TCP_CHECK_SESSION_FLAG_REMOVING)
+	{
+	  remove_session = 1;
+	  goto out;
+	}
       if (flags & SFDP_TCP_CHECK_TCP_FLAGS_SYN)
 	{
 	  /* New session, must be a SYN otherwise bad */
@@ -143,7 +179,8 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
 	  /*If we were up, we are not anymore */
 	  nsf[0] &= ~SFDP_TCP_CHECK_SESSION_FLAG_ESTABLISHED;
 	  /*Seen our FIN, wait for the other FIN and for an ACK*/
-	  tcp_session->fin_num[SFDP_FLOW_FORWARD] = seqnum + 1;
+	  /*Account for tcp_payload_len, in case our FIN packets contain data payload*/
+	  tcp_session->fin_num[SFDP_FLOW_FORWARD] = seqnum + tcp_payload_len + 1;
 	  nsf[0] |= SFDP_TCP_CHECK_SESSION_FLAG_SEEN_FIN_INIT;
 	}
       if (flags & SFDP_TCP_CHECK_TCP_FLAGS_RST)
@@ -156,7 +193,14 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
   if (dir == SFDP_FLOW_REVERSE)
     {
       if (sf[0] & SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED)
-	goto out;
+	{
+	  goto out;
+	}
+      if (sf[0] & SFDP_TCP_CHECK_SESSION_FLAG_REMOVING)
+	{
+	  remove_session = 1;
+	  goto out;
+	}
       if (flags & SFDP_TCP_CHECK_TCP_FLAGS_SYN)
 	{
 	  if (sf[0] & SFDP_TCP_CHECK_SESSION_FLAG_WAIT_FOR_RESP_SYN)
@@ -179,7 +223,8 @@ update_state_one_pkt (sfdp_tw_t *tw, sfdp_tenant_t *tenant,
 	  /*If we were up, we are not anymore */
 	  nsf[0] &= ~SFDP_TCP_CHECK_SESSION_FLAG_ESTABLISHED;
 	  /* Seen our FIN, wait for the other FIN and for an ACK */
-	  tcp_session->fin_num[SFDP_FLOW_REVERSE] = seqnum + 1;
+	  /*Account for tcp_payload_len, in case our FIN packets contain data payload*/
+	  tcp_session->fin_num[SFDP_FLOW_REVERSE] = seqnum + tcp_payload_len + 1;
 	  nsf[0] |= SFDP_TCP_CHECK_SESSION_FLAG_SEEN_FIN_RESP;
 	}
       if (flags & SFDP_TCP_CHECK_TCP_FLAGS_RST)
@@ -209,11 +254,11 @@ out:
   if (remove_session)
     next_timeout = 0;
   else if (nsf[0] & SFDP_TCP_CHECK_SESSION_FLAG_ESTABLISHED)
-    next_timeout = tenant->timeouts[SFDP_TIMEOUT_TCP_ESTABLISHED];
+    next_timeout = tenant->timeouts[SFDP_TIMEOUT_INDEX (TCP_ESTABLISHED)];
   else if (nsf[0] & SFDP_TCP_CHECK_SESSION_FLAG_BLOCKED)
-    next_timeout = tenant->timeouts[SFDP_TIMEOUT_SECURITY];
+    next_timeout = tenant->timeouts[SFDP_TIMEOUT_INDEX (SECURITY)];
   else
-    next_timeout = tenant->timeouts[SFDP_TIMEOUT_EMBRYONIC];
+    next_timeout = tenant->timeouts[SFDP_TIMEOUT_INDEX (EMBRYONIC)];
 
   sfdp_session_timer_update_maybe_past (tw, SFDP_SESSION_TIMER (session),
 					current_time, next_timeout);
@@ -253,11 +298,11 @@ VLIB_NODE_FN (sfdp_tcp_check_node)
       tcp_session = vec_elt_at_index (vtcm->state, session_idx);
       tenant = sfdp_tenant_at_index (sfdp, sfdp_buffer (b[0])->tenant_index);
       if (sfdp_direction_from_flow_index (b[0]->flow_id) == SFDP_FLOW_FORWARD)
-	update_state_one_pkt (tw, tenant, tcp_session, session, current_time,
-			      SFDP_FLOW_FORWARD, to_next, b, sf, nsf);
+	update_state_one_pkt (tw, tenant, vtcm->fsol_non_syn_security, tcp_session, session,
+			      current_time, SFDP_FLOW_FORWARD, to_next, b, sf, nsf);
       else
-	update_state_one_pkt (tw, tenant, tcp_session, session, current_time,
-			      SFDP_FLOW_REVERSE, to_next, b, sf, nsf);
+	update_state_one_pkt (tw, tenant, vtcm->fsol_non_syn_security, tcp_session, session,
+			      current_time, SFDP_FLOW_REVERSE, to_next, b, sf, nsf);
       n_left -= 1;
       b += 1;
       to_next += 1;

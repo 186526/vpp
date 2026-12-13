@@ -129,7 +129,10 @@ done:
     bus->ops.free_device_info (vm, bus_dev_info);
 
   if (rv != VNET_DEV_OK && dev)
-    vnet_dev_process_call_op_no_rv (vm, dev, vnet_dev_free);
+    {
+      vnet_dev_process_quit (vm, dev);
+      vnet_dev_free (vm, dev);
+    }
   else if (dev)
     args->dev_index = dev->index;
 
@@ -219,12 +222,28 @@ vnet_dev_api_create_port_if (vlib_main_t *vm,
     }
 
   if (args->flags.e & VNET_DEV_PORT_F_QUEUE_PER_THREAD)
+    args->rx_queue_assignment = VNET_DEV_RX_QUEUE_ASSIGNMENT_QUEUE_PER_THREAD;
+
+  switch (args->rx_queue_assignment)
     {
-      if (args->num_rx_queues)
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_ROUND_ROBIN:
+      break;
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_QUEUE_PER_THREAD:
+      if (args->num_rx_queues > n_threads)
 	return VNET_DEV_ERR_INVALID_NUM_RX_QUEUES;
-      if (args->num_tx_queues)
+      if (args->num_tx_queues > n_threads)
 	return VNET_DEV_ERR_INVALID_NUM_TX_QUEUES;
-      args->num_rx_queues = args->num_tx_queues = n_threads;
+      if (args->num_rx_queues == 0)
+	args->num_rx_queues = n_threads;
+      if (args->num_tx_queues == 0)
+	args->num_tx_queues = n_threads;
+      break;
+    case VNET_DEV_RX_QUEUE_ASSIGNMENT_MAIN_THREAD_ONLY:
+      if (args->num_rx_queues && args->num_rx_queues != 1)
+	return VNET_DEV_ERR_INVALID_NUM_RX_QUEUES;
+      break;
+    default:
+      return VNET_DEV_ERR_INVALID_ARG;
     }
 
   if (args->num_rx_queues)
@@ -268,7 +287,7 @@ vnet_dev_api_create_port_if (vlib_main_t *vm,
   clib_memcpy (a.name, args->intf_name, sizeof (a.name));
   a.default_is_intr_mode = default_is_intr_mode;
   a.consistent_qp = (args->flags.n & VNET_DEV_PORT_F_CONSISTENT_QP) != 0;
-  a.queue_per_thread = (args->flags.n & VNET_DEV_PORT_F_QUEUE_PER_THREAD) != 0;
+  a.rx_queue_assignment = args->rx_queue_assignment;
 
   rv = vnet_dev_process_call_port_op_with_ptr (vm, port,
 					       vnet_dev_port_if_create, &a);
@@ -365,23 +384,24 @@ vnet_dev_api_port_del_sec_if (vlib_main_t *vm,
 }
 
 vnet_dev_rv_t
-vnet_dev_api_port_set_rss_key (vlib_main_t *vm,
-			       vnet_dev_api_port_set_rss_key_args_t *args)
+vnet_dev_api_port_set_rss_config (vlib_main_t *vm, vnet_dev_api_port_set_rss_config_args_t *args)
 {
   vnet_dev_port_t *port = 0;
   vnet_dev_t *dev = vnet_dev_by_index (args->dev_index);
   vnet_dev_rv_t rv = VNET_DEV_OK;
   vnet_dev_port_cfg_change_req_t req = {
-    .type = VNET_DEV_PORT_CFG_SET_RSS_KEY,
-    .rss_key = args->rss_key,
+    .type = VNET_DEV_PORT_CFG_SET_RSS_CONFIG,
+    .rss_config = args->rss_config,
   };
 
   if (!dev)
     return VNET_DEV_ERR_UNKNOWN_DEVICE;
 
-  log_debug (dev, "port %u rss_key %U", args->port_id,
-	     format_hex_bytes_no_wrap, args->rss_key.key,
-	     args->rss_key.length);
+  if (args->rss_config.set_key)
+    log_debug (dev, "port %u RSS key %U", args->port_id, format_hex_bytes_no_wrap,
+	       args->rss_config.key, args->rss_config.key_len);
+  if (args->rss_config.set_lut)
+    log_debug (dev, "port %u RSS LUT with %u entries", args->port_id, args->rss_config.lut_len);
 
   port = vnet_dev_get_port_by_id (dev, args->port_id);
   if (!port)
@@ -390,14 +410,14 @@ vnet_dev_api_port_set_rss_key (vlib_main_t *vm,
   rv = vnet_dev_port_cfg_change_req_validate (vm, port, &req);
   if (rv != VNET_DEV_OK)
     {
-      log_err (dev, "RSS key cannot be set");
+      log_err (dev, "RSS configuration is invalid");
       return rv;
     }
 
   rv = vnet_dev_process_port_cfg_change_req (vm, port, &req);
   if (rv != VNET_DEV_OK)
     {
-      log_err (dev, "device failed to set RSS key");
+      log_err (dev, "device failed to set RSS configuration");
       return rv;
     }
 

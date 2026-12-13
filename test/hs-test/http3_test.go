@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +19,16 @@ import (
 func init() {
 	RegisterH3Tests(Http3GetTest, Http3DownloadTest, Http3PostTest, Http3UploadTest, Http3ClientGetRepeatTest,
 		Http3ClientGetMultiplexingTest, Http3PeerResetStream, Http3ClientRequestIncompleteTest,
-		Http3MissingPseudoHeaderTest, Http3PseudoHeaderAfterRegularTest, Http3ReservedFrameTest,
-		Http3DataFrameOnCtrlStreamTest, Http3GoawayOnReqStreamTest, Http3SecondSettingsFrameTest,
-		Http3ReservedSettingsTest, Http3MissingSettingsTest, Http3SecondCtrlStreamTest, Http3CtrlStreamClosedTest,
+		Http3MissingPseudoHeaderTest, Http3MissingSchemePseudoHeaderTest, Http3MissingPathPseudoHeaderTest,
+		Http3MissingAuthorityPseudoHeaderTest, Http3ConnectWithSchemePathPseudoHeadersTest,
+		Http3PseudoHeaderAfterRegularTest, Http3ReservedFrameTest, Http3DataFrameOnCtrlStreamTest,
+		Http3GoawayOnReqStreamTest, Http3SecondSettingsFrameTest,
+		Http3ReservedSettingsTest, Http3MissingSettingsTest, Http3SecondCtrlStreamTest,
+		Http3SecondQpackDecoderStreamTest, Http3SecondQpackEncoderStreamTest, Http3CtrlStreamClosedTest,
 		Http3QpackDecompressionFailedTest, Http3ClientOpenPushStreamTest, Http3DataBeforeHeadersTest,
-		Http3StaticGetTest)
-	RegisterH3MWTests(Http3ClientFailedConnectMWTest)
+		Http3LongerDataThanContentLengthTest, Http3HalfClosedBeforeAllDataTest, Http3StaticGetTest,
+		Http3MaxHeaderListSizeTest, Http3ServerMemLeakTest, Http3ClientMemLeakTest)
+	RegisterH3MWTests(Http3ClientFailedConnectMWTest, Http3TsFifoMemPressureMWTest)
 	RegisterVethTests(Http3CliTest, Http3ClientPostTest, Http3ClientPostPtrTest)
 }
 
@@ -158,8 +163,6 @@ func Http3CliTest(s *VethsSuite) {
 }
 
 func Http3ClientFailedConnectMWTest(s *Http3Suite) {
-	var quicConfig Stanza
-	quicConfig.NewStanza("quic").Append("conn-timeout 8000").Close()
 	s.CpusPerVppContainer = 3
 	s.SetupTest()
 	vpp := s.Containers.Vpp.VppInstance
@@ -174,7 +177,9 @@ func Http3ClientFailedConnectMWTest(s *Http3Suite) {
 	cmd := fmt.Sprintf("http client http3 timeout 5 uri %s", uri)
 	o := vpp.Vppctl(cmd)
 	Log(o)
-	AssertContains(o, "timeout")
+	// depends who win race and timeout first, both outcomes are valid
+	connectFailed := strings.Contains(o, "timeout") || strings.Contains(o, "failed to connect")
+	AssertEqual(connectFailed, true)
 	// short wait for cleanup
 	time.Sleep(1 * time.Second)
 	o = vpp.Vppctl("show session verbose 2")
@@ -293,6 +298,27 @@ func Http3ClientPostPtrTest(s *VethsSuite) {
 	http3ClientPostFile(s, true)
 }
 
+func Http3MaxHeaderListSizeTest(s *Http3Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.VppAddr() + ":" + s.Ports.Port1
+	uri := "https://" + serverAddress
+	Log(vpp.Vppctl("http tps fifo-size 8k no-zc h3 uri " + uri))
+
+	conn := H3ClientConnect(serverAddress)
+	defer conn.CloseWithError(0, "")
+	h3c := (&http3.Transport{}).NewClientConn(conn)
+	req, err := http.NewRequest(http.MethodGet, uri+"/test_file_64", nil)
+	AssertNil(err)
+	req.Header = http.Header{"x-test": {strings.Repeat("A", 8192)}}
+	stream, err := h3c.OpenRequestStream(context.Background())
+	AssertNil(err)
+	err = stream.SendRequestHeader(req)
+	AssertNil(err)
+	resp, err := stream.ReadResponse()
+	Log(DumpHttpResp(resp, true))
+	AssertHttpStatus(resp, 431)
+}
+
 func Http3PeerResetStream(s *Http3Suite) {
 	vpp := s.Containers.Vpp.VppInstance
 	serverAddress := s.VppAddr() + ":" + s.Ports.Port1
@@ -362,13 +388,60 @@ func Http3ClientRequestIncompleteTest(s *Http3Suite) {
 }
 
 func Http3MissingPseudoHeaderTest(s *Http3Suite) {
-	// metod pseudo header is missing
+	// method pseudo header is missing
 	// server should reset stream with H3_MESSAGE_ERROR
 	http3SenInvalidReqExpectStreamError(
 		s,
 		[]byte{
 			0x01, 0x0D, 0x00, 0x00, 0xD7, 0x50, 0x01, 0x61,
 			0xC1, 0x23, 0x61, 0x62, 0x63, 0x01, 0x5A,
+		},
+		http3.ErrCodeMessageError)
+}
+
+func Http3MissingSchemePseudoHeaderTest(s *Http3Suite) {
+	// scheme pseudo header is missing
+	// server should reset stream with H3_MESSAGE_ERROR
+	http3SenInvalidReqExpectStreamError(
+		s,
+		[]byte{
+			0x01, 0x07, 0x00, 0x00, 0xD1, 0x50, 0x01, 0x61,
+			0xC1,
+		},
+		http3.ErrCodeMessageError)
+}
+
+func Http3MissingPathPseudoHeaderTest(s *Http3Suite) {
+	// path pseudo header is missing
+	// server should reset stream with H3_MESSAGE_ERROR
+	http3SenInvalidReqExpectStreamError(
+		s,
+		[]byte{
+			0x01, 0x07, 0x00, 0x00, 0xD1, 0xD7, 0x50, 0x01,
+			0x61,
+		},
+		http3.ErrCodeMessageError)
+}
+
+func Http3MissingAuthorityPseudoHeaderTest(s *Http3Suite) {
+	// authority pseudo header is missing
+	// server should reset stream with H3_MESSAGE_ERROR
+	http3SenInvalidReqExpectStreamError(
+		s,
+		[]byte{
+			0x01, 0x05, 0x00, 0x00, 0xD1, 0xD7, 0xC1,
+		},
+		http3.ErrCodeMessageError)
+}
+
+func Http3ConnectWithSchemePathPseudoHeadersTest(s *Http3Suite) {
+	// plain CONNECT request must omit scheme and path pseudo headers
+	// server should reset stream with H3_MESSAGE_ERROR
+	http3SenInvalidReqExpectStreamError(
+		s,
+		[]byte{
+			0x01, 0x08, 0x00, 0x00, 0xCF, 0xD7, 0xC1, 0x50,
+			0x01, 0x61,
 		},
 		http3.ErrCodeMessageError)
 }
@@ -388,6 +461,48 @@ func Http3PseudoHeaderAfterRegularTest(s *Http3Suite) {
 
 func Http3DataBeforeHeadersTest(s *Http3Suite) {
 	http3SendReqExpectConnError(s, []byte{0x00, 0x01, 0xEE}, http3.ErrCodeFrameUnexpected)
+}
+
+func Http3LongerDataThanContentLengthTest(s *Http3Suite) {
+	// content-length is 4, but DATA frame has 5 bytes
+	http3SendReqExpectConnError(
+		s,
+		[]byte{
+			0x01, 0x0B, 0x00, 0x00, 0xD4, 0xD7, 0xC1, 0x50,
+			0x01, 0x61, 0x54, 0x01, 0x34, 0x00, 0x05, 0x78,
+			0x78, 0x78, 0x78, 0x78,
+		},
+		http3.ErrCodeGeneralProtocolError)
+}
+
+func Http3HalfClosedBeforeAllDataTest(s *Http3Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.VppAddr() + ":" + s.Ports.Port1
+	Log(vpp.Vppctl("http tps no-zc h3 uri https://" + serverAddress))
+
+	conn := H3ClientConnect(serverAddress)
+	defer conn.CloseWithError(0, "")
+	stream, err := conn.OpenStream()
+	AssertNil(err)
+	// content-length is 5, but DATA frame has 4 bytes and then FIN
+	_, err = stream.Write([]byte{
+		0x01, 0x0B, 0x00, 0x00, 0xD4, 0xD7, 0xC1, 0x50,
+		0x01, 0x61, 0x54, 0x01, 0x35, 0x00, 0x04, 0x78,
+		0x78, 0x78, 0x78,
+	})
+	AssertNil(err)
+	AssertNil(stream.Close())
+
+	stream.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = stream.Read([]byte{0})
+	AssertNotNil(err, "expected stream reset")
+	Log(err)
+	expectedErr := quic.StreamError{
+		StreamID:  stream.StreamID(),
+		ErrorCode: quic.StreamErrorCode(http3.ErrCodeRequestIncomplete),
+		Remote:    true,
+	}
+	AssertMatchError(err, &expectedErr, "expected error code "+http3.ErrCodeRequestIncomplete.String())
 }
 
 func http3SendCtrlExpectConnError(s *Http3Suite, p []byte, expectedErrorCode http3.ErrCode) {
@@ -467,7 +582,7 @@ func Http3QpackDecompressionFailedTest(s *Http3Suite) {
 	http3SendReqExpectConnError(
 		s,
 		[]byte{
-			0x01, 0x00, 0x00, 0x00, 0xd1, 0xd7, 0x50, 0x09,
+			0x01, 0x12, 0x00, 0x00, 0xd1, 0xd7, 0x50, 0x09,
 			0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30, 0x2e,
 			0x31, 0xc1, 0xff, 0x24,
 		},
@@ -498,6 +613,18 @@ func Http3ClientOpenPushStreamTest(s *Http3Suite) {
 }
 
 func Http3SecondCtrlStreamTest(s *Http3Suite) {
+	http3SecondUniStreamExpectConnError(s, 0x00)
+}
+
+func Http3SecondQpackDecoderStreamTest(s *Http3Suite) {
+	http3SecondUniStreamExpectConnError(s, 0x03)
+}
+
+func Http3SecondQpackEncoderStreamTest(s *Http3Suite) {
+	http3SecondUniStreamExpectConnError(s, 0x02)
+}
+
+func http3SecondUniStreamExpectConnError(s *Http3Suite, streamType byte) {
 	vpp := s.Containers.Vpp.VppInstance
 	serverAddress := s.VppAddr() + ":" + s.Ports.Port1
 	Log(vpp.Vppctl("http tps no-zc h3 uri https://" + serverAddress))
@@ -505,10 +632,12 @@ func Http3SecondCtrlStreamTest(s *Http3Suite) {
 	conn := H3ClientConnect(serverAddress)
 	stream1, err := conn.OpenUniStream()
 	AssertNil(err)
-	stream1.Write([]byte{0x00})
+	_, err = stream1.Write([]byte{streamType})
+	AssertNil(err)
 	stream2, err := conn.OpenUniStream()
 	AssertNil(err)
-	stream2.Write([]byte{0x00})
+	_, err = stream2.Write([]byte{streamType})
+	AssertNil(err)
 	select {
 	case <-conn.Context().Done():
 		err := context.Cause(conn.Context())
@@ -546,4 +675,108 @@ func Http3CtrlStreamClosedTest(s *Http3Suite) {
 	case <-time.After(time.Second):
 		AssertNotNil(nil, "timeout")
 	}
+}
+
+func Http3TsFifoMemPressureMWTest(s *Http3Suite) {
+	var httpConfig Stanza
+	httpConfig.NewStanza("http").Append("first-segment-size 4m").Append("add-segment-size 4m").Close()
+	s.CpusPerVppContainer = 2
+
+	s.SetupTest(httpConfig)
+	vpp := s.Containers.Vpp.VppInstance
+	vpp.Container.Exec(false, "mkdir -p "+wwwRootPath)
+	serverAddress := "https://" + s.VppAddr() + ":" + s.Ports.Port1
+	resourceName := "/test_file_10M"
+	url := serverAddress + resourceName
+
+	fileName := wwwRootPath + resourceName
+	Log(vpp.Container.Exec(false, "fallocate -l 10MB "+fileName))
+	Log(vpp.Container.Exec(false, "ls -la "+fileName))
+	Log(vpp.Vppctl("http static server http3 cache-size 128m www-root " + wwwRootPath + " uri " + serverAddress))
+
+	s.Containers.Curl.ExtraRunningArgs = fmt.Sprintf("/usr/bin/slow_reader_h3.sh %s 1M 15", url)
+	s.Containers.Curl.Run()
+	Log(vpp.Vppctl("show session"))
+	stdout, _ := s.Containers.Curl.GetOutput()
+	Log(stdout)
+}
+
+func Http3ServerMemLeakTest(s *Http3Suite) {
+	s.SkipUnlessLeakCheck()
+
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.VppAddr() + ":" + s.Ports.Port1
+	vpp.Vppctl("http cli server http3-enabled uri https://" + serverAddress)
+	target := fmt.Sprintf("https://%s/show/version", serverAddress)
+
+	/* no goVPP less noise */
+	vpp.Disconnect()
+
+	/* warmup requests (FIB, pools) */
+	args := fmt.Sprintf("-k --max-time 10 --noproxy '*' --http3-only -z %s %s %s %s", target, target, target, target)
+	_, log := RunCurlContainer(s.Containers.Curl, args)
+	AssertContains(log, "HTTP/3 200")
+	for range 10 {
+		time.Sleep(time.Second * 1)
+		AssertNil(s.Containers.Curl.Start())
+	}
+
+	/* let's give it some time to clean up sessions, so pool elements can be reused and we have less noise */
+	time.Sleep(time.Second * 15)
+
+	vpp.EnableMemoryTrace()
+	traces1, err := vpp.GetMemoryTrace()
+	AssertNil(err, fmt.Sprint(err))
+
+	for range 10 {
+		time.Sleep(time.Second * 1)
+		AssertNil(s.Containers.Curl.Start())
+	}
+
+	/* let's give it some time to clean up sessions */
+	time.Sleep(time.Second * 15)
+
+	traces2, err := vpp.GetMemoryTrace()
+	AssertNil(err, fmt.Sprint(err))
+	vpp.MemLeakCheck(traces1, traces2)
+}
+
+func Http3ClientMemLeakTest(s *Http3Suite) {
+	s.SkipUnlessLeakCheck()
+
+	vpp := s.Containers.Vpp.VppInstance
+	serverAddress := s.HostAddr() + ":" + s.Ports.Port1
+
+	s.StartNginx()
+
+	uri := "https://" + serverAddress + "/64B"
+
+	/* no goVPP less noise */
+	vpp.Disconnect()
+
+	/* warmup requests (FIB, pools) */
+	cmd := fmt.Sprintf("http client verbose http3 uri %s", uri)
+	o := vpp.Vppctl(cmd)
+	AssertContains(o, "HTTP/3 200 OK")
+
+	/* let's give it some time to clean up sessions, so pool elements can be reused and we have less noise */
+	time.Sleep(time.Second * 15)
+
+	vpp.EnableMemoryTrace()
+	traces1, err := vpp.GetMemoryTrace()
+	AssertNil(err, fmt.Sprint(err))
+
+	o = vpp.Vppctl(cmd)
+	AssertContains(o, "HTTP/3 200 OK")
+
+	/* let's give it some time to clean up sessions */
+	time.Sleep(time.Second * 15)
+
+	traces2, err := vpp.GetMemoryTrace()
+	Log(vpp.Vppctl("show http"))
+	Log(vpp.Vppctl("show quic"))
+	Log(vpp.Vppctl("show quic crypto context"))
+	Log(vpp.Vppctl("show session verbose 2"))
+	AssertNil(err, fmt.Sprint(err))
+	vpp.MemLeakCheck(traces1, traces2)
 }

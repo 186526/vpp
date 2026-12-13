@@ -47,6 +47,15 @@ quic_get_engine_type (quic_engine_type_t requested,
   return engine_type;
 }
 
+__clib_export clib_error_t *
+quic_plugin_methods_vtable_init (quic_plugin_methods_t *m)
+{
+#define _(name) m->name = quic_##name;
+  foreach_quic_plugin_exported_method_name
+#undef _
+    return 0;
+}
+
 __clib_export void
 quic_register_engine (const quic_engine_vft_t *vft,
 		      quic_engine_type_t engine_type)
@@ -77,6 +86,7 @@ quic_connect_connection (transport_endpoint_cfg_t *tep)
   app_worker_t *app_wrk;
   application_t *app;
   transport_endpt_ext_cfg_t *ext_cfg;
+  transport_endpt_cfg_quic_t *qcfg;
   int error;
 
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
@@ -97,7 +107,6 @@ quic_connect_connection (transport_endpoint_cfg_t *tep)
   ctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
   ctx->udp_is_ip4 = sep->is_ip4;
   ctx->udp_session_handle = SESSION_INVALID_HANDLE;
-  ctx->timer_handle = QUIC_TIMER_HANDLE_INVALID;
   ctx->conn_state = QUIC_CONN_STATE_HANDSHAKE;
   ctx->listener_ctx_id = QUIC_CTX_INVALID_INDEX;
   ctx->client_opaque = sep->opaque;
@@ -129,9 +138,24 @@ quic_connect_connection (transport_endpoint_cfg_t *tep)
   ctx->ca_trust_index = ccfg->ca_trust_index;
   ctx->ckpair_index = ccfg->ckpair_index;
   ctx->tls_profile_index = ccfg->tls_profile_index;
+  ctx->connection_timeout = qm->connection_timeout;
+  ctx->max_streams_uni = (u32) 1 << 30;
+  ctx->max_streams_bidi = (u32) 1 << 30;
+  ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_QUIC);
+  if (ext_cfg)
+    {
+      qcfg = (transport_endpt_cfg_quic_t *) ext_cfg->data;
+      ctx->connection_timeout = qcfg->connection_timeout;
+      ctx->max_streams_uni = qcfg->max_streams_uni;
+      ctx->max_streams_bidi = qcfg->max_streams_bidi;
+    }
   error = quic_eng_crypto_context_acquire_connect (ctx);
   if (error)
-    return error;
+    {
+      vec_free (ctx->srv_hostname);
+      quic_ctx_free (qm, ctx);
+      return error;
+    }
 
   error = vnet_connect (cargs);
   if (error)
@@ -260,6 +284,7 @@ quic_start_listen (u32 quic_listen_session_index,
   u32 lctx_index;
   app_listener_t *app_listener;
   transport_endpt_ext_cfg_t *ext_cfg;
+  transport_endpt_cfg_quic_t *qcfg;
   int rv;
 
   sep = (session_endpoint_cfg_t *) tep;
@@ -311,6 +336,17 @@ quic_start_listen (u32 quic_listen_session_index,
   lctx->ca_trust_index = ccfg->ca_trust_index;
   lctx->ckpair_index = ccfg->ckpair_index;
   lctx->tls_profile_index = ccfg->tls_profile_index;
+  lctx->connection_timeout = qm->connection_timeout;
+  lctx->max_streams_uni = (u32) 1 << 30;
+  lctx->max_streams_bidi = (u32) 1 << 30;
+  ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_QUIC);
+  if (ext_cfg)
+    {
+      qcfg = (transport_endpt_cfg_quic_t *) ext_cfg->data;
+      lctx->connection_timeout = qcfg->connection_timeout;
+      lctx->max_streams_uni = qcfg->max_streams_uni;
+      lctx->max_streams_bidi = qcfg->max_streams_bidi;
+    }
   if ((rv = quic_eng_crypto_context_acquire_listen (lctx)))
     {
       vnet_unlisten_args_t a = {
@@ -393,9 +429,8 @@ quic_transfer_connection (u32 ctx_index, u32 dest_thread)
 
   clib_memcpy (temp_ctx, ctx, sizeof (quic_ctx_t));
 
-  quic_stop_ctx_timer (
-    &quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx);
-  QUIC_DBG (4, "Stopped timer for ctx %u", ctx->c_c_index);
+  quic_conn_timer_stop (&quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx,
+			QUIC_TIMER_TX);
   quic_eng_crypto_context_release (ctx->crypto_context_index, thread_index);
   quic_ctx_free (qm, ctx);
 
@@ -412,7 +447,6 @@ quic_udp_session_connected_callback (u32 quic_app_index, u32 ctx_index,
    * connects instantly. */
   struct sockaddr_in6 sa6;
   struct sockaddr *sa = (struct sockaddr *) &sa6;
-  socklen_t salen;
   transport_connection_t *tc;
   app_worker_t *app_wrk;
   quic_ctx_t *ctx;
@@ -445,10 +479,9 @@ quic_udp_session_connected_callback (u32 quic_app_index, u32 ctx_index,
   /* Init QUIC lib connection
    * Generate required sockaddr & salen */
   tc = session_get_transport (udp_session);
-  quic_build_sockaddr (sa, &salen, &tc->rmt_ip, tc->rmt_port, tc->is_ip4);
+  quic_build_sockaddr (sa, &tc->rmt_ip, tc->rmt_port, tc->is_ip4);
 
   ret = quic_eng_connect (ctx, ctx_index, thread_index, sa);
-  quic_eng_send_packets (ctx);
 
   return ret;
 }
@@ -474,11 +507,11 @@ quic_udp_session_cleanup_callback (session_t *udp_session,
     return;
 
   ctx = quic_ctx_get (udp_session->opaque, udp_session->thread_index);
-  quic_stop_ctx_timer (
-    &quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx);
-  QUIC_DBG (4, "Stopped timer for ctx %u", ctx->c_c_index);
+  quic_conn_timer_stop (&quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx,
+			QUIC_TIMER_TX);
   quic_eng_crypto_context_release (ctx->crypto_context_index,
 				   ctx->c_thread_index);
+  vec_free (ctx->srv_hostname);
   quic_ctx_free (qm, ctx);
 }
 
@@ -508,6 +541,16 @@ quic_udp_session_migrate_callback (session_t * s, session_handle_t new_sh)
   quic_transfer_connection (ctx->c_c_index, new_thread);
 }
 
+static_always_inline quic_ctx_t *
+quic_ctx_get_if_valid (u32 ctx_index, clib_thread_index_t thread_index)
+{
+  quic_worker_ctx_t *wrk_ctx = quic_wrk_ctx_get (&quic_main, thread_index);
+
+  if (pool_is_free_index (wrk_ctx->ctx_pool, ctx_index))
+    return 0;
+  return pool_elt_at_index (wrk_ctx->ctx_pool, ctx_index);
+}
+
 int
 quic_udp_session_accepted_callback (session_t * udp_session)
 {
@@ -517,8 +560,15 @@ quic_udp_session_accepted_callback (session_t * udp_session)
   session_t *udp_listen_session;
   clib_thread_index_t thread_index = vlib_get_thread_index ();
 
-  udp_listen_session =
-    listen_session_get_from_handle (udp_session->listener_handle);
+  /* The listener may already be gone: quic_stop_listen () unlistens the UDP
+   * session and frees both the listen session and its ctx, while an accept
+   * event queued on this worker can still be dispatched afterwards. */
+  udp_listen_session = session_get_from_handle_if_valid (udp_session->listener_handle);
+  if (PREDICT_FALSE (!udp_listen_session))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener session is gone", session_handle (udp_session));
+      return -1;
+    }
 
   ctx_index = quic_ctx_alloc (&quic_main, thread_index);
   ctx = quic_ctx_get (ctx_index, thread_index);
@@ -526,24 +576,41 @@ quic_udp_session_accepted_callback (session_t * udp_session)
   ctx->c_c_index = ctx_index;
   ctx->c_s_index = QUIC_SESSION_INVALID;
   ctx->udp_session_handle = session_handle (udp_session);
-  QUIC_DBG (2, "ACCEPTED UDP 0x%lx", ctx->udp_session_handle);
+  QUIC_DBG (2, "ACCEPTED UDP 0x%lx, listener %u", ctx->udp_session_handle,
+	    udp_listen_session->opaque);
   ctx->listener_ctx_id = udp_listen_session->opaque;
-  lctx = quic_ctx_get (udp_listen_session->opaque,
-		       udp_listen_session->thread_index);
+  lctx = quic_ctx_get_if_valid (ctx->listener_ctx_id, udp_listen_session->thread_index);
+  /* A freed slot is already caught above by the handle check; a slot reused by
+   * a different listener is caught by the session handle it records. */
+  if (PREDICT_FALSE (!lctx || !quic_ctx_is_listener (lctx) ||
+		     lctx->udp_session_handle != session_handle (udp_listen_session)))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener ctx %u is gone", ctx->udp_session_handle,
+		ctx->listener_ctx_id);
+      quic_ctx_free (&quic_main, ctx);
+      return -1;
+    }
   ctx->udp_is_ip4 = lctx->c_is_ip4;
   ctx->parent_app_id = lctx->parent_app_id;
+  ctx->connection_timeout = lctx->connection_timeout;
   ctx->crypto_owner_app_wrk_id = lctx->crypto_owner_app_wrk_id;
-  ctx->timer_handle = QUIC_TIMER_HANDLE_INVALID;
   ctx->conn_state = QUIC_CONN_STATE_OPENED;
   ctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
 
   ctx->crypto_engine = lctx->crypto_engine;
   ctx->ckpair_index = lctx->ckpair_index;
-  quic_eng_crypto_context_acquire_accept (ctx);
+  if (PREDICT_FALSE (quic_eng_crypto_context_acquire_accept (ctx)))
+    {
+      QUIC_DBG (2, "Rejecting UDP 0x%lx, listener %u has no crypto context",
+		ctx->udp_session_handle, ctx->listener_ctx_id);
+      quic_ctx_free (&quic_main, ctx);
+      return -1;
+    }
   udp_session->opaque = ctx_index;
   udp_session->session_state = SESSION_STATE_READY;
 
-  /* TODO timeout to delete these if they never connect */
+  quic_conn_timer_start (&quic_wrk_ctx_get (&quic_main, thread_index)->timer_wheel, ctx,
+			 QUIC_TIMER_ACCEPT, ctx->connection_timeout);
   return 0;
 }
 
@@ -610,7 +677,8 @@ quic_udp_session_tx_callback (session_t *udp_session)
 {
   quic_ctx_t *ctx;
   ctx = quic_ctx_get (udp_session->opaque, udp_session->thread_index);
-  return quic_eng_send_packets (ctx);
+  quic_eng_send_packets (ctx);
+  return 0;
 }
 
 always_inline void
@@ -759,6 +827,46 @@ quic_app_enable (quic_main_t *qm, u8 is_en)
   return 0;
 }
 
+static void
+quic_accept_timer_expired (u32 conn_index, clib_thread_index_t thread_index)
+{
+  quic_main_t *qm = &quic_main;
+  quic_ctx_t *ctx;
+
+  ctx = quic_ctx_get (conn_index, thread_index);
+  ASSERT (!quic_ctx_is_stream (ctx));
+  ASSERT (ctx->c_s_index == QUIC_SESSION_INVALID);
+  ASSERT (ctx->flags & QUIC_F_NO_APP_SESSION);
+  ctx->timers[QUIC_TIMER_TX] = QUIC_TIMER_HANDLE_INVALID;
+  ctx->conn_state = QUIC_CONN_STATE_CLOSED;
+  quic_disconnect_transport (ctx, qm->app_index);
+}
+
+static quic_timer_expiration_handler quic_timer_expiration_handlers[QUIC_N_TIMERS] = {
+  quic_accept_timer_expired,
+  quic_eng_connection_tx_timer_expired,
+};
+
+static void
+quic_expired_timers_dispatch (u32 *expired_timers)
+{
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  u32 conn_index;
+  quic_timers_t timer_id;
+  int i;
+#if QUIC_DEBUG
+  int64_t time_now = quic_wrk_ctx_get (&quic_main, vlib_get_thread_index ())->time_now;
+#endif
+
+  for (i = 0; i < vec_len (expired_timers); i++)
+    {
+      conn_index = expired_timers[i] & ((u32) (1 << (32 - QUIC_LOG2_TW_TIMERS_PER_OBJECT)) - 1);
+      timer_id = expired_timers[i] >> (32 - QUIC_LOG2_TW_TIMERS_PER_OBJECT);
+      QUIC_DBG (4, "timer_id %u expired for conn index %u at %ld", timer_id, conn_index, time_now);
+      quic_timer_expiration_handlers[timer_id](conn_index, thread_index);
+    }
+}
+
 static clib_error_t *
 quic_enable (vlib_main_t *vm, u8 is_en)
 {
@@ -767,7 +875,7 @@ quic_enable (vlib_main_t *vm, u8 is_en)
   quic_worker_ctx_t *qwc;
   clib_error_t *err;
   quic_ctx_t *ctx;
-  u64 i;
+  u32 i;
 
   qm->engine_type =
     quic_get_engine_type (QUIC_ENGINE_QUICLY, QUIC_ENGINE_OPENSSL);
@@ -797,6 +905,8 @@ quic_enable (vlib_main_t *vm, u8 is_en)
       pool_program_safe_realloc ((void **) &qwc->ctx_pool,
 				 QUIC_CTX_POOL_PER_THREAD_SIZE,
 				 CLIB_CACHE_LINE_BYTES);
+      quic_timer_initialize_wheel (&qwc->timer_wheel, quic_expired_timers_dispatch,
+				   vlib_time_now (vm));
     }
 
   QUIC_DBG (1, "Initializing quic engine to %s",

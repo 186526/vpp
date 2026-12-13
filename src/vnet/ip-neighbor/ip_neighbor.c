@@ -15,6 +15,7 @@
 #include <vnet/ip/ip46_address.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/adj/adj_mcast.h>
+#include <vnet/ethernet/ethernet.h>
 
 ip_neighbor_counters_t ip_neighbor_counters[] =
 {
@@ -84,8 +85,56 @@ ip_neighbor_counters_t ip_neighbor_counters[] =
  },
 };
 
+/*
+ * Per-interface counters for the events this module makes, one per type in
+ * foreach_ip_neighbor_if_counter_type. The stat segment name is what makes
+ * them readable from outside, and it is fixed here rather than built from the
+ * type name so that a rename of the C enumerator does not move the counter an
+ * operator's dashboard reads.
+ */
+vlib_simple_counter_main_t ip_neighbor_if_counters[N_IP_NEIGHBOR_IF_CTRS] = {
+#define _(a, b)                                                                                    \
+  [IP_NEIGHBOR_IF_CTR_##a] = {                                                                     \
+    .name = "ip neighbor " b,                                                                      \
+    .stat_segment_name = "/net/ip-neighbor/" b,                                                    \
+  },
+  foreach_ip_neighbor_if_counter_type
+#undef _
+};
+
 /** Pool for All IP neighbors */
 static ip_neighbor_t *ip_neighbor_pool;
+
+/*
+ * The modules watching neighbour destruction. A destroy notifies them before
+ * the entry leaves the pool, so state they keep for the entry is dropped with
+ * the lifetime of the entry it describes rather than the address it was keyed
+ * on, which a later entry can reuse.
+ */
+static ip_neighbor_destroy_cb_t *ip_neighbor_destroy_listeners;
+
+void
+ip_neighbor_destroy_register (ip_neighbor_destroy_cb_t fn)
+{
+  ip_neighbor_destroy_cb_t *listener;
+
+  vec_foreach (listener, ip_neighbor_destroy_listeners)
+    {
+      if (*listener == fn)
+	return;
+    }
+
+  vec_add1 (ip_neighbor_destroy_listeners, fn);
+}
+
+static void
+ip_neighbor_destroy_notify (const ip_neighbor_t *ipn)
+{
+  ip_neighbor_destroy_cb_t *listener;
+
+  vec_foreach (listener, ip_neighbor_destroy_listeners)
+    (*listener) (&ipn->ipn_key->ipnk_ip, ipn->ipn_key->ipnk_sw_if_index);
+}
 
 /** protocol specific lists of time sorted neighbors */
 index_t ip_neighbor_list_head[N_AF];
@@ -140,6 +189,8 @@ static ip_neighbor_db_t ip_neighbor_db[N_AF] = {
 #define IP_NEIGHBOR_INFO(...)                          \
     vlib_log_notice (ipn_logger, __VA_ARGS__);
 
+#define IP_NEIGHBOR_WARN(...) vlib_log_warn (ipn_logger, __VA_ARGS__);
+
 typedef enum ip_neighbor_flush_type_t_
 {
   IP_NBR_FLUSH_TYPE_DEFAULT,
@@ -161,10 +212,16 @@ ip_neighbor_get_index (const ip_neighbor_t * ipn)
   return (ipn - ip_neighbor_pool);
 }
 
+/*
+ * A touch is a confirmation: whatever made it saw the entry still answers for
+ * the MAC it holds. That also clears a refusal, because a learn that matches
+ * the entry's MAC is the data plane confirming the entry, and a rewrite from
+ * the control plane replaces the MAC the refusal was about.
+ */
 static void
 ip_neighbor_touch (ip_neighbor_t * ipn)
 {
-  ipn->ipn_flags &= ~IP_NEIGHBOR_FLAG_STALE;
+  ipn->ipn_flags &= ~(IP_NEIGHBOR_FLAG_STALE | IP_NEIGHBOR_FLAG_REFUSED);
 }
 
 static bool
@@ -211,9 +268,22 @@ ip_neighbor_list_remove (ip_neighbor_t * ipn)
       clib_llist_remove (ip_neighbor_elt_pool, ipne_anchor, elt);
 
       ipn->ipn_elt = ~0;
+
+      pool_put (ip_neighbor_elt_pool, elt);
     }
 }
 
+/*
+ * Every path that changes an entry's kind (dynamic vs static) ends here, which
+ * makes this the one place that keeps the age-list membership in step with the
+ * entry.
+ *
+ * That list is the age queue: the age process probes the entries on it and
+ * destroys the ones that stay silent, and ip_neighbor_force_reuse() takes its
+ * entries when the limit is reached. An entry on the list is therefore one VPP
+ * may remove on its own. Only dynamic entries go on it. A static entry was
+ * programmed by the control plane and is removed by it, so it is taken off.
+ */
 static void
 ip_neighbor_refresh (ip_neighbor_t * ipn)
 {
@@ -225,26 +295,28 @@ ip_neighbor_refresh (ip_neighbor_t * ipn)
   ipn->ipn_time_last_updated = vlib_time_now (vlib_get_main ());
   ipn->ipn_n_probes = 0;
 
-  if (ip_neighbor_is_dynamic (ipn))
+  if (!ip_neighbor_is_dynamic (ipn))
     {
-      if (~0 == ipn->ipn_elt)
-	/* first time insertion */
-	pool_get_zero (ip_neighbor_elt_pool, elt);
-      else
-	{
-	  /* already inserted - extract first */
-	  elt = pool_elt_at_index (ip_neighbor_elt_pool, ipn->ipn_elt);
-
-	  clib_llist_remove (ip_neighbor_elt_pool, ipne_anchor, elt);
-	}
-      head = pool_elt_at_index (ip_neighbor_elt_pool,
-				ip_neighbor_list_head[ip_neighbor_get_af
-						      (ipn)]);
-
-      elt->ipne_index = ip_neighbor_get_index (ipn);
-      clib_llist_add (ip_neighbor_elt_pool, ipne_anchor, elt, head);
-      ipn->ipn_elt = elt - ip_neighbor_elt_pool;
+      ip_neighbor_list_remove (ipn);
+      return;
     }
+
+  if (~0 == ipn->ipn_elt)
+    /* first time insertion */
+    pool_get_zero (ip_neighbor_elt_pool, elt);
+  else
+    {
+      /* already inserted - extract first */
+      elt = pool_elt_at_index (ip_neighbor_elt_pool, ipn->ipn_elt);
+
+      clib_llist_remove (ip_neighbor_elt_pool, ipne_anchor, elt);
+    }
+
+  head = pool_elt_at_index (ip_neighbor_elt_pool, ip_neighbor_list_head[ip_neighbor_get_af (ipn)]);
+
+  elt->ipne_index = ip_neighbor_get_index (ipn);
+  clib_llist_add (ip_neighbor_elt_pool, ipne_anchor, elt, head);
+  ipn->ipn_elt = elt - ip_neighbor_elt_pool;
 }
 
 static void
@@ -304,12 +376,131 @@ ip_neighbor_db_find (const ip_neighbor_key_t * key)
   return (NULL);
 }
 
+bool
+ip_neighbor_lookup (const ip_address_t *ip, u32 sw_if_index, mac_address_t *mac,
+		    ip_neighbor_flags_t *flags)
+{
+  ASSERT (0 == vlib_get_thread_index ());
+
+  if (ip_addr_version (ip) != AF_IP4 && ip_addr_version (ip) != AF_IP6)
+    return false;
+
+  const ip_neighbor_key_t key = {
+    .ipnk_ip = *ip,
+    .ipnk_sw_if_index = sw_if_index,
+  };
+  const ip_neighbor_t *ipn = ip_neighbor_db_find (&key);
+  if (!ipn)
+    return false;
+
+  *mac = *ip_neighbor_get_mac (ipn);
+  *flags = ipn->ipn_flags;
+  return true;
+}
+
+/*
+ * Find the neighbour for this address on any other interface that resolves
+ * through the same FIB table. Only that combination competes: two such
+ * neighbours each add a FIB_SOURCE_ADJ path for the same prefix into the same
+ * table, so the entry the control plane does not expect keeps pulling traffic
+ * to a device the address no longer lives on.
+ *
+ * The number of interfaces is small, so this costs one hash lookup per
+ * interface rather than a walk of every neighbour. Interfaces are indexed
+ * directly in ipndb_hash, which is what keeps the search that cheap.
+ */
+static ip_neighbor_t *
+ip_neighbor_db_find_other_sw_if (const ip_neighbor_key_t *key, u32 fib_index)
+{
+  ip_address_family_t af;
+  fib_protocol_t fproto;
+  uword **hashes;
+  u32 sw_if_index;
+
+  af = ip_addr_version (&key->ipnk_ip);
+
+  /*
+   * An interface without a table has no adj-fib, so nothing competes. An IPv6
+   * link-local address is scoped to its link and is expected to be identical
+   * on several interfaces, so it is not a conflict either.
+   */
+  if (INDEX_INVALID == fib_index)
+    return NULL;
+
+  if (AF_IP6 == af && ip6_address_is_link_local_unicast (&ip_addr_v6 (&key->ipnk_ip)))
+    return NULL;
+
+  fproto = ip_address_family_to_fib_proto (af);
+  hashes = ip_neighbor_db[af].ipndb_hash;
+
+  vec_foreach_index (sw_if_index, hashes)
+    {
+      ip_neighbor_key_t other;
+      uword *p;
+
+      if (sw_if_index == key->ipnk_sw_if_index || NULL == hashes[sw_if_index])
+	continue;
+
+      if (fib_table_get_index_for_sw_if_index (fproto, sw_if_index) != fib_index)
+	continue;
+
+      other = *key;
+      other.ipnk_sw_if_index = sw_if_index;
+
+      p = hash_get_mem (hashes[sw_if_index], &other);
+      if (p)
+	return ip_neighbor_get (p[0]);
+    }
+
+  return NULL;
+}
+
+/*
+ * The same address now has a neighbour on this interface and on another one
+ * that resolves through the same FIB table. Both add a FIB_SOURCE_ADJ path for
+ * the same prefix, so only one of them can be what the control plane intends,
+ * and from here there is no way to tell which. Coexistence is legitimate
+ * (test_arp_duplicates relies on it), so this reports the conflict and leaves
+ * the choice to the operator rather than guessing and blackholing traffic.
+ */
+static void
+ip_neighbor_report_other_sw_if (const ip_neighbor_key_t *key, u32 fib_index)
+{
+  ip_neighbor_t *other;
+
+  other = ip_neighbor_db_find_other_sw_if (key, fib_index);
+
+  if (NULL == other)
+    return;
+
+  IP_NEIGHBOR_WARN ("%U now has a neighbour on %U while one remains on %U "
+		    "with flags %U; two adj-fibs compete for the same prefix, "
+		    "delete the stale one with 'set ip neighbor delete'",
+		    format_ip_address, &key->ipnk_ip, format_vnet_sw_if_index_name,
+		    vnet_get_main (), key->ipnk_sw_if_index, format_vnet_sw_if_index_name,
+		    vnet_get_main (), other->ipn_key->ipnk_sw_if_index, format_ip_neighbor_flags,
+		    other->ipn_flags);
+}
+
 static u8
 ip_af_type_pfx_len (ip_address_family_t type)
 {
   return (type == AF_IP4 ? 32 : 128);
 }
 
+/*
+ * For a next hop in the table the interface is bound to, the count of
+ * neighbours per table and the FIB_SOURCE_ADJ lock of the table are held for
+ * as long as, and only for as long as, one of this module's adj fibs is in it.
+ * So both follow the entry, and the table is recorded with the entry: the
+ * table the interface is bound to is not where the entry is, once the
+ * interface moves to another table or stops being bound to one.
+ *
+ * An IPv6 link-local next hop is the exception, and no count is kept for it.
+ * Its entry goes in the interface's link-local table, which ip6_ll_table.c
+ * locks once while that table lives and unlocks when its last ND entry goes,
+ * so there is neither a count nor a lock here to follow it.
+ */
 static void
 ip_neighbor_adj_fib_add (ip_neighbor_t * ipn, u32 fib_index)
 {
@@ -350,6 +541,16 @@ ip_neighbor_adj_fib_add (ip_neighbor_t * ipn, u32 fib_index)
 				  ipn->ipn_key->ipnk_sw_if_index,
 				  ~0, 1, NULL, FIB_ROUTE_PATH_FLAG_NONE);
 
+      /*
+       * The table exists for the entry, not the other way around: an add that
+       * installed nothing holds no count and no lock, or the table is leaked
+       * with nothing left in it to release it.
+       */
+      if (FIB_NODE_INDEX_INVALID == ipn->ipn_fib_entry_index)
+	return;
+
+      ipn->ipn_fib_index = fib_index;
+
       vec_validate (ip_neighbor_db[af].ipndb_n_elts_per_fib, fib_index);
 
       ip_neighbor_db[af].ipndb_n_elts_per_fib[fib_index]++;
@@ -360,7 +561,7 @@ ip_neighbor_adj_fib_add (ip_neighbor_t * ipn, u32 fib_index)
 }
 
 static void
-ip_neighbor_adj_fib_remove (ip_neighbor_t * ipn, u32 fib_index)
+ip_neighbor_adj_fib_remove (ip_neighbor_t *ipn)
 {
   ip_address_family_t af;
 
@@ -376,39 +577,86 @@ ip_neighbor_adj_fib_remove (ip_neighbor_t * ipn, u32 fib_index)
 	    .ilp_addr = ip_addr_v6 (&ipn->ipn_key->ipnk_ip),
 	    .ilp_sw_if_index = ipn->ipn_key->ipnk_sw_if_index,
 	  };
+	  ipn->ipn_fib_entry_index = FIB_NODE_INDEX_INVALID;
 	  ip6_ll_table_entry_delete (&pfx);
 	}
       else
 	{
 	  fib_protocol_t fproto;
+	  fib_prefix_t pfx;
+	  u32 fib_index;
 
 	  fproto = ip_address_family_to_fib_proto (af);
+	  fib_index = ipn->ipn_fib_index;
 
-	  fib_prefix_t pfx = {
-	    .fp_len = ip_af_type_pfx_len (af),
-	    .fp_proto = fproto,
-	    .fp_addr = ip_addr_46 (&ipn->ipn_key->ipnk_ip),
-	  };
+	  ipn->ipn_fib_entry_index = FIB_NODE_INDEX_INVALID;
+	  ipn->ipn_fib_index = INDEX_INVALID;
 
-	  fib_table_entry_path_remove (fib_index,
-				       &pfx,
-				       FIB_SOURCE_ADJ,
-				       fib_proto_to_dpo (fproto),
-				       &pfx.fp_addr,
-				       ipn->ipn_key->ipnk_sw_if_index,
-				       ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
+	  if (INDEX_INVALID != fib_index)
+	    {
+	      pfx = (fib_prefix_t) {
+		.fp_len = ip_af_type_pfx_len (af),
+		.fp_proto = fproto,
+		.fp_addr = ip_addr_46 (&ipn->ipn_key->ipnk_ip),
+	      };
 
-	  ip_neighbor_db[af].ipndb_n_elts_per_fib[fib_index]--;
+	      fib_table_entry_path_remove (
+		fib_index, &pfx, FIB_SOURCE_ADJ, fib_proto_to_dpo (fproto), &pfx.fp_addr,
+		ipn->ipn_key->ipnk_sw_if_index, ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
 
-	  if (0 == ip_neighbor_db[af].ipndb_n_elts_per_fib[fib_index])
-	    fib_table_unlock (fib_index, fproto, FIB_SOURCE_ADJ);
+	      /*
+	       * the count belongs to the entry that was added, which is why it
+	       * is released against the table recorded then, and not against
+	       * the table the interface is bound to now: that binding can be
+	       * gone by the time the neighbour is.
+	       */
+	      ip_neighbor_db[af].ipndb_n_elts_per_fib[fib_index]--;
+
+	      if (0 == ip_neighbor_db[af].ipndb_n_elts_per_fib[fib_index])
+		fib_table_unlock (fib_index, fproto, FIB_SOURCE_ADJ);
+	    }
 	}
     }
 }
 
+/*
+ * A neighbour's rewrite is the ethernet header of the interface it is
+ * reachable through, so a neighbour only has meaning on an interface that
+ * ethernet_build_rewrite can build a rewrite for. An L3 tunnel is a hardware
+ * interface whose class builds an IP rewrite of its own and whose hw_instance
+ * is not an index into the ethernet interface pool, so ethernet_build_rewrite
+ * would return the header of an unrelated interface, of the wrong length for
+ * the tunnel. Such an interface also has no ARP or ND, so nothing is gained by
+ * installing the neighbour's rewrite on it.
+ */
+u8
+ip_neighbor_sw_if_index_has_ethernet_rewrite (u32 sw_if_index)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_hw_interface_t *hw;
+
+  if (!vnet_sw_interface_is_valid (vnm, sw_if_index))
+    return 0;
+
+  hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
+
+  return (NULL != ethernet_get_interface (&ethernet_main, hw->hw_if_index));
+}
+
+static adj_walk_rc_t ip_neighbor_mk_complete_walk (adj_index_t ai, void *ctx);
+
 static void
 ip_neighbor_mk_complete (adj_index_t ai, ip_neighbor_t * ipn)
 {
+  if (PREDICT_FALSE (
+	!ip_neighbor_sw_if_index_has_ethernet_rewrite (ipn->ipn_key->ipnk_sw_if_index)))
+    {
+      IP_NEIGHBOR_DBG ("not an ethernet interface, leaving the rewrite of "
+		       "adj %d alone",
+		       ai);
+      return;
+    }
+
   adj_nbr_update_rewrite (ai, ADJ_NBR_REWRITE_FLAG_COMPLETE,
 			  ethernet_build_rewrite (vnet_get_main (),
 						  ipn->
@@ -417,10 +665,35 @@ ip_neighbor_mk_complete (adj_index_t ai, ip_neighbor_t * ipn)
 						  ipn->ipn_mac.bytes));
 }
 
+/*
+ * Write the MAC and point the adjacencies of the neighbour at it.
+ *
+ * The MAC is the only input of the rewrite, so whoever writes it rebuilds the
+ * rewrites, and the entry is what says which of them belong to the neighbour.
+ */
+static void
+ip_neighbor_update_mac (ip_neighbor_t *ipn, const mac_address_t *mac)
+{
+  mac_address_copy (&ipn->ipn_mac, mac);
+
+  adj_nbr_walk_nh (ipn->ipn_key->ipnk_sw_if_index,
+		   ip_address_family_to_fib_proto (ip_neighbor_get_af (ipn)),
+		   &ip_addr_46 (&ipn->ipn_key->ipnk_ip), ip_neighbor_mk_complete_walk, ipn);
+}
+
 static void
 ip_neighbor_mk_incomplete (adj_index_t ai)
 {
   ip_adjacency_t *adj = adj_get (ai);
+
+  if (PREDICT_FALSE (
+	!ip_neighbor_sw_if_index_has_ethernet_rewrite (adj->rewrite_header.sw_if_index)))
+    {
+      IP_NEIGHBOR_DBG ("not an ethernet interface, leaving the rewrite of "
+		       "adj %d alone",
+		       ai);
+      return;
+    }
 
   adj_nbr_update_rewrite (ai,
 			  ADJ_NBR_REWRITE_FLAG_INCOMPLETE,
@@ -460,6 +733,14 @@ ip_neighbor_destroy (ip_neighbor_t * ipn)
 		   vlib_time_now (vlib_get_main ()),
 		   ip_neighbor_get_index (ipn));
 
+  /*
+   * The entry's own lifetime ends here, and so does anything a module keeps
+   * for it. The notification runs while the entry is still in the pool and
+   * its key is still allocated, so a listener reads the address and interface
+   * of the entry being destroyed rather than of one installed later.
+   */
+  ip_neighbor_destroy_notify (ipn);
+
   ip_neighbor_publish (ip_neighbor_get_index (ipn),
 		       IP_NEIGHBOR_EVENT_REMOVED);
 
@@ -467,10 +748,7 @@ ip_neighbor_destroy (ip_neighbor_t * ipn)
 		   ip_address_family_to_fib_proto (af),
 		   &ip_addr_46 (&ipn->ipn_key->ipnk_ip),
 		   ip_neighbor_mk_incomplete_walk, ipn);
-  ip_neighbor_adj_fib_remove
-    (ipn,
-     fib_table_get_index_for_sw_if_index
-     (ip_address_family_to_fib_proto (af), ipn->ipn_key->ipnk_sw_if_index));
+  ip_neighbor_adj_fib_remove (ipn);
 
   ip_neighbor_list_remove (ipn);
   ip_neighbor_db_remove (ipn);
@@ -521,18 +799,17 @@ ip_neighbor_alloc (const ip_neighbor_key_t * key,
   clib_memcpy (ipn->ipn_key, key, sizeof (*ipn->ipn_key));
 
   ipn->ipn_fib_entry_index = FIB_NODE_INDEX_INVALID;
+  ipn->ipn_fib_index = INDEX_INVALID;
   ipn->ipn_flags = flags;
   ipn->ipn_elt = ~0;
 
+  /* the entry carries its MAC before the db or an adjacency can name it */
   mac_address_copy (&ipn->ipn_mac, mac);
 
   ip_neighbor_db_add (ipn);
 
   /* ensure the adjacencies are complete before the adj-fib is created */
-  adj_nbr_walk_nh (
-    ipn->ipn_key->ipnk_sw_if_index,
-    ip_address_family_to_fib_proto (ip_addr_version (&ipn->ipn_key->ipnk_ip)),
-    &ip_addr_46 (&ipn->ipn_key->ipnk_ip), ip_neighbor_mk_complete_walk, ipn);
+  ip_neighbor_update_mac (ipn, mac);
 
   /* create the adj-fib. the entry in the FIB table for the peer's interface */
   if (!(ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY))
@@ -556,7 +833,7 @@ ip_neighbor_add (const ip_address_t * ip,
   ASSERT (0 == vlib_get_thread_index ());
 
   if (!vnet_sw_interface_is_valid (vnet_get_main (), sw_if_index))
-    return 0;
+    return (VNET_API_ERROR_INVALID_SW_IF_INDEX);
 
   fproto = ip_address_family_to_fib_proto (ip_addr_version (ip));
 
@@ -575,28 +852,104 @@ ip_neighbor_add (const ip_address_t * ip,
 		       format_ip_neighbor_flags, flags, format_mac_address_t,
 		       mac);
 
-      ip_neighbor_touch (ipn);
-
-      /* Refuse to over-write static neighbor entry. */
+      /*
+       * Refuse to over-write static neighbor entry. This runs before
+       * ip_neighbor_touch(), which would clear IP_NEIGHBOR_FLAG_STALE and
+       * reset ipn_n_probes: a refused learn does not confirm the entry it was
+       * refused by, or the refusal would extend the life of a stale entry
+       * through ip_neighbor_sweep().
+       */
       if (!(flags & IP_NEIGHBOR_FLAG_STATIC) &&
 	  (ipn->ipn_flags & IP_NEIGHBOR_FLAG_STATIC))
 	{
 	  /* if MAC address match, still check to send event */
 	  if (0 == mac_address_cmp (&ipn->ipn_mac, mac))
-	    goto check_customers;
-	  return -2;
+	    {
+	      ip_neighbor_touch (ipn);
+	      goto check_customers;
+	    }
+
+	  /*
+	   * The entry exists, it is static, and the new MAC differs. Refusing
+	   * is deliberate: a static entry is programmed by the control plane
+	   * and must be removed by it.
+	   *
+	   * Refusing is also the only choice that does not lose the event: a
+	   * complete adjacency hands the packet to the rewrite and never asks
+	   * ARP again, so this refusal is the last code path that sees the new
+	   * device at all. It therefore has to leave a record an operator can
+	   * find later, when the report from the site is a black hole and not
+	   * this log line. The flag marks the entry, so that 'show ip
+	   * neighbors' shows it as refused next to its neighbours instead of
+	   * looking exactly like one that resolves, and it stays set until the
+	   * control plane rewrites or deletes the entry, which is the only
+	   * thing that can clear the MAC. The counter is what survives the log
+	   * rate limit below.
+	   */
+	  ipn->ipn_flags |= IP_NEIGHBOR_FLAG_REFUSED;
+
+	  vlib_increment_simple_counter (&ip_neighbor_if_counters[IP_NEIGHBOR_IF_CTR_REFUSED],
+					 vlib_get_thread_index (), sw_if_index, 1);
+
+	  IP_NEIGHBOR_WARN ("static entry %U on %U not updated by learning "
+			    "with mac %U; it keeps mac %U and packets to it "
+			    "still go to that device",
+			    format_ip_address, ip, format_vnet_sw_if_index_name, vnet_get_main (),
+			    sw_if_index, format_mac_address_t, mac, format_mac_address_t,
+			    &ipn->ipn_mac);
+
+	  return (VNET_API_ERROR_ENTRY_ALREADY_EXISTS);
 	}
+
+      ip_neighbor_touch (ipn);
 
       /* A dynamic entry can become static, but not vice-versa.
        * i.e. since if it was programmed by the CP then it must
-       * be removed by the CP */
+       * be removed by the CP. The refresh below takes the promoted entry
+       * off the age list, so the age process no longer destroys it. */
       if ((flags & IP_NEIGHBOR_FLAG_STATIC) &&
 	  !(ipn->ipn_flags & IP_NEIGHBOR_FLAG_STATIC))
 	{
-	  ip_neighbor_list_remove (ipn);
 	  ipn->ipn_flags |= IP_NEIGHBOR_FLAG_STATIC;
 	  ipn->ipn_flags &= ~IP_NEIGHBOR_FLAG_DYNAMIC;
 	}
+
+      /*
+       * The adj-fib follows the flag, so a re-add that names the flag
+       * differently has to move the path with it: an operator who first
+       * pinned the address with no-fib-entry and then re-pins it without
+       * the flag is asking for the path, and one who adds the flag back is
+       * taking it away. Nothing else clears the flag, so this is the only
+       * place the two can disagree.
+       *
+       * Only a control-plane add is an instruction about the entry. A learn
+       * carries the dynamic flag alone, and a no-fib-entry address the
+       * operator programmed must not gain a path because a host on the link
+       * happened to speak.
+       */
+      if ((flags & IP_NEIGHBOR_FLAG_STATIC) && ((flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY) !=
+						(ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY)))
+	{
+	  ipn->ipn_flags ^= IP_NEIGHBOR_FLAG_NO_FIB_ENTRY;
+
+	  if (ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY)
+	    ip_neighbor_adj_fib_remove (ipn);
+	  else
+	    ip_neighbor_adj_fib_add (ipn,
+				     fib_table_get_index_for_sw_if_index (fproto, sw_if_index));
+	}
+
+      /*
+       * An entry can hold no adj-fib because the add that installed it was
+       * not given one: ip_neighbor_adj_fib_add() gives up and returns before
+       * recording an index when the table it names is gone. The allocation
+       * path does not run again for an existing entry, so a later add — or a
+       * table bind, which goes through ip_neighbor_walk_table_bind — is what
+       * puts the path in. An entry marked no-fib-entry is left as it is.
+       */
+      else if (FIB_NODE_INDEX_INVALID == ipn->ipn_fib_entry_index &&
+	       !(ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY))
+	ip_neighbor_adj_fib_add (ipn, fib_table_get_index_for_sw_if_index (fproto, sw_if_index));
 
       /*
        * prevent a DoS attack from the data-plane that
@@ -608,11 +961,7 @@ ip_neighbor_add (const ip_address_t * ip,
 	  goto check_customers;
 	}
 
-      mac_address_copy (&ipn->ipn_mac, mac);
-
-      adj_nbr_walk_nh (ipn->ipn_key->ipnk_sw_if_index, fproto,
-		       &ip_addr_46 (&ipn->ipn_key->ipnk_ip),
-		       ip_neighbor_mk_complete_walk, ipn);
+      ip_neighbor_update_mac (ipn, mac);
     }
   else
     {
@@ -626,6 +975,9 @@ ip_neighbor_add (const ip_address_t * ip,
 
       if (NULL == ipn)
 	return VNET_API_ERROR_LIMIT_EXCEEDED;
+
+      ip_neighbor_report_other_sw_if (&key,
+				      fib_table_get_index_for_sw_if_index (fproto, sw_if_index));
     }
 
   /* Update time stamp and flags. */
@@ -725,6 +1077,15 @@ ip_neighbor_update (vnet_main_t * vnm, adj_index_t ai)
   switch (adj->lookup_next_index)
     {
     case IP_LOOKUP_NEXT_ARP:
+      if (PREDICT_FALSE (
+	    !ip_neighbor_sw_if_index_has_ethernet_rewrite (adj->rewrite_header.sw_if_index)))
+	{
+	  IP_NEIGHBOR_DBG ("not an ethernet interface, leaving the rewrite of "
+			   "adj %d alone",
+			   ai);
+	  break;
+	}
+
       if (NULL != ipn)
 	{
 	  adj_nbr_walk_nh (adj->rewrite_header.sw_if_index,
@@ -801,6 +1162,7 @@ ip_neighbor_cmd (vlib_main_t * vm,
   mac_address_t mac = ZERO_MAC_ADDRESS;
   vnet_main_t *vnm = vnet_get_main ();
   ip_neighbor_flags_t flags;
+  clib_error_t *error = NULL;
   u32 sw_if_index = ~0;
   int is_add = 1, is_flush = 0;
   int count = 1;
@@ -847,7 +1209,23 @@ ip_neighbor_cmd (vlib_main_t * vm,
   while (count)
     {
       if (is_add)
-	ip_neighbor_add (&ip, &mac, sw_if_index, flags, NULL);
+	{
+	  int rv;
+
+	  rv = ip_neighbor_add (&ip, &mac, sw_if_index, flags, NULL);
+
+	  /*
+	   * Report the first refusal and keep going, so the entries after it
+	   * are still programmed: 'count N' adds a block of neighbours, and one
+	   * of them already being an operator-programmed static entry with
+	   * another MAC does not invalidate the rest. Dropping the return value
+	   * here told the operator the add happened when it did not.
+	   */
+	  if (rv && !error)
+	    error = clib_error_return_code (
+	      0, rv, 0, "%U with mac %U on %U: %U", format_ip_address, &ip, format_mac_address_t,
+	      &mac, format_vnet_sw_if_index_name, vnm, sw_if_index, format_vnet_api_errno, rv);
+	}
       else
 	ip_neighbor_del (&ip, sw_if_index);
 
@@ -857,7 +1235,7 @@ ip_neighbor_cmd (vlib_main_t * vm,
       --count;
     }
 
-  return NULL;
+  return error;
 }
 
 /*?
@@ -925,7 +1303,7 @@ ip_neighbor_sort (void *a1, void *a2)
 }
 
 static index_t *
-ip_neighbor_entries (u32 sw_if_index, ip_address_family_t af)
+ip_neighbor_entries (u32 sw_if_index, ip_address_family_t af, int (*sort) (void *, void *))
 {
   index_t *ipnis = NULL;
   ip_neighbor_t *ipn;
@@ -941,8 +1319,66 @@ ip_neighbor_entries (u32 sw_if_index, ip_address_family_t af)
 
 
   if (ipnis)
-    vec_sort_with_function (ipnis, ip_neighbor_sort);
+    vec_sort_with_function (ipnis, sort);
   return ipnis;
+}
+
+static walk_rc_t
+ip_neighbor_collect_index (index_t ipni, void *ctx)
+{
+  index_t **ipnis = ctx;
+
+  vec_add1 (*ipnis, ipni);
+  return WALK_CONTINUE;
+}
+
+static int
+ip_neighbor_sort_by_index (void *first, void *second)
+{
+  const index_t *first_index = first, *second_index = second;
+
+  return (*first_index > *second_index) - (*first_index < *second_index);
+}
+
+static index_t *
+ip_neighbor_interface_entries (u32 sw_if_index, ip_address_family_t af)
+{
+  index_t *ipnis = NULL;
+
+  if (af == N_AF)
+    {
+      ip_neighbor_walk (AF_IP4, sw_if_index, ip_neighbor_collect_index, &ipnis);
+      ip_neighbor_walk (AF_IP6, sw_if_index, ip_neighbor_collect_index, &ipnis);
+    }
+  else
+    ip_neighbor_walk (af, sw_if_index, ip_neighbor_collect_index, &ipnis);
+
+  /* The display comparator is not a total order. Give it the same ascending
+     pool-index input as the pool walk. */
+  vec_sort_with_function (ipnis, ip_neighbor_sort_by_index);
+  vec_sort_with_function (ipnis, ip_neighbor_sort);
+  return ipnis;
+}
+
+static int
+ip_neighbor_sort_by_age (void *a1, void *a2)
+{
+  index_t *ipni1 = a1, *ipni2 = a2;
+  ip_neighbor_t *ipn1, *ipn2;
+
+  ipn1 = ip_neighbor_get (*ipni1);
+  ipn2 = ip_neighbor_get (*ipni2);
+
+  if (ipn1->ipn_time_last_updated < ipn2->ipn_time_last_updated)
+    return -1;
+  if (ipn1->ipn_time_last_updated > ipn2->ipn_time_last_updated)
+    return 1;
+
+  /* two entries can carry the same timestamp, since the clock is read once
+   * per refresh; the index keeps the order of the display stable */
+  if (*ipni1 == *ipni2)
+    return 0;
+  return (*ipni1 < *ipni2 ? -1 : 1);
 }
 
 static clib_error_t *
@@ -950,21 +1386,27 @@ ip_neighbor_show_sorted_i (vlib_main_t * vm,
 			   unformat_input_t * input,
 			   vlib_cli_command_t * cmd, ip_address_family_t af)
 {
-  ip_neighbor_elt_t *elt, *head;
+  index_t *ipni, *ipnis;
   f64 now;
 
-  head = pool_elt_at_index (ip_neighbor_elt_pool, ip_neighbor_list_head[af]);
   now = vlib_time_now (vm);
 
   vlib_cli_output (vm, "%=12s%=40s%=6s%=20s%=24s", "Age", "IP", "Flags",
 		   "Ethernet", "Interface");
 
-  /* the list is time sorted, newest first, so start from the back
-   * and work forwards. Stop when we get to one that is alive */
-  clib_llist_foreach_reverse (ip_neighbor_elt_pool, ipne_anchor, head, elt, ({
-				vlib_cli_output (vm, "%U", format_ip_neighbor,
-						 now, elt->ipne_index);
-			      }));
+  /*
+   * The age list holds only the dynamic entries, so walking it would hide
+   * every static entry from this display. Reading the pool instead shows all
+   * of them and leaves the age list to the two things that remove entries
+   * from it.
+   */
+  ipnis = ip_neighbor_entries (~0, af, ip_neighbor_sort_by_age);
+
+  vec_foreach (ipni, ipnis)
+    {
+      vlib_cli_output (vm, "%U", format_ip_neighbor, now, *ipni);
+    }
+  vec_free (ipnis);
 
   return (NULL);
 }
@@ -983,7 +1425,10 @@ ip_neighbor_show_i (vlib_main_t * vm,
   (void) unformat_user (input, unformat_vnet_sw_interface, vnet_get_main (),
 			&sw_if_index);
 
-  ipnis = ip_neighbor_entries (sw_if_index, af);
+  if (sw_if_index == ~0)
+    ipnis = ip_neighbor_entries (sw_if_index, af, ip_neighbor_sort);
+  else
+    ipnis = ip_neighbor_interface_entries (sw_if_index, af);
   now = vlib_time_now (vm);
 
   if (ipnis)
@@ -1052,41 +1497,49 @@ VLIB_CLI_COMMAND (show_ip_neighbors_cmd_node, static) = {
   .path = "show ip neighbors",
   .function = ip_neighbor_show,
   .short_help = "show ip neighbors [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip4_neighbors_cmd_node, static) = {
   .path = "show ip4 neighbors",
   .function = ip4_neighbor_show,
   .short_help = "show ip4 neighbors [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip6_neighbors_cmd_node, static) = {
   .path = "show ip6 neighbors",
   .function = ip6_neighbor_show,
   .short_help = "show ip6 neighbors [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip_neighbor_cmd_node, static) = {
   .path = "show ip neighbor",
   .function = ip_neighbor_show,
   .short_help = "show ip neighbor [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip4_neighbor_cmd_node, static) = {
   .path = "show ip4 neighbor",
   .function = ip4_neighbor_show,
   .short_help = "show ip4 neighbor [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip6_neighbor_cmd_node, static) = {
   .path = "show ip6 neighbor",
   .function = ip6_neighbor_show,
   .short_help = "show ip6 neighbor [interface]",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip4_neighbor_sorted_cmd_node, static) = {
   .path = "show ip4 neighbor-sorted",
   .function = ip4_neighbor_show_sorted,
   .short_help = "show ip4 neighbor-sorted",
+  .is_mp_safe = 1,
 };
 VLIB_CLI_COMMAND (show_ip6_neighbor_sorted_cmd_node, static) = {
   .path = "show ip6 neighbor-sorted",
   .function = ip6_neighbor_show_sorted,
   .short_help = "show ip6 neighbor-sorted",
+  .is_mp_safe = 1,
 };
 
 static ip_neighbor_vft_t ip_nbr_vfts[N_AF];
@@ -1280,6 +1733,52 @@ ip_neighbor_flush (ip_address_family_t af, u32 sw_if_index,
   vec_free (ipnis);
 }
 
+/*
+ * Everything an interface resolves through a table that is being deleted.
+ *
+ * The entry is configuration for an interface bound to that table: it cannot
+ * resolve through any other one, nothing re-adds it, and its FIB_SOURCE_ADJ
+ * lock is one more reason the table would outlive the delete that lets go of
+ * it. Static entries go with the dynamic ones for the same reason.
+ *
+ * The caller still holds a lock of its own while this runs, so the table is
+ * there for the whole walk and the caller is left with a table to unlock.
+ */
+void
+ip_neighbor_flush_table (fib_protocol_t fproto, u32 fib_index)
+{
+  ip_address_family_t af;
+  index_t *ipnis = NULL, *ipni;
+  ip_neighbor_t *ipn;
+
+  af = ip_address_family_from_fib_proto (fproto);
+
+  IP_NEIGHBOR_DBG ("flush table: %U %u", format_fib_protocol, fproto, fib_index);
+
+  pool_foreach (ipn, ip_neighbor_pool)
+    {
+      if (ip_neighbor_get_af (ipn) == af && ipn->ipn_fib_index == fib_index)
+	vec_add1 (ipnis, ipn - ip_neighbor_pool);
+    }
+
+  vec_foreach (ipni, ipnis)
+    ip_neighbor_destroy (ip_neighbor_get (*ipni));
+  vec_free (ipnis);
+}
+
+bool
+ip_neighbor_fib_table_exists (ip_address_family_t af, u32 fib_index)
+{
+  /*
+   * The index is asked of the FIB pool, not of the table id hash: the table
+   * id is a name an operator chose and says nothing about which pool slot the
+   * table lives in. fib_table_get_or_null answers what is wanted here, whether
+   * this index still names a live table, for ~0, an index past the end of the
+   * pool and one whose table has been destroyed alike.
+   */
+  return (NULL != fib_table_get_or_null (fib_index, ip_address_family_to_fib_proto (af)));
+}
+
 walk_rc_t
 ip_neighbor_mark_one (index_t ipni, void *ctx)
 {
@@ -1385,14 +1884,68 @@ ip_neighbor_add_del_sw_interface (vnet_main_t *vnm, u32 sw_if_index,
 
   if (is_add)
     {
+      ip_neighbor_if_counter_type_t type;
+
       ip_neighbor_alloc_ctr (&ip_neighbor_counters[AF_IP4], sw_if_index);
       ip_neighbor_alloc_ctr (&ip_neighbor_counters[AF_IP6], sw_if_index);
+
+      /*
+       * Called for every interface as it appears, so a refusal is countable
+       * from the first learn on the interface rather than only after the
+       * first address is configured on it. The index is zeroed as well as
+       * validated: an interface that takes over an sw_if_index from a deleted
+       * one would otherwise inherit its refusal count, which is a false
+       * positive in the signal this adds.
+       */
+      FOREACH_IP_NEIGHBOR_IF_CTR (type)
+      {
+	vlib_validate_simple_counter (&ip_neighbor_if_counters[type], sw_if_index);
+	vlib_zero_simple_counter (&ip_neighbor_if_counters[type], sw_if_index);
+      }
     }
 
   return (NULL);
 }
 
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION (ip_neighbor_add_del_sw_interface);
+
+/*
+ * Whether any address still configured on the interface covers this
+ * neighbour, so that removing one address does not take the neighbour with it
+ * while a sibling address of the same prefix keeps the subnet reachable.
+ *
+ * ip_interface_address_del() unlinks the address being removed before the
+ * add/del callbacks run, so this sees only the surviving addresses.
+ */
+static bool
+ip_neighbor_sw_if_still_covers (const ip_neighbor_key_t *key)
+{
+  ip_address_family_t af;
+  ip_interface_address_t *ia = NULL;
+
+  af = ip_addr_version (&key->ipnk_ip);
+
+  if (AF_IP4 == af)
+    return (NULL != ip4_interface_address_matching_destination (
+		      &ip4_main, &ip_addr_v4 (&key->ipnk_ip), key->ipnk_sw_if_index, &ia));
+
+  return (NULL != ip6_interface_address_matching_destination (
+		    &ip6_main, &ip_addr_v6 (&key->ipnk_ip), key->ipnk_sw_if_index, &ia));
+}
+
+/*
+ * Whether an address covers this neighbour's address.
+ */
+static bool
+ip_neighbor_is_covered (const ip_neighbor_t *ipn, const ip_address_t *addr, u32 length)
+{
+  if (AF_IP4 == ip_addr_version (addr))
+    return ip4_destination_matches_route (&ip4_main, &ip_addr_v4 (&ipn->ipn_key->ipnk_ip),
+					  &ip_addr_v4 (addr), length);
+
+  return ip6_destination_matches_route (&ip6_main, &ip_addr_v6 (&ipn->ipn_key->ipnk_ip),
+					&ip_addr_v6 (addr), length);
+}
 
 typedef struct ip_neighbor_walk_covered_ctx_t_
 {
@@ -1409,31 +1962,31 @@ ip_neighbor_walk_covered (index_t ipni, void *arg)
 
   ipn = ip_neighbor_get (ipni);
 
-  if (AF_IP4 == ip_addr_version (&ctx->addr))
-    {
-      if (ip4_destination_matches_route (&ip4_main,
-					 &ip_addr_v4 (&ipn->ipn_key->ipnk_ip),
-					 &ip_addr_v4 (&ctx->addr),
-					 ctx->length) &&
-	  ip_neighbor_is_dynamic (ipn))
-	{
-	  vec_add1 (ctx->ipnis, ip_neighbor_get_index (ipn));
-	}
-    }
-  else if (AF_IP6 == ip_addr_version (&ctx->addr))
-    {
-      if (ip6_destination_matches_route (&ip6_main,
-					 &ip_addr_v6 (&ipn->ipn_key->ipnk_ip),
-					 &ip_addr_v6 (&ctx->addr),
-					 ctx->length) &&
-	  ip_neighbor_is_dynamic (ipn))
-	{
-	  vec_add1 (ctx->ipnis, ip_neighbor_get_index (ipn));
-	}
-    }
+  /*
+   * Static entries are included, unlike the dynamic-only admin-down flush.
+   * Deleting the address that covers a static neighbour is the only event
+   * left that can remove it: the interface-delete path flushes everything but
+   * only when the interface goes away. Left behind, it and its adj-fib /32
+   * outlive the address and keep pulling traffic to an interface the address
+   * no longer lives on.
+   *
+   * A static entry is operator configuration and nothing re-adds it, so it
+   * only goes when no surviving address on the interface still covers it.
+   * Several addresses from one prefix may be configured on one interface, and
+   * removing one of them must not discard neighbours the others still
+   * resolve. A dynamic entry recovers from the next packet, so it keeps
+   * going with the deleted address as it always has.
+   */
+  if (!ip_neighbor_is_covered (ipn, &ctx->addr, ctx->length))
+    return (WALK_CONTINUE);
+
+  if (!ip_neighbor_is_dynamic (ipn) && ip_neighbor_sw_if_still_covers (ipn->ipn_key))
+    return (WALK_CONTINUE);
+
+  vec_add1 (ctx->ipnis, ip_neighbor_get_index (ipn));
+
   return (WALK_CONTINUE);
 }
-
 
 /*
  * callback when an interface address is added or deleted
@@ -1517,7 +2070,6 @@ ip_neighbor_add_del_interface_address_v6 (ip6_main_t * im,
 typedef struct ip_neighbor_table_bind_ctx_t_
 {
   u32 new_fib_index;
-  u32 old_fib_index;
 } ip_neighbor_table_bind_ctx_t;
 
 static walk_rc_t
@@ -1525,22 +2077,43 @@ ip_neighbor_walk_table_bind (index_t ipni, void *arg)
 {
   ip_neighbor_table_bind_ctx_t *ctx = arg;
   ip_neighbor_t *ipn;
+  ip_address_family_t af;
 
   ipn = ip_neighbor_get (ipni);
-  ip_neighbor_adj_fib_remove (ipn, ctx->old_fib_index);
+  af = ip_neighbor_get_af (ipn);
+
+  ip_neighbor_adj_fib_remove (ipn);
+
+  if (ipn->ipn_flags & IP_NEIGHBOR_FLAG_NO_FIB_ENTRY)
+    return (WALK_CONTINUE);
+
+  /*
+   * The interface can name a table the FIB no longer has: a table can be
+   * deleted while its interfaces still point at it. Installing the adj fib
+   * for that index would either fail or land in the slot's next occupant,
+   * and the neighbour would then answer for an address of a network nobody
+   * put it in. The entry goes with the table instead of outliving it.
+   */
+  if (!ip_neighbor_fib_table_exists (af, ctx->new_fib_index))
+    {
+      ip_neighbor_destroy (ipn);
+      return (WALK_CONTINUE);
+    }
+
   ip_neighbor_adj_fib_add (ipn, ctx->new_fib_index);
 
   return (WALK_CONTINUE);
 }
 
+/*
+ * The old table is not needed: the neighbour knows the table it put its adj
+ * fib in, and releasing that is what ip_neighbor_adj_fib_remove does.
+ */
 static void
-ip_neighbor_table_bind_v4 (ip4_main_t * im,
-			   uword opaque,
-			   u32 sw_if_index,
-			   u32 new_fib_index, u32 old_fib_index)
+ip_neighbor_table_bind_v4 (ip4_main_t *im, uword opaque, u32 sw_if_index, u32 new_fib_index,
+			   CLIB_UNUSED (u32 old_fib_index))
 {
   ip_neighbor_table_bind_ctx_t ctx = {
-    .old_fib_index = old_fib_index,
     .new_fib_index = new_fib_index,
   };
 
@@ -1548,13 +2121,10 @@ ip_neighbor_table_bind_v4 (ip4_main_t * im,
 }
 
 static void
-ip_neighbor_table_bind_v6 (ip6_main_t * im,
-			   uword opaque,
-			   u32 sw_if_index,
-			   u32 new_fib_index, u32 old_fib_index)
+ip_neighbor_table_bind_v6 (ip6_main_t *im, uword opaque, u32 sw_if_index, u32 new_fib_index,
+			   CLIB_UNUSED (u32 old_fib_index))
 {
   ip_neighbor_table_bind_ctx_t ctx = {
-    .old_fib_index = old_fib_index,
     .new_fib_index = new_fib_index,
   };
 
@@ -1653,34 +2223,74 @@ ip_neighbor_age_loop (vlib_main_t * vm,
 	    ip_neighbor_elt_t *elt, *head;
 	    f64 wait;
 
+	    /*
+	     * Aging off. With age 0 every ttl is greater than 0, so the walk
+	     * below would probe every neighbour on the list and, three wakes
+	     * later, destroy all of them. Turning aging off signals this
+	     * process, and the signal stops the timer it is waiting on, so the
+	     * wake that reports it usually arrives as
+	     * IP_NEIGHBOR_AGE_PROCESS_WAKEUP. This check covers the case where
+	     * the clock is what resumed this process instead, and leaves the
+	     * process parked until something arms a timer again.
+	     */
+	    if (0 == ip_neighbor_db[af].ipndb_age)
+	      {
+		timeout = IP_NEIGHBOR_PROCESS_SLEEP_LONG;
+		break;
+	      }
+
 	    timeout = ip_neighbor_db[af].ipndb_age;
 	    head = pool_elt_at_index (ip_neighbor_elt_pool,
 				      ip_neighbor_list_head[af]);
 
-          /* the list is time sorted, newest first, so start from the back
-           * and work forwards. Stop when we get to one that is alive */
-          restart:
-          clib_llist_foreach_reverse(ip_neighbor_elt_pool,
-                                     ipne_anchor, head, elt,
-          ({
-            ip_neighbor_age_state_t res;
+	    /*
+	     * The list is time sorted, newest first, so the oldest entry is at
+	     * the back and the walk starts there. The age process may destroy
+	     * the entry it is looking at, so each pass restarts from the back
+	     * rather than carrying an iterator across the destroy. Every entry
+	     * newer than an alive one is younger still, so reaching an alive
+	     * entry ends the walk for this wake.
+	     */
+	  restart:
+	    elt = clib_llist_prev (ip_neighbor_elt_pool, ipne_anchor, head);
+	    while (elt != head)
+	      {
+		ip_neighbor_age_state_t res;
 
-            res = ip_neighbour_age_out(elt->ipne_index, now, &wait);
+		res = ip_neighbour_age_out (elt->ipne_index, now, &wait);
 
-            if (IP_NEIGHBOR_AGE_ALIVE == res) {
-              /* the oldest neighbor has not yet expired, go back to sleep */
-              timeout = clib_min (wait, timeout);
-              break;
-            }
-            else if (IP_NEIGHBOR_AGE_DEAD == res) {
-              /* the oldest neighbor is dead, pop it, then restart the walk
-               * again from the back */
-              ip_neighbor_destroy (ip_neighbor_get(elt->ipne_index));
-              goto restart;
-            }
+		/*
+		 * ALIVE: the oldest entry has not expired, and every entry
+		 * newer than it is younger, so none of them has either. The
+		 * wake-up time is the shortest of the ones the entries this
+		 * walk has already handled asked for.
+		 */
+		if (IP_NEIGHBOR_AGE_ALIVE == res)
+		  {
+		    timeout = clib_min (wait, timeout);
+		    break;
+		  }
 
-            timeout = clib_min (wait, timeout);
-          }));
+		/*
+		 * DEAD: the oldest entry is gone. Take it off the list and
+		 * start again from the new oldest. Its wait is not folded in:
+		 * the timer it asked for was about an entry that no longer
+		 * exists, and the restarted walk computes the next deadline
+		 * from the entries that are left.
+		 */
+		if (IP_NEIGHBOR_AGE_DEAD == res)
+		  {
+		    ip_neighbor_destroy (ip_neighbor_get (elt->ipne_index));
+		    goto restart;
+		  }
+
+		/*
+		 * PROBE: a probe went out, and newer entries may have
+		 * expired too, so keep walking.
+		 */
+		timeout = clib_min (wait, timeout);
+		elt = clib_llist_prev (ip_neighbor_elt_pool, ipne_anchor, elt);
+	      }
 	    break;
 	  }
 	case IP_NEIGHBOR_AGE_PROCESS_WAKEUP:
@@ -1837,6 +2447,7 @@ ip_neighbor_stats_show_one (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index)
 		   &ip_neighbor_counters[AF_IP4], sw_if_index);
   vlib_cli_output (vm, "    nd: %U", format_ip_neighbor_counters,
 		   &ip_neighbor_counters[AF_IP6], sw_if_index);
+  vlib_cli_output (vm, "    if:%U", format_ip_neighbor_if_counters, sw_if_index);
 }
 
 static walk_rc_t

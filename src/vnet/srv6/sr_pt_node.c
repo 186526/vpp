@@ -5,13 +5,27 @@
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/dpo/load_balance.h>
 #include <vnet/l2/feat_bitmap.h>
+#include <vnet/feature/feature.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/srv6/sr.h>
 #include <vnet/srv6/sr_pt.h>
 
 /**
  * @brief PT node trace
+ *
+ * PT_BEHAVIOR_NONE is used in the trace only: the output interface has no
+ * sr_pt_iface configured, so no behavior was applied to the packet.
  */
+#define PT_BEHAVIOR_NONE 3
+
+/* interface-output is the only next this node registers: the feature config
+   appends the rest of the ip6-output arc as further next slots. */
+typedef enum
+{
+  SR_PT_NEXT_INTERFACE_OUTPUT,
+  SR_PT_N_NEXT,
+} sr_pt_next_t;
+
 typedef struct
 {
   u32 iface;
@@ -40,6 +54,12 @@ format_pt_trace (u8 *s, va_list *args)
 	format_vnet_sw_if_index_name, vnet_get_main (), t->iface, t->id,
 	t->load, clib_host_to_net_u32 (t->t64.sec),
 	clib_host_to_net_u32 (t->t64.nsec), t->tts_template, t->tts);
+      break;
+    case PT_BEHAVIOR_NONE:
+      s = format (s,
+		  "Behavior None, outgoing interface %U has no SRv6 PT "
+		  "configuration",
+		  format_vnet_sw_if_index_name, vnet_get_main (), t->iface);
       break;
     default:
       break;
@@ -101,8 +121,6 @@ VLIB_NODE_FN (sr_pt_node)
   from = vlib_frame_vector_args (from_frame);
   n_left_from = from_frame->n_vectors;
   next_index = node->cached_next_index;
-  u8 pt_behavior = ~(u8) 0;
-  sr_pt_iface_t *ls = 0;
   while (n_left_from > 0)
     {
       u32 n_left_to_next;
@@ -118,9 +136,10 @@ VLIB_NODE_FN (sr_pt_node)
 	  u32 bi0;
 	  u32 iface;
 	  vlib_buffer_t *b0;
-	  u32 next0 = 0;
+	  u32 next0;
 	  ethernet_header_t *en0;
 	  ip6_header_t *ip0 = 0;
+	  sr_pt_iface_t *ls;
 	  bi0 = from[0];
 	  to_next[0] = bi0;
 	  from += 1;
@@ -129,6 +148,11 @@ VLIB_NODE_FN (sr_pt_node)
 	  n_left_to_next -= 1;
 
 	  b0 = vlib_get_buffer (vm, bi0);
+
+	  /* Continue along the ip6-output arc, which ends at interface-output
+	     when pt is its last feature on this interface. */
+	  vnet_feature_next (&next0, b0);
+
 	  iface = vnet_buffer (b0)->sw_if_index[VLIB_TX];
 	  ls = sr_pt_find_iface (iface);
 	  if (ls)
@@ -136,19 +160,28 @@ VLIB_NODE_FN (sr_pt_node)
 	      en0 = vlib_buffer_get_current (b0);
 	      ip0 = (void *) (en0 + 1);
 	      pt_midpoint_processing (vm, node, b0, ip0, ls, t64);
-	      pt_behavior = PT_BEHAVIOR_MID;
 	    }
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
 	    {
 	      pt_trace_t *tr = vlib_add_trace (vm, node, b0, sizeof (*tr));
 	      tr->iface = iface;
-	      tr->id = ls->id;
-	      tr->load = ls->egress_load;
-	      tr->tts_template = ls->tts_template;
 	      tr->t64.sec = t64.sec;
 	      tr->t64.nsec = t64.nsec;
 	      tr->tts = t64.nsec >> 20;
-	      tr->behavior = pt_behavior;
+	      if (ls)
+		{
+		  tr->id = ls->id;
+		  tr->load = ls->egress_load;
+		  tr->tts_template = ls->tts_template;
+		  tr->behavior = PT_BEHAVIOR_MID;
+		}
+	      else
+		{
+		  tr->id = 0;
+		  tr->load = 0;
+		  tr->tts_template = 0;
+		  tr->behavior = PT_BEHAVIOR_NONE;
+		}
 	    }
 	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
 					   n_left_to_next, bi0, next0);
@@ -165,8 +198,8 @@ VLIB_REGISTER_NODE (sr_pt_node) = {
   .format_trace = format_pt_trace,
   .type = VLIB_NODE_TYPE_INTERNAL,
   .n_errors = 0,
-  .n_next_nodes = 1,
-  .next_nodes = { [0] = "interface-output" },
+  .n_next_nodes = SR_PT_N_NEXT,
+  .next_nodes = { [SR_PT_NEXT_INTERFACE_OUTPUT] = "interface-output" },
 };
 
 VNET_FEATURE_INIT (sr_pt_node, static) = {

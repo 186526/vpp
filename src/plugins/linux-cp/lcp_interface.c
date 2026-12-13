@@ -4,8 +4,10 @@
  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <net/if.h>
 
@@ -148,6 +150,8 @@ lcp_itf_pair_get (u32 index)
     return NULL;
   if (index == INDEX_INVALID)
     return NULL;
+  if (index >= vec_len (lcp_itf_pair_pool))
+    return NULL;
 
   return pool_elt_at_index (lcp_itf_pair_pool, index);
 }
@@ -245,7 +249,17 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
   lipi = lcp_itf_pair_find_by_phy (phy_sw_if_index);
 
   if (lipi != INDEX_INVALID)
-    return VNET_API_ERROR_VALUE_EXIST;
+    {
+      /*
+       * Direct C callers only; the API add path returns VALUE_EXIST in
+       * lcp_itf_pair_create. The caller still wants the pair, so clear the
+       * stale mark left by replace_begin.
+       */
+      lip = lcp_itf_pair_get (lipi);
+      if (lip)
+	lip->lip_flags &= ~LIP_FLAG_STALE;
+      return VNET_API_ERROR_VALUE_EXIST;
+    }
 
   LCP_ITF_PAIR_INFO ("add: host:%U phy:%U, host_if:%v vif:%d ns:%s",
 		     format_vnet_sw_if_index_name, vnet_get_main (),
@@ -254,9 +268,10 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
 		     ns);
 
   /*
-   * Create a new pair.
+   * Create a new pair. A pool slot from the free list keeps the contents
+   * it had when it was released, so zero it before initializing the fields.
    */
-  pool_get (lcp_itf_pair_pool, lip);
+  pool_get_zero (lcp_itf_pair_pool, lip);
 
   lipi = lip - lcp_itf_pair_pool;
 
@@ -270,6 +285,7 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
       (ns && default_ns && clib_strcmp ((char *) ns, (char *) default_ns) == 0))
     {
       hash_set (lip_db_by_vif, host_index, lipi);
+      lip->lip_flags |= LIP_FLAG_IN_VIF_DB;
     }
 
   lip->lip_host_sw_if_index = host_sw_if_index;
@@ -324,7 +340,12 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
     }
   else
     {
-      if (hash_elts (lip_db_by_vif) == 1)
+      /*
+       * The punt-l3 feature is global, so it is enabled by the pair that
+       * finds the vif map empty after its own insert. A pair that was not
+       * inserted (non-default namespace) must not speak for the map.
+       */
+      if ((lip->lip_flags & LIP_FLAG_IN_VIF_DB) && hash_elts (lip_db_by_vif) == 1)
 	{
 	  vnet_feature_enable_disable ("ip4-punt", "linux-cp-punt-l3", 0, 1,
 				       NULL, 0);
@@ -351,19 +372,33 @@ lcp_itf_pair_add (u32 host_sw_if_index, u32 phy_sw_if_index, u8 *host_name,
 static clib_error_t *
 lcp_netlink_add_link_vlan (int parent, u32 vlan, u16 proto, const char *name)
 {
-  struct rtnl_link *link;
-  struct nl_sock *sk;
+  struct rtnl_link *link = NULL;
+  struct nl_sock *sk = NULL;
+  clib_error_t *error = NULL;
   int err;
 
   sk = nl_socket_alloc ();
+  if (!sk)
+    {
+      LCP_ITF_PAIR_ERR ("netlink_add_link_vlan: socket allocation failed");
+      return clib_error_return (NULL, "Unable to allocate netlink socket");
+    }
+
   if ((err = nl_connect (sk, NETLINK_ROUTE)) < 0)
     {
       LCP_ITF_PAIR_ERR ("netlink_add_link_vlan: connect error: %s",
 			nl_geterror (err));
-      return clib_error_return (NULL, "Unable to connect socket: %d", err);
+      error = clib_error_return (NULL, "Unable to connect socket: %d", err);
+      goto done;
     }
 
   link = rtnl_link_vlan_alloc ();
+  if (!link)
+    {
+      LCP_ITF_PAIR_ERR ("netlink_add_link_vlan: link allocation failed");
+      error = clib_error_return (NULL, "Unable to allocate link %s", name);
+      goto done;
+    }
 
   rtnl_link_set_link (link, parent);
   rtnl_link_set_name (link, name);
@@ -374,36 +409,59 @@ lcp_netlink_add_link_vlan (int parent, u32 vlan, u16 proto, const char *name)
     {
       LCP_ITF_PAIR_ERR ("netlink_add_link_vlan: link add error: %s",
 			nl_geterror (err));
-      return clib_error_return (NULL, "Unable to add link %s: %d", name, err);
+      error = clib_error_return (NULL, "Unable to add link %s: %d", name, err);
     }
 
-  rtnl_link_put (link);
-  nl_close (sk);
+done:
+  if (link)
+    rtnl_link_put (link);
 
-  return NULL;
+  /* nl_close() only closes the descriptor, the socket handle would leak. */
+  if (sk)
+    nl_socket_free (sk);
+
+  return error;
 }
 
 static clib_error_t *
 lcp_netlink_del_link (const char *name)
 {
-  struct rtnl_link *link;
-  struct nl_sock *sk;
+  struct rtnl_link *link = NULL;
+  struct nl_sock *sk = NULL;
+  clib_error_t *error = NULL;
   int err;
 
   sk = nl_socket_alloc ();
+  if (!sk)
+    return clib_error_return (NULL, "Unable to allocate netlink socket");
+
   if ((err = nl_connect (sk, NETLINK_ROUTE)) < 0)
-    return clib_error_return (NULL, "Unable to connect socket: %d", err);
+    {
+      error = clib_error_return (NULL, "Unable to connect socket: %d", err);
+      goto done;
+    }
 
   link = rtnl_link_alloc ();
+  if (!link)
+    {
+      error = clib_error_return (NULL, "Unable to allocate link %s", name);
+      goto done;
+    }
+
   rtnl_link_set_name (link, name);
 
   if ((err = rtnl_link_delete (sk, link)) < 0)
-    return clib_error_return (NULL, "Unable to del link %s: %d", name, err);
+    error = clib_error_return (NULL, "Unable to del link %s: %d", name, err);
 
-  rtnl_link_put (link);
-  nl_close (sk);
+done:
+  if (link)
+    rtnl_link_put (link);
 
-  return NULL;
+  /* nl_close() only closes the descriptor, the socket handle would leak. */
+  if (sk)
+    nl_socket_free (sk);
+
+  return error;
 }
 
 int
@@ -413,6 +471,8 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
   lcp_itf_pair_t *lip;
   u32 lipi;
   lcp_itf_pair_vft_t *vft;
+  uword *entry;
+  u8 owns_vif_db_entry;
 
   lipi = lcp_itf_pair_find_by_phy (phy_sw_if_index);
 
@@ -420,6 +480,15 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
 
   lip = lcp_itf_pair_get (lipi);
+
+  /*
+   * The pair is a member of the vif map only if it was inserted there and
+   * nothing has taken its key over since. Another pair can claim the key
+   * while this one is being released, so the stored index is checked as
+   * well as the flag.
+   */
+  entry = hash_get (lip_db_by_vif, lip->lip_vif_index);
+  owns_vif_db_entry = (lip->lip_flags & LIP_FLAG_IN_VIF_DB) && entry && entry[0] == lipi;
 
   LCP_ITF_PAIR_NOTICE (
     "pair_del: host:%U phy:%U host_if:%v vif:%d ns:%v",
@@ -454,7 +523,13 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     }
   else
     {
-      if (hash_elts (lip_db_by_vif) == 1)
+      /*
+       * Disable the feature only when this pair is the entry the vif map
+       * holds. A pair from another namespace was never inserted and may
+       * share its ifindex with an unrelated member, so it must not speak
+       * for a map it is not part of.
+       */
+      if (owns_vif_db_entry && hash_elts (lip_db_by_vif) == 1)
 	{
 	  vnet_feature_enable_disable ("ip4-punt", "linux-cp-punt-l3", 0, 0,
 				       NULL, 0);
@@ -464,7 +539,9 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
     }
   lip_db_by_phy[phy_sw_if_index] = INDEX_INVALID;
   lip_db_by_host[lip->lip_host_sw_if_index] = INDEX_INVALID;
-  hash_unset (lip_db_by_vif, lip->lip_vif_index);
+
+  if (owns_vif_db_entry)
+    hash_unset (lip_db_by_vif, lip->lip_vif_index);
 
   vec_free (lip->lip_host_name);
   vec_free (lip->lip_namespace);
@@ -473,9 +550,91 @@ lcp_itf_pair_del (u32 phy_sw_if_index)
   return 0;
 }
 
+int
+lcp_ns_switch_enter (lcp_ns_switch_t *sw, u8 *ns, const char *where)
+{
+  int err;
+
+  sw->curr_ns_fd = -1;
+  sw->dest_ns_fd = -1;
+  sw->entered_dest_ns = 0;
+
+  if (!ns || !ns[0])
+    return 0;
+
+  sw->curr_ns_fd = clib_netns_open (NULL /* self */);
+  if (sw->curr_ns_fd < 0)
+    {
+      err = errno;
+      LCP_ITF_PAIR_ERR ("%s: failed to open current namespace "
+			"(curr ns fd %d, dest ns fd %d): %s (errno %d)",
+			where, sw->curr_ns_fd, sw->dest_ns_fd, strerror (err), err);
+      return -1;
+    }
+
+  sw->dest_ns_fd = clib_netns_open (ns);
+  if (sw->dest_ns_fd < 0)
+    {
+      err = errno;
+      LCP_ITF_PAIR_ERR ("%s: failed to open namespace %s "
+			"(curr ns fd %d, dest ns fd %d): %s (errno %d)",
+			where, ns, sw->curr_ns_fd, sw->dest_ns_fd, strerror (err), err);
+      close (sw->curr_ns_fd);
+      sw->curr_ns_fd = -1;
+      return -1;
+    }
+
+  if (clib_setns (sw->dest_ns_fd) < 0)
+    {
+      err = errno;
+      LCP_ITF_PAIR_ERR ("%s: failed to set namespace %s "
+			"(curr ns fd %d, dest ns fd %d): %s (errno %d)",
+			where, ns, sw->curr_ns_fd, sw->dest_ns_fd, strerror (err), err);
+      close (sw->dest_ns_fd);
+      sw->dest_ns_fd = -1;
+      close (sw->curr_ns_fd);
+      sw->curr_ns_fd = -1;
+      return -1;
+    }
+
+  sw->entered_dest_ns = 1;
+  return 0;
+}
+
+void
+lcp_ns_switch_restore (lcp_ns_switch_t *sw, const char *where)
+{
+  int err;
+
+  if (sw->entered_dest_ns)
+    {
+      if (clib_setns (sw->curr_ns_fd) < 0)
+	{
+	  err = errno;
+	  LCP_ITF_PAIR_ERR ("%s: failed to restore current namespace "
+			    "(curr ns fd %d, dest ns fd %d): %s (errno %d)",
+			    where, sw->curr_ns_fd, sw->dest_ns_fd, strerror (err), err);
+	}
+      sw->entered_dest_ns = 0;
+    }
+
+  if (sw->dest_ns_fd != -1)
+    {
+      close (sw->dest_ns_fd);
+      sw->dest_ns_fd = -1;
+    }
+
+  if (sw->curr_ns_fd != -1)
+    {
+      close (sw->curr_ns_fd);
+      sw->curr_ns_fd = -1;
+    }
+}
+
 static void
 lcp_itf_pair_delete_by_index (index_t lipi)
 {
+  vnet_sw_interface_t *si;
   u32 host_sw_if_index;
   lcp_itf_pair_t *lip;
   u8 *host_name, *ns;
@@ -488,31 +647,27 @@ lcp_itf_pair_delete_by_index (index_t lipi)
 
   lcp_itf_pair_del (lip->lip_phy_sw_if_index);
 
-  if (vnet_sw_interface_is_sub (vnet_get_main (), host_sw_if_index))
+  /*
+   * The host interface can already be gone, for example when it was
+   * cascaded away with the tap it is a sub-interface of. Both branches below
+   * delete interfaces, and vnet_sw_interface_is_sub() would resolve the freed
+   * index through pool_elt_at_index and abort. Do nothing then.
+   */
+  si = vnet_get_sw_interface_or_null (vnet_get_main (), host_sw_if_index);
+  if (si && si->sw_if_index != si->sup_sw_if_index)
     {
-      int curr_ns_fd = -1;
-      int vif_ns_fd = -1;
-      if (ns)
-	{
-	  curr_ns_fd = clib_netns_open (NULL /* self */);
-	  vif_ns_fd = clib_netns_open ((u8 *) ns);
-	  if (vif_ns_fd != -1)
-	    clib_setns (vif_ns_fd);
-	}
+      lcp_ns_switch_t ns_switch;
 
-      lcp_netlink_del_link ((const char *) host_name);
-      if (vif_ns_fd != -1)
-	close (vif_ns_fd);
-
-      if (curr_ns_fd != -1)
+      /* Delete the host link only in the namespace that holds it */
+      if (lcp_ns_switch_enter (&ns_switch, ns, "itf_pair_delete") == 0)
 	{
-	  clib_setns (curr_ns_fd);
-	  close (curr_ns_fd);
+	  lcp_netlink_del_link ((const char *) host_name);
+	  lcp_ns_switch_restore (&ns_switch, "itf_pair_delete");
 	}
 
       vnet_delete_sub_interface (host_sw_if_index);
     }
-  else
+  else if (si)
     tap_delete_if (vlib_get_main (), host_sw_if_index);
 
   vec_free (host_name);
@@ -542,9 +697,34 @@ lcp_itf_pair_delete (u32 phy_sw_if_index)
 static clib_error_t *
 lcp_itf_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
 {
-  if (!is_add)
-    /* remove any interface pair we have for this interface */
-    lcp_itf_pair_delete (sw_if_index);
+  lcp_itf_pair_t *lip;
+  index_t lipi;
+
+  if (is_add)
+    return (NULL);
+
+  /*
+   * Remove any interface pair we have for this interface. One sw_if_index can
+   * be the phy of one pair and the host of another, so both lookups run: the
+   * phy path deletes its pair and that pair's host link, and lcp_itf_pair_del()
+   * clears both index maps before it releases the pair, so a second lookup of
+   * the same pair returns INDEX_INVALID instead of deleting it twice.
+   */
+  lipi = lcp_itf_pair_find_by_phy (sw_if_index);
+  if (lipi != INDEX_INVALID)
+    lcp_itf_pair_delete_by_index (lipi);
+
+  /*
+   * The interface may also, or instead, be the host of a pair that outlives
+   * it, deleted on its own or as a sub-interface of a host that is being
+   * deleted. Remove the pair record only: the host link is already going
+   * away, and deleting it from here would re-enter this callback through
+   * vnet_delete_sw_interface(). A pair is never left pointing at an index
+   * that is about to be freed.
+   */
+  lip = lcp_itf_pair_get (lcp_itf_pair_find_by_host (sw_if_index));
+  if (lip)
+    lcp_itf_pair_del (lip->lip_phy_sw_if_index);
 
   return (NULL);
 }
@@ -558,7 +738,7 @@ lcp_itf_pair_walk (lcp_itf_pair_walk_cb_t cb, void *ctx)
 
   pool_foreach_index (api, lcp_itf_pair_pool)
     {
-      if (!cb (api, ctx))
+      if (cb (api, ctx) == WALK_STOP)
 	break;
     };
 }
@@ -648,20 +828,13 @@ void
 lcp_itf_set_link_state (const lcp_itf_pair_t *lip, u8 state)
 {
   clib_error_t *error;
-  int curr_ns_fd, vif_ns_fd;
+  lcp_ns_switch_t ns_switch;
 
   if (!lip)
     return;
 
-  curr_ns_fd = vif_ns_fd = -1;
-
-  if (lip->lip_namespace)
-    {
-      curr_ns_fd = clib_netns_open (NULL /* self */);
-      vif_ns_fd = clib_netns_open (lip->lip_namespace);
-      if (vif_ns_fd != -1)
-	clib_setns (vif_ns_fd);
-    }
+  if (lcp_ns_switch_enter (&ns_switch, lip->lip_namespace, "set_link_state") < 0)
+    return;
 
   /* Set the same link state on the netlink interface
    */
@@ -671,16 +844,7 @@ lcp_itf_set_link_state (const lcp_itf_pair_t *lip, u8 state)
       clib_error_free (error);
     }
 
-  if (vif_ns_fd != -1)
-    close (vif_ns_fd);
-
-  if (curr_ns_fd != -1)
-    {
-      clib_setns (curr_ns_fd);
-      close (curr_ns_fd);
-    }
-
-  return;
+  lcp_ns_switch_restore (&ns_switch, "set_link_state");
 }
 
 void
@@ -692,19 +856,13 @@ lcp_itf_set_interface_addr (const lcp_itf_pair_t *lip)
   ip_lookup_main_t *lm6 = &im6->lookup_main;
   ip_interface_address_t *ia = 0;
   clib_error_t *error;
-  int vif_ns_fd = -1;
-  int curr_ns_fd = -1;
+  lcp_ns_switch_t ns_switch;
 
   if (!lip)
     return;
 
-  if (lip->lip_namespace)
-    {
-      curr_ns_fd = clib_netns_open (NULL /* self */);
-      vif_ns_fd = clib_netns_open (lip->lip_namespace);
-      if (vif_ns_fd != -1)
-	clib_setns (vif_ns_fd);
-    }
+  if (lcp_ns_switch_enter (&ns_switch, lip->lip_namespace, "set_interface_addr") < 0)
+    return;
 
   /* Sync any IP4 addressing info into LCP */
   foreach_ip_interface_address (
@@ -734,14 +892,7 @@ lcp_itf_set_interface_addr (const lcp_itf_pair_t *lip)
 	}
     }));
 
-  if (vif_ns_fd != -1)
-    close (vif_ns_fd);
-
-  if (curr_ns_fd != -1)
-    {
-      clib_setns (curr_ns_fd);
-      close (curr_ns_fd);
-    }
+  lcp_ns_switch_restore (&ns_switch, "set_interface_addr");
 }
 
 typedef struct
@@ -819,6 +970,17 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
 
   if (lipi != INDEX_INVALID)
     {
+      lcp_itf_pair_t *existing_pair;
+
+      /*
+       * The caller re-added a pair that is still wanted, so it is not
+       * stale; clear the mark left by replace_begin so replace_end does
+       * not delete it.
+       */
+      existing_pair = lcp_itf_pair_get (lipi);
+      if (existing_pair)
+	existing_pair->lip_flags &= ~LIP_FLAG_STALE;
+
       LCP_ITF_PAIR_ERR ("pair_create: already created");
       return VNET_API_ERROR_VALUE_EXIST;
     }
@@ -845,6 +1007,8 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
       return VNET_API_ERROR_INVALID_SW_IF_INDEX;
     }
 
+  /* PPPOX and other virtual interfaces register non-ethernet hw classes,
+   * so the generic check below already rejects TAP host pairs for them. */
   if (hw->hw_class_index != ethernet_hw_interface_class.index &&
       host_if_type == LCP_ITF_HOST_TAP)
     {
@@ -864,7 +1028,7 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
   if (vnet_sw_interface_is_sub (vnm, phy_sw_if_index))
     {
       index_t parent_if_index;
-      int orig_ns_fd, ns_fd;
+      lcp_ns_switch_t ns_switch;
       clib_error_t *err;
       u16 outer_vlan, inner_vlan;
       u16 outer_proto, inner_proto;
@@ -911,18 +1075,10 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
       /*
        * see if the requested host interface has already been created
        */
-      orig_ns_fd = ns_fd = -1;
       err = NULL;
 
-      if (ns && ns[0] != 0)
-	{
-	  orig_ns_fd = clib_netns_open (NULL /* self */);
-	  ns_fd = clib_netns_open (ns);
-	  if (orig_ns_fd == -1 || ns_fd == -1)
-	    goto socket_close;
-
-	  clib_setns (ns_fd);
-	}
+      if (lcp_ns_switch_enter (&ns_switch, ns, "pair_create") < 0)
+	goto socket_close;
 
       vif_index = if_nametoindex ((const char *) host_if_name);
 
@@ -1005,13 +1161,7 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
 	}
 
     socket_close:
-      if (orig_ns_fd != -1)
-	{
-	  clib_setns (orig_ns_fd);
-	  close (orig_ns_fd);
-	}
-      if (ns_fd != -1)
-	close (ns_fd);
+      lcp_ns_switch_restore (&ns_switch, "pair_create");
 
       if (err)
 	return VNET_API_ERROR_INVALID_ARGUMENT;

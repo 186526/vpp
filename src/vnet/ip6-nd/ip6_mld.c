@@ -205,7 +205,9 @@ ip6_mld_add_del_group_mac (u32 sw_if_index, const ip6_address_t *addr, int is_ad
 
   group_id = clib_net_to_host_u32 (addr->as_u32[3]);
   ip6_multicast_ethernet_address (mac, group_id);
-  vnet_hw_interface_add_del_mac_address (vnm, hi->hw_if_index, mac, is_add);
+  clib_error_t *error = vnet_hw_interface_add_del_mac_address (vnm, hi->hw_if_index, mac, is_add);
+  if (error)
+    clib_error_free (error);
 }
 
 /**
@@ -468,21 +470,13 @@ static uword
 ip6_mld_event_process (vlib_main_t * vm,
 		       vlib_node_runtime_t * node, vlib_frame_t * frame)
 {
-  uword event_type;
-
-  /* init code here */
-
   while (1)
     {
       vlib_process_wait_for_event_or_clock (vm, 1. /* seconds */ );
+      vlib_process_get_events (vm, NULL);
 
-      if (!vlib_process_get_event_data (vm, &event_type))
-	{
-	  /* No events found: timer expired. */
-	  /* process interface list and send RAs as appropriate, update timer info */
-	  ip6_mld_timer_event (vm, node, frame);
-	}
-      /* else; no events */
+      /* process interface list and send RAs as appropriate, update timer info */
+      ip6_mld_timer_event (vm, node, frame);
     }
   return frame->n_vectors;
 }

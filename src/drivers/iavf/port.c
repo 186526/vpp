@@ -137,12 +137,24 @@ iavf_port_init_vsi_queues (vlib_main_t *vm, vnet_dev_port_t *port)
   iavf_port_t *ap = vnet_dev_get_port_data (port);
   virtchnl_queue_pair_info_t *qpi;
   u16 vsi_id = ap->vsi_id;
-  u16 data_size = vlib_buffer_get_default_data_size (vm);
-  u16 max_frame_size = port->max_rx_frame_size;
+  u32 default_data_size = vlib_buffer_get_default_data_size (vm);
+  u32 data_size = clib_min (default_data_size, IAVF_RX_MAX_DATA_BUF_SIZE);
+  u16 max_frame_size = port->max_rx_frame_size + IAVF_FCS_LEN;
   u8 buffer[VIRTCHNL_MSG_SZ (virtchnl_vsi_queue_config_info_t, qpair,
 			     ap->num_qp)];
   virtchnl_vsi_queue_config_info_t *ci =
     (virtchnl_vsi_queue_config_info_t *) buffer;
+
+  data_size &= ~(IAVF_RX_DATA_BUF_ALIGN - 1);
+  if (data_size < IAVF_RX_MIN_DATA_BUF_SIZE)
+    {
+      log_err (dev, "VPP buffer data size %u is too small for RX", default_data_size);
+      return VNET_DEV_ERR_UNSUPPORTED_CONFIG;
+    }
+
+  if (data_size != default_data_size)
+    log_notice (dev, "using RX data buffer size %u for VPP buffers of %u bytes", data_size,
+		default_data_size);
 
   *ci = (virtchnl_vsi_queue_config_info_t){
     .num_queue_pairs = ap->num_qp,
@@ -187,15 +199,16 @@ iavf_port_rx_irq_config (vlib_main_t *vm, vnet_dev_port_t *port, int enable)
   u16 n_rx_vectors = ap->n_rx_vectors;
   u8 buffer[VIRTCHNL_MSG_SZ (virtchnl_irq_map_info_t, vecmap, n_rx_vectors)];
   u8 n_intr_mode_queues_per_vector[n_rx_vectors];
-  u8 n_queues_per_vector[n_rx_vectors];
+  u8 n_timer_or_queues_per_vector[n_rx_vectors];
   virtchnl_irq_map_info_t *im = (virtchnl_irq_map_info_t *) buffer;
+  const u32 rxq_map_bits = BITS (im->vecmap[0].rxq_map);
   vnet_dev_rv_t rv;
 
   log_debug (dev, "intr mode per queue bitmap 0x%x",
 	     ap->intr_mode_per_rxq_bitmap);
 
   for (u32 i = 0; i < n_rx_vectors; i++)
-    n_intr_mode_queues_per_vector[i] = n_queues_per_vector[i] = 0;
+    n_intr_mode_queues_per_vector[i] = n_timer_or_queues_per_vector[i] = 0;
 
   *im = (virtchnl_irq_map_info_t){
     .num_vectors = n_rx_vectors,
@@ -213,8 +226,27 @@ iavf_port_rx_irq_config (vlib_main_t *vm, vnet_dev_port_t *port, int enable)
 	  if (rxq->enabled)
 	    {
 	      u32 i = rxq->rx_thread_index;
+
+	      if (rxq->queue_id >= rxq_map_bits)
+		{
+		  log_err (dev,
+			   "rx queue id %u exceeds virtchnl irq map limit "
+			   "(%u)",
+			   rxq->queue_id, rxq_map_bits);
+		  return VNET_DEV_ERR_NOT_SUPPORTED;
+		}
+
+	      if (i >= n_rx_vectors)
+		{
+		  log_err (dev,
+			   "rx queue %u thread index %u out of range "
+			   "(%u vectors)",
+			   rxq->queue_id, i, n_rx_vectors);
+		  return VNET_DEV_ERR_BUG;
+		}
+
 	      im->vecmap[i].rxq_map |= 1 << rxq->queue_id;
-	      n_queues_per_vector[i]++;
+	      n_timer_or_queues_per_vector[i]++;
 	      n_intr_mode_queues_per_vector[i] +=
 		u64_is_bit_set (ap->intr_mode_per_rxq_bitmap, rxq->queue_id);
 	    }
@@ -228,7 +260,18 @@ iavf_port_rx_irq_config (vlib_main_t *vm, vnet_dev_port_t *port, int enable)
       if (enable)
 	foreach_vnet_dev_port_rx_queue (rxq, port)
 	  if (rxq->enabled)
-	    im->vecmap[0].rxq_map |= 1 << rxq->queue_id;
+	    {
+	      if (rxq->queue_id >= rxq_map_bits)
+		{
+		  log_err (dev,
+			   "rx queue id %u exceeds virtchnl irq map limit "
+			   "(%u)",
+			   rxq->queue_id, rxq_map_bits);
+		  return VNET_DEV_ERR_NOT_SUPPORTED;
+		}
+	      im->vecmap[0].rxq_map |= 1 << rxq->queue_id;
+	      n_timer_or_queues_per_vector[0]++;
+	    }
     }
 
   if ((rv = iavf_vc_op_config_irq_map (vm, dev, im)))
@@ -238,7 +281,7 @@ iavf_port_rx_irq_config (vlib_main_t *vm, vnet_dev_port_t *port, int enable)
     {
       u32 val;
 
-      if (enable == 0 || n_queues_per_vector[i] == 0)
+      if (enable == 0 || n_timer_or_queues_per_vector[i] == 0)
 	val = dyn_ctln_disabled.as_u32;
       else if (ap->vf_cap_flags & VIRTCHNL_VF_OFFLOAD_WB_ON_ITR &&
 	       n_intr_mode_queues_per_vector[i] == 0)
@@ -294,7 +337,7 @@ iavf_port_init (vlib_main_t *vm, vnet_dev_port_t *port)
   vnet_dev_pci_msix_add_handler (vm, dev, &avf_msix_n_handler, 1,
 				 ap->n_rx_vectors);
   vnet_dev_pci_msix_enable (vm, dev, 1, ap->n_rx_vectors);
-  for (u32 i = 1; i < ap->n_rx_vectors; i++)
+  for (u32 i = 0; i < ap->n_rx_vectors; i++)
     vnet_dev_pci_msix_set_polling_thread (vm, dev, i + 1, i);
 
   if (port->dev->poll_stats)
@@ -332,9 +375,14 @@ iavf_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
   log_debug (port->dev, "port %u", port->port_id);
 
   foreach_vnet_dev_port_rx_queue (q, port)
-    if (q->enabled)
-      if ((rv = iavf_rx_queue_start (vm, q)))
-	goto done;
+    {
+      vnet_dev_get_rx_queue_if_buffer_template_ptr (q)->flags |=
+	VNET_BUFFER_F_L4_CHECKSUM_COMPUTED | VNET_BUFFER_F_L4_CHECKSUM_CORRECT;
+
+      if (q->enabled)
+	if ((rv = iavf_rx_queue_start (vm, q)))
+	  goto done;
+    }
 
   foreach_vnet_dev_port_tx_queue (q, port)
     if ((rv = iavf_tx_queue_start (vm, q)))
@@ -410,6 +458,8 @@ iavf_port_cfg_change_validate (vlib_main_t *vm, vnet_dev_port_t *port,
     case VNET_DEV_PORT_CFG_CHANGE_PRIMARY_HW_ADDR:
     case VNET_DEV_PORT_CFG_ADD_SECONDARY_HW_ADDR:
     case VNET_DEV_PORT_CFG_REMOVE_SECONDARY_HW_ADDR:
+    case VNET_DEV_PORT_CFG_RXQ_INTR_MODE_ENABLE:
+    case VNET_DEV_PORT_CFG_RXQ_INTR_MODE_DISABLE:
       break;
 
     default:

@@ -23,34 +23,25 @@ typedef struct
   sfdp_timer_per_thread_data_t *per_thread_data;
 } sfdp_timer_main_t;
 
-extern sfdp_timer_main_t sfdp_timer_main;
+__clib_export extern sfdp_timer_main_t sfdp_timer_main;
 
 // Per session state held in sfdp session expiry opaque data
 typedef struct
 {
   f64 next_expiration;
   u32 handle;
-  u32 __unused;
+  u8 expiry_pending;
+  u8 __pad[3];
 } __attribute__ ((may_alias)) sfdp_session_timer_t;
 
-#define foreach_sfdp_timeout                                                  \
-  _ (EMBRYONIC, 5, "embryonic")                                               \
-  _ (ESTABLISHED, 120, "established")                                         \
-  _ (TCP_ESTABLISHED, 3600, "tcp-established")                                \
-  _ (SECURITY, 30, "security")
-
-typedef enum
-{
-#define _(name, val, str) SFDP_TIMEOUT_##name,
-  foreach_sfdp_timeout
+#define _(name, val, str) SFDP_TIMEOUT_DECLARE (name);
+foreach_sfdp_timeout
 #undef _
-    SFDP_N_TIMEOUT
-} sfdp_timeout_type_t;
 
 #define SFDP_SESSION_TIMER(session)                                           \
   SFDP_EXPIRY_SESSION (session, sfdp_session_timer_t)
 
-SFDP_EXPIRY_STATIC_ASSERT_FITS_IN_EXPIRY_OPAQUE (sfdp_session_timer_t);
+  SFDP_EXPIRY_STATIC_ASSERT_FITS_IN_EXPIRY_OPAQUE (sfdp_session_timer_t);
 
 #define sfdp_timer_start_internal  tw_timer_start_2t_1w_2048sl
 #define sfdp_timer_stop_internal   tw_timer_stop_2t_1w_2048sl
@@ -114,6 +105,7 @@ sfdp_session_timer_start (sfdp_tw_t *tw, sfdp_session_timer_t *timer, u32 sessio
   u32 ticks = SFDP_SECONDS_TO_TICKS (timeout_seconds);
   timer->handle = sfdp_timer_start_internal (tw, session_index, 0, ticks);
   timer->next_expiration = now + SFDP_TICKS_TO_SECONDS (ticks);
+  timer->expiry_pending = 0;
 }
 
 static_always_inline void
@@ -122,6 +114,7 @@ sfdp_session_timer_stop (sfdp_tw_t *tw, sfdp_session_timer_t *timer)
   sfdp_timer_stop_internal (tw, timer->handle);
 }
 
+/* Update next_expiration value only */
 static_always_inline void
 sfdp_session_timer_update (sfdp_session_timer_t *timer, f64 now, f64 timeout_seconds)
 {
@@ -129,26 +122,22 @@ sfdp_session_timer_update (sfdp_session_timer_t *timer, f64 now, f64 timeout_sec
   timer->next_expiration = now + SFDP_TICKS_TO_SECONDS (ticks);
 }
 
+/* Update next_expiration AND move the timer wheel slot,
+ * which accounts for scenarios where updated timeout can
+ * be shorter than previous timeout */
 static_always_inline void
 sfdp_session_timer_update_maybe_past (sfdp_tw_t *tw, sfdp_session_timer_t *timer, f64 now,
 				      f64 timeout_seconds)
 {
+
+  /* Do not update timer for packets marked for expiry */
+  if (PREDICT_FALSE (timer->expiry_pending))
+    return;
+
   u32 timeout_ticks = SFDP_SECONDS_TO_TICKS (timeout_seconds);
   if (timer->next_expiration > now + SFDP_TICKS_TO_SECONDS (timeout_ticks))
     sfdp_timer_update_internal (tw, timer->handle, timeout_ticks);
 
-  sfdp_session_timer_update (timer, now, timeout_seconds);
-}
-
-static_always_inline void
-sfdp_session_timer_update_unlikely_past (sfdp_tw_t *tw, sfdp_session_timer_t *timer, f64 now,
-					 f64 timeout_seconds)
-{
-  u32 timeout_ticks = SFDP_SECONDS_TO_TICKS (timeout_seconds);
-  if (PREDICT_FALSE (timer->next_expiration > now + SFDP_TICKS_TO_SECONDS (timeout_ticks)))
-    {
-      sfdp_timer_update_internal (tw, timer->handle, timeout_ticks);
-    }
   sfdp_session_timer_update (timer, now, timeout_seconds);
 }
 

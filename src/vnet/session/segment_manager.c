@@ -77,10 +77,6 @@ do {									\
     clib_rwlock_reader_unlock (&(SM)->segments_rwlock);			\
 } while (0)
 
-static void segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo,
-					      svm_fifo_t *tx_fifo,
-					      u32 is_client);
-
 static segment_manager_props_t *
 segment_manager_properties_get (segment_manager_t * sm)
 {
@@ -193,6 +189,8 @@ segment_manager_add_segment_inline (segment_manager_t *sm, uword segment_size,
     {
       clib_warning ("svm_master_init ('%v', %u) failed", seg_name,
 		    segment_size);
+      vec_free (fs->ssvm.name);
+      clib_memset (&fs->ssvm, 0, sizeof (fs->ssvm));
       pool_put (sm->segments, fs);
       goto done;
     }
@@ -904,7 +902,7 @@ segment_manager_dealloc_fifos (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo)
     return;
 
   /* Thread that allocated the fifos must be the one to clean them up */
-  ASSERT (rx_fifo->master_thread_index == vlib_get_thread_index () ||
+  ASSERT (segment_manager_fifo_alloc_thread (rx_fifo) == vlib_get_thread_index () ||
 	  rx_fifo->refcnt > 1 || vlib_thread_is_main_w_barrier ());
 
   if (rx_fifo->flags & (SVM_FIFO_F_SERVER_CT | SVM_FIFO_F_CLIENT_CT))
@@ -970,20 +968,38 @@ segment_manager_detach_fifo (svm_fifo_t **f)
 }
 
 void
-segment_manager_attach_fifo (svm_fifo_t **f, session_t *s)
+segment_manager_abort_fifo_attach (svm_fifo_t *of, svm_fifo_t **f, u32 old_slice_index)
 {
   segment_manager_t *sm;
   fifo_segment_t *fs;
 
-  sm = segment_manager_get_if_valid ((*f)->segment_manager);
+  sm = segment_manager_get_if_valid (of->segment_manager);
   if (PREDICT_FALSE (!sm))
     return;
 
+  fs = segment_manager_get_segment_w_lock (sm, of->segment_index);
+  fifo_segment_abort_fifo_attach (fs, of, f, old_slice_index);
+  segment_manager_segment_reader_unlock (sm);
+}
+
+int
+segment_manager_attach_fifo (svm_fifo_t **f, session_t *s)
+{
+  segment_manager_t *sm;
+  fifo_segment_t *fs;
+  int rv;
+
+  sm = segment_manager_get_if_valid ((*f)->segment_manager);
+  if (PREDICT_FALSE (!sm))
+    return -1;
+
   fs = segment_manager_get_segment_w_lock (sm, (*f)->segment_index);
-  fifo_segment_attach_fifo (fs, f, s->thread_index);
+  rv = fifo_segment_attach_fifo (fs, f, s->thread_index);
   segment_manager_segment_reader_unlock (sm);
 
-  (*f)->vpp_sh = s->handle;
+  if (rv == 0)
+    (*f)->vpp_sh = s->handle;
+  return rv;
 }
 
 u32
@@ -1306,9 +1322,8 @@ ct_client_seg_handle (u64 server_sh, u32 client_wrk_index)
   return (((u64) client_wrk_index << 56) | server_sh);
 }
 
-static void
-segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo,
-				  u32 is_client)
+void
+segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo, u32 is_client)
 {
   custom_segments_ctx_t *seg_ctx;
   segment_manager_t *sm;
@@ -1319,6 +1334,7 @@ segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo,
   int cnt;
   u32 seg_ctx_index = rx_fifo->seg_ctx_index;
   u32 ct_seg_index = rx_fifo->ct_seg_index;
+  u8 defer_server_cleanup = 0;
 
   /*
    * Cleanup fifos
@@ -1331,9 +1347,26 @@ segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo,
   fs = segment_manager_get_segment_w_lock (sm, seg_index);
   ASSERT ((fifo_segment_flags (fs) & FIFO_SEGMENT_F_CUSTOM_USE) ==
 	  FIFO_SEGMENT_F_CUSTOM_USE);
+
+  if (is_client)
+    {
+      rx_fifo->flags |= SVM_FIFO_F_CLIENT_CT_DETACHED;
+      tx_fifo->flags |= SVM_FIFO_F_CLIENT_CT_DETACHED;
+    }
+  else
+    {
+      u8 client_ref = (rx_fifo->flags & SVM_FIFO_F_CLIENT_CT_DETACHED) ? 0 : 1;
+      i32 remaining_refs = clib_max (rx_fifo->refcnt - 1, tx_fifo->refcnt - 1);
+      /* server side fifos shared, probably by a zero-copy proxy */
+      defer_server_cleanup = remaining_refs > client_ref;
+    }
+
   fifo_segment_free_fifo (fs, rx_fifo);
   fifo_segment_free_fifo (fs, tx_fifo);
   segment_manager_segment_reader_unlock (sm);
+
+  if (defer_server_cleanup)
+    return;
 
   /*
    * Atomically update segment context with readers lock
@@ -1452,9 +1485,12 @@ sm_lookup_free_custom_segment (segment_manager_t *sm, u32 seg_ctx_index)
   seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, seg_ctx_index);
   max_free_bytes = seg_ctx->fifo_pair_bytes;
 
+  segment_manager_segment_reader_lock (sm);
   pool_foreach (ct_seg, seg_ctx->segments)
     {
       /* Client or server has detached so segment cannot be used */
+      if (ct_seg->flags & (CUSTOM_SEGMENT_F_CLIENT_DETACHED | CUSTOM_SEGMENT_F_SERVER_DETACHED))
+	continue;
       fs = segment_manager_get_segment (sm, ct_seg->segment_index);
       free_bytes = fifo_segment_available_bytes (fs);
       max_fifos = fifo_segment_size (fs) / seg_ctx->fifo_pair_bytes;
@@ -1465,6 +1501,7 @@ sm_lookup_free_custom_segment (segment_manager_t *sm, u32 seg_ctx_index)
 	  res = ct_seg;
 	}
     }
+  segment_manager_segment_reader_unlock (sm);
 
   return res;
 }

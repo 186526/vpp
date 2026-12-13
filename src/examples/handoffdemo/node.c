@@ -97,9 +97,8 @@ handoffdemo_inline (vlib_main_t * vm,
 	}
 
       /* Enqueue buffers to threads */
-      n_enq = vlib_buffer_enqueue_to_thread (
-	vm, node, hmp->frame_queue_index, from, thread_indices,
-	frame->n_vectors, 1 /* drop on congestion */);
+      n_enq = vlib_buffer_enqueue_to_thread (vm, node, hmp->frame_queue_index, from, thread_indices,
+					     frame->n_vectors);
       if (n_enq < frame->n_vectors)
 	vlib_node_increment_counter (vm, node->node_index,
 				     HANDOFFDEMO_ERROR_CONGESTION_DROP,
@@ -209,8 +208,10 @@ handoffdemo_node_init (vlib_main_t * vm)
 {
   handoffdemo_main_t *hmp = &handoffdemo_main;
 
-  hmp->frame_queue_index = vlib_frame_queue_main_init
-    (handoffdemo_node_2.index, 16);
+  hmp->frame_queue_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = handoffdemo_node_2.index,
+    .queue_size = 16,
+  });
 
   return 0;
 }

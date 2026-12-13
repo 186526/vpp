@@ -33,6 +33,64 @@ The *ip_neighbor_t* for an IPv4 peer (learned e.g. over ARP) will
 install a *link_type=IPv4* when the entry is created and a
 link_type=MPLS on demand (i.e. when a route with output labels resolves via the peer).
 
+A neighbour is keyed by its address and interface, so the same address can
+exist on several interfaces. When that happens in one IP table, both entries
+install a */32* adj-fib for the same prefix and only one of them can be what the
+control plane intends. VPP keeps both and logs a warning naming the two
+interfaces, leaving the choice to the operator.
+
+Removing the last interface address that covers a neighbour also removes the
+neighbour, and its adj-fib, whether the entry is dynamic or static. A static
+entry is operator configuration and nothing re-adds it, so it is kept as long
+as any address still configured on the interface covers it: deleting one of
+several addresses that share a prefix does not discard neighbours the others
+still resolve. A dynamic entry is removed with the address and is learned
+again from the next packet.
+
+Aging is off by default. Both address families start with an age of 0, which
+means no neighbour is ever probed or expired: a dynamic entry stays until
+the interface address that covers it is removed, the interface goes down, the
+control plane deletes it, or the table it resolves through is deleted. The
+total number of neighbours per address family is bounded by *limit* instead
+(50000 by default), counted across every interface and every table, and with
+aging off reaching that limit refuses new learns rather than expiring old ones
+unless *recycle* is set. Aging is enabled per address family with
+``set ip neighbor-config ip4|ip6 age <seconds>``, and an entry is then probed
+once its age has passed and destroyed after three unanswered probes.
+
+Moving an address from one interface to another is two operations, and the
+order decides what happens to the neighbours of the old interface. Deleting
+the address from the old interface first destroys every neighbour that address
+covered, static ones included, before the address exists on the new interface:
+the traffic is blackholed for the interval between the two calls, and after the
+second call a dynamic entry is learned again while a static entry is not, so a
+control plane that programs static neighbours has to program them again on the
+new interface. The other order is only available inside a replace window: a
+plain add of a prefix that another interface in the same table already holds is
+refused, and a control plane has to bracket the move with
+``sw_interface_address_replace_begin`` and ``sw_interface_address_replace_end``.
+Inside that window the add of the prefix on the new interface deletes the old
+interface's copy first, which destroys the neighbours that address covered at
+that moment, so the old interface's neighbours go either way. Nothing migrates
+a neighbour between interfaces, because the interface is part of its key.
+
+A complete adjacency forwards to its rewrite and never asks ARP or ND for the
+address again, so the MAC of a static entry is only ever replaced by the
+control plane. When the device behind a static neighbour is replaced and the
+new device answers with a different MAC, the data plane's learn is refused in
+order to keep the entry the control plane programmed, and the entry keeps
+forwarding to the old MAC. The refusal is not silent: it is logged, it
+increments the ``/net/ip-neighbor/refused-learn`` counter for the interface,
+and the entry carries the *refused* flag until the control plane rewrites or
+deletes it, or a learn confirms the MAC it already holds. ``show ip neighbors``
+prints that flag as an ``R`` in its Flags column, and ``show ip neighbor-stats``
+prints the counter as ``if:`` on the interface's line. An entry carrying that
+flag is the one to look at when traffic to an address keeps reaching a device
+that was replaced. The flag is internal to this module and deliberately absent
+from the binary API, because it describes what the data plane observed rather
+than configuration, and adding it to the API would change the wire format of
+messages that downstream users already encode against.
+
 Adjacency
 ---------
 

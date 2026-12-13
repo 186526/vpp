@@ -121,10 +121,22 @@ enum
   /** Opaque data used by sub-graphs for their own purposes. */               \
   u32 opaque[10];
 
-typedef struct
+typedef union
 {
-  CLIB_ALIGN_MARK (align_mark, 64);
-  vlib_buffer_template_fields
+  struct
+  {
+    CLIB_ALIGN_MARK (align_mark, 64);
+    vlib_buffer_template_fields
+  };
+#ifdef CLIB_HAVE_VEC128
+  u8x16 as_u8x16[4];
+#endif
+#ifdef CLIB_HAVE_VEC256
+  u8x32 as_u8x32[2];
+#endif
+#ifdef CLIB_HAVE_VEC512
+  u8x64 as_u8x64[1];
+#endif
 } vlib_buffer_template_t;
 
 STATIC_ASSERT_SIZEOF (vlib_buffer_template_t, 64);
@@ -457,6 +469,12 @@ typedef struct
 
 #define VLIB_BUFFER_MAX_NUMA_NODES 32
 
+typedef enum
+{
+  VLIB_BUFFER_LAYOUT_PACKED,
+  VLIB_BUFFER_LAYOUT_NATURAL,
+} vlib_buffer_layout_t;
+
 typedef u32 (vlib_buffer_alloc_free_callback_t) (struct vlib_main_t *vm,
 						 u8 buffer_pool_index,
 						 u32 *buffers, u32 n_buffers);
@@ -481,6 +499,7 @@ typedef struct
   u16 ext_hdr_size;
   u32 default_data_size;
   clib_mem_page_sz_t log2_page_size;
+  vlib_buffer_layout_t layout;
 
   /* Hash table mapping buffer index into number
      0 => allocated but free, 1 => allocated and not-free.

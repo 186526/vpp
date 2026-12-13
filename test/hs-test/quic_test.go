@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"regexp"
+	"strings"
 	"time"
 
 	. "fd.io/hs-test/infra"
@@ -11,11 +12,13 @@ import (
 )
 
 func init() {
-	RegisterQuicTests(QuicAlpnMatchTest, QuicAlpnOverlapMatchTest, QuicAlpnServerPriorityMatchTest, QuicAlpnMismatchTest,
-		QuicAlpnEmptyServerListTest, QuicAlpnEmptyClientListTest, QuicBuiltinEchoTest, QuicCpsTest,
-		QuicBuiltinEchoBidirectionalTest, QuicBuiltinEchoTestBytesTest, QuicBuiltinEchoTestBytesBidirectionalTest,
+	RegisterQuicTests(QuicAlpnMatchTest, QuicClientHelloRetryTest, QuicAlpnOverlapMatchTest,
+		QuicAlpnServerPriorityMatchTest, QuicAlpnMismatchTest,
+		QuicAlpnEmptyServerListTest, QuicAlpnEmptyClientListTest, QuicBuiltinVperfZeroCopyTest,
+		QuicBuiltinVperfBidirectionalZeroCopyTest, QuicBuiltinVperfTest, QuicBuiltinVperfBidirectionalTest,
 		QuicReorderTest, QuicCrlRejectThenAllowTest)
-	RegisterNoTopoTests(QuicFailedHandshakeTest)
+	RegisterQuicMWTests(QuicCpsMWTest)
+	RegisterNoTopoTests(QuicFailedHandshakeTest, QuicCryptoContextTest)
 }
 
 func QuicCrlRejectThenAllowTest(s *QuicSuite) {
@@ -49,6 +52,7 @@ func QuicCrlRejectThenAllowTest(s *QuicSuite) {
 func QuicAlpnMatchTest(s *QuicSuite) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server alpn-proto1 3 uri quic://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl("show session verbose 2"))
 
 	uri := "quic://" + serverAddress
 	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client alpn-proto1 3 uri " + uri)
@@ -57,6 +61,45 @@ func QuicAlpnMatchTest(s *QuicSuite) {
 	AssertNotContains(o, "timeout")
 	// selected based on 1:1 match
 	AssertContains(o, "ALPN selected: h3")
+}
+
+func QuicClientHelloRetryTest(s *QuicSuite) {
+	serverVpp := s.Containers.ServerVpp.VppInstance
+	clientVpp := s.Containers.ClientVpp.VppInstance
+	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
+	Log(serverVpp.Vppctl("test tls server uri quic://" + serverAddress))
+
+	o := clientVpp.Vppctl("test tls client uri quic://" + serverAddress)
+	Log(o)
+	AssertContains(o, "TLS version: 1.3")
+	group := regexp.MustCompile(`Key agreement: ([^\r\n]+)`).FindStringSubmatch(o)
+	AssertEqual(2, len(group), "Expected the client's initial key-share group")
+
+	serverGroup := "P-256"
+	if strings.TrimSpace(group[1]) == "secp256r1" {
+		serverGroup = "X25519"
+	}
+	Log("Initial client key share: " + strings.TrimSpace(group[1]) + "; server requires: " + serverGroup)
+	o = serverVpp.Vppctl("app crypto add tls-profile app test_tls_server groups " + serverGroup)
+	Log(o)
+	AssertContains(o, "profile 0")
+
+	serverAddress2 := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port2
+	o = serverVpp.Vppctl("test tls server alpn-proto1 3 profile-index 0 uri quic://" + serverAddress2)
+	Log(o)
+	AssertNotContains(o, "failed")
+	AssertNotContains(o, "error")
+
+	o = clientVpp.Vppctl("test tls client alpn-proto1 2 alpn-proto2 3 uri quic://" + serverAddress2)
+	Log(o)
+	AssertNotContains(o, "connect error")
+	AssertNotContains(o, "timeout")
+	AssertContains(o, "ALPN selected: h3")
+	AssertContains(o, "TLS version: 1.3")
+
+	o = serverVpp.Vppctl("show test tls server")
+	Log(o)
+	AssertContains(o, "accepted connections 2")
 }
 
 func QuicAlpnOverlapMatchTest(s *QuicSuite) {
@@ -75,6 +118,7 @@ func QuicAlpnOverlapMatchTest(s *QuicSuite) {
 func QuicAlpnServerPriorityMatchTest(s *QuicSuite) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server alpn-proto1 3 alpn-proto2 1 uri quic://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl("show session verbose 2"))
 
 	uri := "quic://" + serverAddress
 	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client alpn-proto1 1 alpn-proto2 3 uri " + uri)
@@ -90,6 +134,7 @@ func QuicAlpnMismatchTest(s *QuicSuite) {
 	clientVpp := s.Containers.ClientVpp.VppInstance
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 	Log(serverVpp.Vppctl("test tls server alpn-proto1 2 alpn-proto2 1 uri quic://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl("show session verbose 2"))
 
 	uri := "quic://" + serverAddress
 	o := clientVpp.Vppctl("test tls client alpn-proto1 3 alpn-proto2 4 uri " + uri)
@@ -100,12 +145,21 @@ func QuicAlpnMismatchTest(s *QuicSuite) {
 	AssertContains(o, "connect error failed tls handshake")
 	// check if everything is cleanup
 	// server should have only 2 listener sessions (udp and quic) and app no accepted connection
+	// server cleanup connection with delay ~1 second
+	serverCleanupDone := false
+	for range 5 {
+		o = serverVpp.Vppctl("show session verbose 2")
+		if strings.Contains(o, "active sessions 2") {
+			Log(o)
+			serverCleanupDone = true
+			break
+		}
+		time.Sleep(1 * time.Second)
+	}
+	AssertEqual(true, serverCleanupDone, "server sessions not cleaned up")
 	o = serverVpp.Vppctl("show test tls server")
 	Log(o)
 	AssertContains(o, "accepted connections 0")
-	o = serverVpp.Vppctl("show session verbose 2")
-	Log(o)
-	AssertContains(o, "active sessions 2")
 	// no session on client
 	o = clientVpp.Vppctl("show session verbose 2")
 	Log(o)
@@ -115,6 +169,7 @@ func QuicAlpnMismatchTest(s *QuicSuite) {
 func QuicAlpnEmptyServerListTest(s *QuicSuite) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server uri quic://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl("show session verbose 2"))
 
 	uri := "quic://" + serverAddress
 	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client alpn-proto1 3 alpn-proto2 2 uri " + uri)
@@ -128,6 +183,7 @@ func QuicAlpnEmptyServerListTest(s *QuicSuite) {
 func QuicAlpnEmptyClientListTest(s *QuicSuite) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
 	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server alpn-proto1 3 alpn-proto2 1 uri quic://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl("show session verbose 2"))
 
 	uri := "quic://" + serverAddress
 	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client uri " + uri)
@@ -160,7 +216,79 @@ func QuicFailedHandshakeTest(s *NoTopoSuite) {
 	AssertContains(o, "active sessions 2", "expected only listeners")
 }
 
-func quicBuiltinEcho(s *QuicSuite, uni bool) {
+func QuicCryptoContextTest(s *NoTopoSuite) {
+	vpp := s.Containers.Vpp.VppInstance
+	Log(vpp.Vppctl("show quic"))
+	serverAddress := s.Interfaces.Tap.Ip4AddressString() + ":" + s.Ports.Http
+	Log(vpp.Vppctl("test tls server uri quic://" + serverAddress))
+	o := vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertContains(o, "[0][test_tls_server n_sub: 1, ckpair: 1]")
+	AssertNotContains(o, "[verify: ")
+	AssertNotContains(o, "[tls_profile: ")
+
+	// add second listener which should use same quic crypto context
+	serverAddress2 := s.Interfaces.Tap.Ip4AddressString() + ":" + s.Ports.NginxServer
+	Log(vpp.Vppctl("test tls server use-last-ckpair uri quic://" + serverAddress2))
+	o = vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertContains(o, "[0][test_tls_server n_sub: 2, ckpair: 1]")
+
+	// add third listener with alpn proto set which should use new quic crypto context
+	serverAddress3 := s.Interfaces.Tap.Ip4AddressString() + ":" + s.Ports.CutThru
+	Log(vpp.Vppctl("test tls server use-last-ckpair alpn-proto1 3 uri quic://" + serverAddress3))
+	o = vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertContains(o, "[0][test_tls_server n_sub: 2, ckpair: 1]")
+	AssertContains(o, "[1][test_tls_server n_sub: 1, ckpair: 1]")
+
+	// add fourth listener with tls profile which should use new quic crypto context
+	o = vpp.Vppctl("app crypto add tls-profile app test_tls_server " +
+		"ciphersuites TLS_AES_256_GCM_SHA384")
+	Log(o)
+	AssertNotContains(o, "error")
+	AssertContains(o, "profile 0")
+	serverAddress4 := s.Interfaces.Tap.Ip4AddressString() + ":" + s.Ports.NginxServerSsl
+	Log(vpp.Vppctl("test tls server profile-index 0 uri quic://" + serverAddress4))
+	o = vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertContains(o, "[0][test_tls_server n_sub: 2, ckpair: 1]")
+	AssertContains(o, "[1][test_tls_server n_sub: 1, ckpair: 1]")
+	AssertContains(o, "[2][test_tls_server n_sub: 1, ckpair: 2][tls_profile: 0]")
+
+	// start anonther app which should use it own quic crypto context
+	serverAddress5 := s.Interfaces.Tap.Ip4AddressString() + ":" + s.Ports.NginxHttp3
+	Log(vpp.Vppctl("vperf server fifo-size 8k uri quic://" + serverAddress5))
+	o = vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertContains(o, "[3][vperf_srv_builtin n_sub: 1")
+
+	// remove app to test cleanup
+	Log(vpp.Vppctl("vperf server stop"))
+	o = vpp.Vppctl("show quic crypto context")
+	Log(o)
+	AssertNotContains(o, "[3][vperf_srv_builtin n_sub: 1")
+	AssertContains(o, "[0][test_tls_server n_sub: 2, ckpair: 1]")
+	AssertContains(o, "[1][test_tls_server n_sub: 1, ckpair: 1]")
+	AssertContains(o, "[2][test_tls_server n_sub: 1, ckpair: 2][tls_profile: 0]")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := quic.DialAddr(
+		ctx,
+		serverAddress3,
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}, SessionTicketsDisabled: true},
+		&quic.Config{},
+	)
+	AssertNil(err)
+	o = vpp.Vppctl("show session proto quic state ready verbose 2")
+	Log(o)
+	AssertContains(o, "1 sessions matched filter")
+	AssertContains(o, "alpn-selected: h3")
+	AssertContains(o, "crctx: 1")
+}
+
+func quicBuiltinVperf(s *QuicSuite, uni bool) {
 	expr := `(\d+\.\d)-(\d+.\d)\s+(\d+\.\d+)[KMG]\s+0\s+\d+\.\d+[KMG]b/s\s+(\d?\.\d+)ms`
 	if uni {
 		expr = `(\d+\.\d)-(\d+.\d)\s+(\d+\.\d+)[KMG]\s+(\d+\.\d+)[KMG]\s+\d+\.\d+[KMG]b/s\s+(\d?\.\d+)ms`
@@ -169,10 +297,10 @@ func quicBuiltinEcho(s *QuicSuite, uni bool) {
 	serverVpp := s.Containers.ServerVpp.VppInstance
 	clientVpp := s.Containers.ClientVpp.VppInstance
 
-	Log(serverVpp.Vppctl("test echo server " +
+	Log(serverVpp.Vppctl("vperf server " +
 		" uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1))
 
-	cmd := "test echo client run-time 30 report-interval "
+	cmd := "vperf client run-time 30 report-interval "
 	if uni {
 		cmd += "echo-bytes "
 	}
@@ -185,26 +313,26 @@ func quicBuiltinEcho(s *QuicSuite, uni bool) {
 		// check if all intervals have non-zero TX bytes
 		AssertEqual(30, len(matches))
 	} else {
-		AssertEmpty("invalid echo test client output")
+		AssertEmpty("invalid vperf client output")
 	}
 }
 
-func QuicBuiltinEchoTest(s *QuicSuite) {
-	quicBuiltinEcho(s, false)
+func QuicBuiltinVperfZeroCopyTest(s *QuicSuite) {
+	quicBuiltinVperf(s, false)
 }
 
-func QuicBuiltinEchoBidirectionalTest(s *QuicSuite) {
-	quicBuiltinEcho(s, true)
+func QuicBuiltinVperfBidirectionalZeroCopyTest(s *QuicSuite) {
+	quicBuiltinVperf(s, true)
 }
 
-func QuicBuiltinEchoTestBytesTest(s *QuicSuite) {
+func QuicBuiltinVperfTest(s *QuicSuite) {
 	serverVpp := s.Containers.ServerVpp.VppInstance
 	clientVpp := s.Containers.ClientVpp.VppInstance
 
-	Log(serverVpp.Vppctl("test echo server " +
+	Log(serverVpp.Vppctl("vperf server " +
 		" uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1))
 
-	cmd := "test echo client test-bytes bytes 8388601 "
+	cmd := "vperf client test-bytes bytes 8388601 "
 	cmd += "uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1
 
 	o := clientVpp.Vppctl(cmd)
@@ -212,14 +340,14 @@ func QuicBuiltinEchoTestBytesTest(s *QuicSuite) {
 	AssertNotContains(o, "failed")
 }
 
-func QuicBuiltinEchoTestBytesBidirectionalTest(s *QuicSuite) {
+func QuicBuiltinVperfBidirectionalTest(s *QuicSuite) {
 	serverVpp := s.Containers.ServerVpp.VppInstance
 	clientVpp := s.Containers.ClientVpp.VppInstance
 
-	Log(serverVpp.Vppctl("test echo server " +
+	Log(serverVpp.Vppctl("vperf server " +
 		" uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1))
 
-	cmd := "test echo client echo-bytes test-bytes bytes 8388608 "
+	cmd := "vperf client echo-bytes test-bytes bytes 8388608 "
 	cmd += "uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1
 
 	o := clientVpp.Vppctl(cmd)
@@ -227,15 +355,22 @@ func QuicBuiltinEchoTestBytesBidirectionalTest(s *QuicSuite) {
 	AssertNotContains(o, "failed")
 }
 
-func QuicCpsTest(s *QuicSuite) {
+func QuicCpsMWTest(s *QuicSuite) {
+	var memoryConfig Stanza
+	memoryConfig.NewStanza("memory").Append("main-heap-size 2G").Close()
+	var quicConfig Stanza
+	quicConfig.NewStanza("quic").Append("fifo-size 4k").Append("first-segment-size 134217728").Close()
+	s.CpusPerVppContainer = 2
+	s.SetupTest(memoryConfig, quicConfig)
+
 	serverVpp := s.Containers.ServerVpp.VppInstance
 	clientVpp := s.Containers.ClientVpp.VppInstance
 
-	Log(serverVpp.Vppctl("test echo server " +
+	Log(serverVpp.Vppctl("vperf server fifo-size 4k" +
 		" uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1))
 
 	// syn-timeout must be less than quic connection timeout (30 seconds)
-	o := clientVpp.Vppctl("test echo client nclients 10000 bytes 64 syn-timeout 27" +
+	o := clientVpp.Vppctl("vperf client nclients 10000 bytes 64 syn-timeout 27 fifo-size 4k" +
 		" uri quic://" + s.Interfaces.Server.Ip4AddressString() + "/" + s.Ports.Port1)
 	Log(o)
 	// wait a bit to be sure quic do not crash when app detached after syn-timeout
@@ -244,6 +379,8 @@ func QuicCpsTest(s *QuicSuite) {
 	Log(clientVpp.Vppctl("show quic"))
 	Log(serverVpp.Vppctl("show quic crypto context"))
 	Log(clientVpp.Vppctl("show quic crypto context"))
+	Log(serverVpp.Vppctl("show error"))
+	Log(clientVpp.Vppctl("show error"))
 }
 
 func QuicReorderTest(s *QuicSuite) {
@@ -257,7 +394,7 @@ func QuicReorderTest(s *QuicSuite) {
 	serverVpp.Vppctl("nsim output-feature enable-disable " + s.Interfaces.Server.VppName())
 	Log(serverVpp.Vppctl("show nsim"))
 
-	quicBuiltinEcho(s, true)
+	quicBuiltinVperf(s, true)
 	Log(serverVpp.Vppctl("show session verbose 2"))
 	Log(clientVpp.Vppctl("show session verbose 2"))
 	Log(serverVpp.Vppctl("show error"))

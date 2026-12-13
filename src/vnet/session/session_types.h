@@ -208,19 +208,20 @@ typedef enum
     SESSION_N_STATES,
 } __clib_packed session_state_t;
 
-#define foreach_session_flag                                                  \
-  _ (RX_EVT, "rx-event")                                                      \
-  _ (PROXY, "proxy")                                                          \
-  _ (CUSTOM_TX, "custom-tx")                                                  \
-  _ (IS_MIGRATING, "migrating")                                               \
-  _ (UNIDIRECTIONAL, "unidirectional")                                        \
-  _ (CUSTOM_FIFO_TUNING, "custom-fifo-tuning")                                \
-  _ (HALF_OPEN, "half-open")                                                  \
-  _ (APP_CLOSED, "app-closed")                                                \
-  _ (IS_CLESS, "connectionless")                                              \
-  _ (RX_READY, "rx-ready")                                                    \
-  _ (TPT_INIT_CLOSE, "transport-init-close")                                  \
-  _ (STREAM, "stream")
+#define foreach_session_flag                                                                       \
+  _ (RX_EVT, "rx-event")                                                                           \
+  _ (PROXY, "proxy")                                                                               \
+  _ (CUSTOM_TX, "custom-tx")                                                                       \
+  _ (IS_MIGRATING, "migrating")                                                                    \
+  _ (UNIDIRECTIONAL, "unidirectional")                                                             \
+  _ (CUSTOM_FIFO_TUNING, "custom-fifo-tuning")                                                     \
+  _ (HALF_OPEN, "half-open")                                                                       \
+  _ (APP_CLOSED, "app-closed")                                                                     \
+  _ (IS_CLESS, "connectionless")                                                                   \
+  _ (RX_READY, "rx-ready")                                                                         \
+  _ (TPT_INIT_CLOSE, "transport-init-close")                                                       \
+  _ (STREAM, "stream")                                                                             \
+  _ (CLEANUP_PENDING, "cleanup-pending")
 
 typedef enum session_flags_bits_
 {
@@ -274,6 +275,9 @@ typedef struct session_
   /** App listener index in app's listener pool if a listener */
   u32 al_index;
 
+  /** Opaque, for general use */
+  u32 opaque;
+
   union
   {
     /** Parent listener session index if the result of an accept */
@@ -283,10 +287,10 @@ typedef struct session_
     u32 ho_index;
   };
 
-  /** Opaque, for general use */
-  u32 opaque;
+  /** Listener instance identity for queued cut-through connects */
+  u64 ct_listener_id;
 
-    CLIB_CACHE_LINE_ALIGN_MARK (pad);
+  CLIB_CACHE_LINE_ALIGN_MARK (pad);
 } session_t;
 
 always_inline session_type_t

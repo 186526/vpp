@@ -466,14 +466,17 @@ nat44_ei_init (vlib_main_t *vm)
   nat_dpo_module_init ();
   nat_ha_init (vm, nm->num_workers, num_threads);
 
-  nm->hairpinning_fq_index =
-    vlib_frame_queue_main_init (nat44_ei_hairpinning_node.index, 0);
+  nm->hairpinning_fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = nat44_ei_hairpinning_node.index,
+  });
   nm->in2out_hairpinning_finish_ip4_lookup_node_fq_index =
-    vlib_frame_queue_main_init (
-      nat44_ei_in2out_hairpinning_finish_ip4_lookup_node.index, 0);
+    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+      .node_index = nat44_ei_in2out_hairpinning_finish_ip4_lookup_node.index,
+    });
   nm->in2out_hairpinning_finish_interface_output_node_fq_index =
-    vlib_frame_queue_main_init (
-      nat44_ei_in2out_hairpinning_finish_interface_output_node.index, 0);
+    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+      .node_index = nat44_ei_in2out_hairpinning_finish_interface_output_node.index,
+    });
   return nat44_ei_api_hookup (vm);
 }
 
@@ -497,8 +500,8 @@ nat44_ei_plugin_enable (nat44_ei_config_t c)
 
   nm->rconfig = c;
 
-  if (!nm->frame_queue_nelts)
-    nm->frame_queue_nelts = NAT_FQ_NELTS_DEFAULT;
+  if (!nm->handoff_queue_size)
+    nm->handoff_queue_size = NAT_HQ_SIZE_DEFAULT;
 
   nm->translations = c.sessions;
   nm->translation_buckets = nat_calc_bihash_buckets (c.sessions);
@@ -538,18 +541,25 @@ nat44_ei_plugin_enable (nat44_ei_config_t c)
     {
       if (nm->fq_in2out_index == ~0)
 	{
-	  nm->fq_in2out_index = vlib_frame_queue_main_init (
-	    nm->in2out_node_index, nm->frame_queue_nelts);
+	  nm->fq_in2out_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	    .node_index = nm->in2out_node_index,
+	    .queue_size = nm->handoff_queue_size,
+	  });
 	}
       if (nm->fq_out2in_index == ~0)
 	{
-	  nm->fq_out2in_index = vlib_frame_queue_main_init (
-	    nm->out2in_node_index, nm->frame_queue_nelts);
+	  nm->fq_out2in_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	    .node_index = nm->out2in_node_index,
+	    .queue_size = nm->handoff_queue_size,
+	  });
 	}
       if (nm->fq_in2out_output_index == ~0)
 	{
-	  nm->fq_in2out_output_index = vlib_frame_queue_main_init (
-	    nm->in2out_output_node_index, nm->frame_queue_nelts);
+	  nm->fq_in2out_output_index =
+	    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+	      .node_index = nm->in2out_output_node_index,
+	      .queue_size = nm->handoff_queue_size,
+	    });
 	}
     }
 
@@ -1295,6 +1305,9 @@ nat44_ei_plugin_disable ()
 
   nm->forwarding_enabled = 0;
   nm->enabled = 0;
+
+  fib_table_unlock (nm->outside_fib_index, FIB_PROTOCOL_IP4, nm->fib_src_hi);
+  fib_table_unlock (nm->inside_fib_index, FIB_PROTOCOL_IP4, nm->fib_src_hi);
 
   return error;
 }
@@ -2414,6 +2427,7 @@ nat44_ei_add_static_mapping_internal (ip4_address_t l_addr,
   nat44_ei_static_mapping_t *m;
   u32 fib_index = ~0;
   u32 worker_index;
+  u32 record_flags = flags;
 
   fail_if_disabled ();
 
@@ -2480,6 +2494,15 @@ nat44_ei_add_static_mapping_internal (ip4_address_t l_addr,
       init_nat_k (&kv, l_addr, l_port, fib_index, proto);
       if (!clib_bihash_search_8_8 (&nm->static_mapping_by_local, &kv, &value))
 	{
+	  /* the external key names an address-only record and the local key
+	   * did not, so the external key was built with a port and protocol
+	   * the record zeroed; the record keeps the flags it was added with,
+	   * so a delete can tell what to take away */
+	  if (is_sm_addr_only (pool_elt_at_index (nm->static_mappings, value.value)->flags))
+	    {
+	      record_flags |= NAT44_EI_SM_FLAG_ADDR_ONLY;
+	    }
+	  fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, nm->fib_src_low);
 	  return VNET_API_ERROR_VALUE_EXIST;
 	}
     }
@@ -2494,6 +2517,7 @@ nat44_ei_add_static_mapping_internal (ip4_address_t l_addr,
 	      nat44_ei_del_resolve_record (l_addr, l_port, e_port, proto,
 					   vrf_id, sw_if_index, flags);
 	    }
+	  fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, nm->fib_src_low);
 	  return VNET_API_ERROR_NO_SUCH_ENTRY;
 	}
     }
@@ -2501,7 +2525,7 @@ nat44_ei_add_static_mapping_internal (ip4_address_t l_addr,
   pool_get (nm->static_mappings, m);
   clib_memset (m, 0, sizeof (*m));
 
-  m->flags = flags;
+  m->flags = record_flags;
   m->local_addr = l_addr;
   m->external_addr = e_addr;
 
@@ -2570,6 +2594,7 @@ nat44_ei_del_static_mapping_internal (ip4_address_t l_addr,
   nat44_ei_lb_addr_port_t *local;
   nat44_ei_static_mapping_t *m;
   u32 fib_index = ~0;
+  u32 record_flags;
   nat44_ei_user_key_t u_key;
 
   fail_if_disabled ();
@@ -2598,6 +2623,10 @@ nat44_ei_del_static_mapping_internal (ip4_address_t l_addr,
     }
 
   m = pool_elt_at_index (nm->static_mappings, value.value);
+  /* the external key is built from every field the caller gives, while an
+   * address-only record zeroes its port and protocol and a delete that omits
+   * them meets it all the same, so the record decides what it carried */
+  record_flags = m->flags;
 
   if (is_sm_identity_nat (flags))
     {
@@ -2614,8 +2643,12 @@ nat44_ei_del_static_mapping_internal (ip4_address_t l_addr,
 	    {
 	      local = pool_elt_at_index (m->locals, local - m->locals);
 	      fib_index = local->fib_index;
+	      /* the walk ends at the record it removes: it has nothing
+	       * left to look for, and pool_put frees and poisons the slot
+	       * it is standing on */
 	      pool_put (m->locals, local);
 	      found = 1;
+	      break;
 	    }
 	}
       if (!found)
@@ -2650,8 +2683,8 @@ nat44_ei_del_static_mapping_internal (ip4_address_t l_addr,
       u_key.addr = m->local_addr;
       u_key.fib_index = fib_index;
       kv.key = u_key.as_u64;
-      nat44_ei_static_mapping_del_sessions (
-	nm, tnm, u_key, is_sm_addr_only (flags), e_addr, e_port);
+      nat44_ei_static_mapping_del_sessions (nm, tnm, u_key, is_sm_addr_only (record_flags), e_addr,
+					    e_port);
     }
 
   fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, nm->fib_src_low);
@@ -2667,7 +2700,7 @@ nat44_ei_del_static_mapping_internal (ip4_address_t l_addr,
       vec_free (m->workers);
       pool_put (nm->static_mappings, m);
 
-      if (is_sm_addr_only (flags) && !is_sm_identity_nat (flags))
+      if (is_sm_addr_only (record_flags) && !is_sm_identity_nat (record_flags))
 	{
 	  nat44_ei_add_del_addr_to_fib_foreach_out_if (&e_addr, 0);
 	}
@@ -2983,8 +3016,17 @@ nat44_ei_add_address (ip4_address_t *addr, u32 vrf_id)
   nat44_ei_main_t *nm = &nat44_ei_main;
   vlib_thread_main_t *tm = vlib_get_thread_main ();
   nat44_ei_address_t *ap;
+  u32 fib_index;
 
   fail_if_disabled ();
+
+  /* the address is looked up before it is added, and the tenant's table is
+   * locked before the lookup, so the refusal below has a lock to release */
+  fib_index = ~0;
+  if (vrf_id != ~0)
+    {
+      fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP4, vrf_id, nm->fib_src_low);
+    }
 
   /* Check if address already exists */
   vec_foreach (ap, nm->addresses)
@@ -2992,20 +3034,15 @@ nat44_ei_add_address (ip4_address_t *addr, u32 vrf_id)
       if (ap->addr.as_u32 == addr->as_u32)
 	{
 	  nat44_ei_log_err ("address exist");
+	  fib_table_unlock (fib_index, FIB_PROTOCOL_IP4, nm->fib_src_low);
 	  return VNET_API_ERROR_VALUE_EXIST;
 	}
     }
 
   vec_add2 (nm->addresses, ap, 1);
 
-  ap->fib_index = ~0;
+  ap->fib_index = fib_index;
   ap->addr = *addr;
-
-  if (vrf_id != ~0)
-    {
-      ap->fib_index = fib_table_find_or_create_and_lock (
-	FIB_PROTOCOL_IP4, vrf_id, nm->fib_src_low);
-    }
 
   nat_protocol_t proto;
   for (proto = 0; proto < NAT_N_PROTOCOLS; ++proto)
@@ -3273,11 +3310,16 @@ nat44_ei_ip4_add_del_interface_address_cb (ip4_main_t *im, uword opaque,
 }
 
 int
-nat44_ei_set_frame_queue_nelts (u32 frame_queue_nelts)
+nat44_ei_set_handoff_queue_size (u32 handoff_queue_size)
 {
-  fail_if_enabled ();
   nat44_ei_main_t *nm = &nat44_ei_main;
-  nm->frame_queue_nelts = frame_queue_nelts;
+
+  fail_if_enabled ();
+
+  if (handoff_queue_size == 0 || (handoff_queue_size & (handoff_queue_size - 1)))
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  nm->handoff_queue_size = handoff_queue_size;
   return 0;
 }
 

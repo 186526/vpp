@@ -483,8 +483,22 @@ dpdk_clear_hw_interface_counters (u32 instance)
   dpdk_main_t *dm = &dpdk_main;
   dpdk_device_t *xd = vec_elt_at_index (dm->devices, instance);
 
-  rte_eth_stats_reset (xd->port_id);
+  /* Devices without an extended stats reset fall back to the basic stats
+   * reset, so reset both before sampling the new baseline. */
   rte_eth_xstats_reset (xd->port_id);
+
+  /* dpdk_update_counters() measures the next delta against the sample cached
+   * in xd->stats, so seed both caches with the post-reset sample; leaving the
+   * pre-reset values there makes the next poll report a decrease and drop the
+   * counters collected after the reset. rte_eth_stats_get() zeroes xd->stats
+   * before it can fail, so last_stats only follows a sample DPDK reported as
+   * successful. A failed reset leaves both caches untouched, so a PMD that
+   * cleared its counters before reporting the error loses up to one poll
+   * interval of credit and credits again afterwards, because
+   * dpdk_update_counters() replaces last_stats before it compares. Counters
+   * collected between the reset and this sample are not credited. */
+  if (rte_eth_stats_reset (xd->port_id) == 0 && rte_eth_stats_get (xd->port_id, &xd->stats) == 0)
+    clib_memcpy_fast (&xd->last_stats, &xd->stats, sizeof (xd->last_stats));
 }
 
 static clib_error_t *
@@ -738,6 +752,7 @@ dpdk_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
       rxq = vec_elt_at_index (xd->rx_queues, qid);
       f = clib_file_get (fm, rxq->clib_file_index);
       fm->file_update (f, UNIX_FILE_UPDATE_DELETE);
+      rxq->clib_file_registered = 0;
     }
   else if (!(xd->flags & DPDK_DEVICE_FLAG_INT_UNMASKABLE))
     rv = rte_eth_dev_rx_intr_enable (xd->port_id, qid);
@@ -746,6 +761,7 @@ dpdk_interface_rx_mode_change (vnet_main_t *vnm, u32 hw_if_index, u32 qid,
       rxq = vec_elt_at_index (xd->rx_queues, qid);
       f = clib_file_get (fm, rxq->clib_file_index);
       fm->file_update (f, UNIX_FILE_UPDATE_ADD);
+      rxq->clib_file_registered = 1;
     }
   if (rv)
     return clib_error_return (0, "dpdk_interface_rx_mode_change: %U", format_dpdk_rte_err, rv);

@@ -16,6 +16,7 @@
 #include <vnet/ip/ip6_to_ip4.h>
 #include <vppinfra/bihash_48_8.h>
 #include <vnet/ip/reass/ip6_sv_reass.h>
+#include <vnet/ip/reass/ip6_reass.h>
 #include <vnet/ip/ip6_inlines.h>
 
 #define MSEC_PER_SEC			1000
@@ -25,6 +26,10 @@
 #define IP6_SV_REASS_MAX_REASSEMBLIES_DEFAULT	   1024
 #define IP6_SV_REASS_MAX_REASSEMBLY_LENGTH_DEFAULT 3
 #define IP6_SV_REASS_HT_LOAD_FACTOR		   (0.75)
+/* The call sites widen nbuckets * 1024 to uword, so this bound is not a hash
+ * sizing limit: it is a policy cap that makes the set API reject
+ * max_reassemblies above 1572864. */
+#define IP6_SV_REASS_MAX_NBUCKETS (1u << 21)
 
 typedef enum
 {
@@ -144,11 +149,14 @@ typedef struct
   /** Worker handoff */
   u32 fq_index;
   u32 fq_feature_index;
+  u32 fq_multicast_feature_index;
   u32 fq_output_feature_index;
   u32 fq_custom_context_index;
 
   // reference count for enabling/disabling feature - per interface
   u32 *feature_use_refcount_per_intf;
+  // reference count for enabling/disabling multicast feature - per interface
+  u32 *multicast_feature_use_refcount_per_intf;
   // reference count for enabling/disabling output feature - per interface
   u32 *output_feature_use_refcount_per_intf;
 
@@ -397,6 +405,181 @@ ip6_sv_reass_is_complete (ip6_sv_reass_t *reass, bool extended)
   return reass->first_fragment_seen;
 }
 
+/**
+ * @brief Extract L4 information from an IPv6 packet.
+ *
+ * Walks the IPv6 extension header chain to find the L4 header and
+ * extracts ports, ICMP type/TCP flags, and TCP sequence/ack numbers.
+ *
+ * Supports TCP, UDP, DCCP, UDP-Lite, SCTP (all have src/dst ports at
+ * offsets 0 and 2) and ICMP6 (uses identifier as "port", and extracts
+ * the inner packet's ports from ICMP error messages).
+ *
+ * Packets carrying an unsupported protocol (e.g. ICMP6 neighbor/router
+ * discovery, GRE, ESP) are not a failure - the reassembly features must
+ * stay transparent for such traffic. They pass through with zeroed port
+ * fields, matching the historical behavior of ip6_get_port().
+ *
+ * @param vm                VLIB main.
+ * @param b                 Buffer containing the packet.
+ * @param ip6               IPv6 header.
+ * @param buffer_len        Buffer length.
+ * @param ip_protocol       Output: L4 protocol number.
+ * @param src_port          Output: source port (network byte order).
+ * @param dst_port          Output: destination port (network byte order).
+ * @param icmp_type_or_tcp_flags  Output: ICMP type or TCP flags.
+ * @param tcp_ack_number    Output: TCP ack number.
+ * @param tcp_seq_number    Output: TCP seq number.
+ * @param l4_hdr            Output: pointer to L4 header.
+ *
+ * @returns 0 on success (unsupported protocols succeed with zeroed
+ * ports), -1 on parse failure, non-first fragment or truncated L4
+ * header of a supported protocol.
+ */
+always_inline int
+ip6_sv_reass_get_l4_info_and_ports (vlib_main_t *vm, vlib_buffer_t *b, ip6_header_t *ip6,
+				    u16 buffer_len, u8 *ip_protocol, u16 *src_port, u16 *dst_port,
+				    u8 *icmp_type_or_tcp_flags, u32 *tcp_ack_number,
+				    u32 *tcp_seq_number, void **l4_hdr)
+{
+  u8 l4_protocol;
+  u16 l4_offset;
+  u16 frag_offset;
+  u8 *l4;
+  u8 *data_end = u8_ptr_add (vlib_buffer_get_current (b), b->current_length);
+
+  if (ip6_parse (vm, b, ip6, buffer_len, &l4_protocol, &l4_offset, &frag_offset))
+    {
+      return -1;
+    }
+  if (frag_offset && ip6_frag_hdr_offset (((ip6_frag_hdr_t *) u8_ptr_add (ip6, frag_offset))))
+    return -1;
+
+  if (ip_protocol)
+    *ip_protocol = l4_protocol;
+  l4 = u8_ptr_add (ip6, l4_offset);
+  if (l4_hdr)
+    *l4_hdr = l4;
+
+  if (PREDICT_TRUE ((l4_protocol == IP_PROTOCOL_TCP) || (l4_protocol == IP_PROTOCOL_UDP) ||
+		    (l4_protocol == IP_PROTOCOL_DCCP) || (l4_protocol == IP_PROTOCOL_SCTP) ||
+		    (l4_protocol == IP_PROTOCOL_UDP_LITE)))
+    {
+      if (l4_protocol == IP_PROTOCOL_TCP)
+	{
+	  if (l4 + sizeof (tcp_header_t) > data_end)
+	    return -1;
+	}
+      else
+	{
+	  if (l4 + sizeof (udp_header_t) > data_end)
+	    return -1;
+	}
+      if (src_port)
+	*src_port = ((udp_header_t *) l4)->src_port;
+      if (dst_port)
+	*dst_port = ((udp_header_t *) l4)->dst_port;
+      if (icmp_type_or_tcp_flags && l4_protocol == IP_PROTOCOL_TCP)
+	*icmp_type_or_tcp_flags = ((tcp_header_t *) l4)->flags;
+      if (tcp_ack_number && l4_protocol == IP_PROTOCOL_TCP)
+	*tcp_ack_number = ((tcp_header_t *) l4)->ack_number;
+      if (tcp_seq_number && l4_protocol == IP_PROTOCOL_TCP)
+	*tcp_seq_number = ((tcp_header_t *) l4)->seq_number;
+      return 0;
+    }
+  else if (l4_protocol == IP_PROTOCOL_ICMP6)
+    {
+      if (l4 + sizeof (icmp46_header_t) > data_end)
+	return -1;
+      icmp46_header_t *icmp = (icmp46_header_t *) l4;
+      if (icmp_type_or_tcp_flags)
+	*icmp_type_or_tcp_flags = icmp->type;
+      if (icmp->type == ICMP6_echo_request || icmp->type == ICMP6_echo_reply)
+	{
+	  if (l4 + sizeof (icmp46_header_t) + 2 > data_end)
+	    return -1;
+	  u16 id = ((u16 *) icmp)[2];
+	  if (src_port)
+	    *src_port = id;
+	  if (dst_port)
+	    *dst_port = id;
+	  return 0;
+	}
+      /*
+       * ICMP6 error message: extract ports from inner IPv6 packet.
+       * ICMP6 errors: 1=dest_unreachable, 2=packet_too_big,
+       * 3=time_exceeded, 4=parameter_problem.
+       */
+      if (clib_net_to_host_u16 (ip6->payload_length) >= 64 &&
+	  icmp->type >= ICMP6_destination_unreachable && icmp->type <= ICMP6_parameter_problem)
+	{
+	  u16 ip6_pay_len = clib_net_to_host_u16 (ip6->payload_length);
+	  ip6_header_t *inner_ip6 = (ip6_header_t *) u8_ptr_add (icmp, 8);
+	  u8 inner_l4_protocol;
+	  u16 inner_l4_offset;
+	  u16 inner_frag_offset;
+	  u8 *inner_l4;
+
+	  if (ip6_parse (vm, b, inner_ip6, ip6_pay_len - 8, &inner_l4_protocol, &inner_l4_offset,
+			 &inner_frag_offset))
+	    goto zero_ports;
+
+	  if (inner_frag_offset &&
+	      ip6_frag_hdr_offset (((ip6_frag_hdr_t *) u8_ptr_add (inner_ip6, inner_frag_offset))))
+	    goto zero_ports;
+
+	  inner_l4 = u8_ptr_add (inner_ip6, inner_l4_offset);
+	  if ((inner_l4_protocol == IP_PROTOCOL_TCP) || (inner_l4_protocol == IP_PROTOCOL_UDP) ||
+	      (inner_l4_protocol == IP_PROTOCOL_DCCP) || (inner_l4_protocol == IP_PROTOCOL_SCTP) ||
+	      (inner_l4_protocol == IP_PROTOCOL_UDP_LITE))
+	    {
+	      if (inner_l4 + sizeof (udp_header_t) > data_end)
+		goto zero_ports;
+	      if (src_port)
+		*src_port = ((udp_header_t *) inner_l4)->dst_port;
+	      if (dst_port)
+		*dst_port = ((udp_header_t *) inner_l4)->src_port;
+	      return 0;
+	    }
+	  else if (inner_l4_protocol == IP_PROTOCOL_ICMP6)
+	    {
+	      icmp46_header_t *inner_icmp = (icmp46_header_t *) inner_l4;
+	      if (inner_icmp->type == ICMP6_echo_request || inner_icmp->type == ICMP6_echo_reply)
+		{
+		  if (inner_l4 + sizeof (icmp46_header_t) + 2 > data_end)
+		    goto zero_ports;
+		  u16 id = ((u16 *) inner_icmp)[2];
+		  if (src_port)
+		    *src_port = id;
+		  if (dst_port)
+		    *dst_port = id;
+		  return 0;
+		}
+	    }
+	}
+    }
+
+  /*
+   * Unsupported protocol, or an ICMP6 message whose inner packet could
+   * not be used for port extraction. Not a failure - the reassembly
+   * features must stay transparent for such traffic (e.g. ICMP6
+   * neighbor/router discovery, GRE, ESP). Zero the port fields so the
+   * result is deterministic; consumers only use the ports for protocols
+   * they can classify.
+   */
+zero_ports:
+  if (src_port)
+    *src_port = 0;
+  if (dst_port)
+    *dst_port = 0;
+  if (tcp_ack_number)
+    *tcp_ack_number = 0;
+  if (tcp_seq_number)
+    *tcp_seq_number = 0;
+  if (icmp_type_or_tcp_flags && l4_protocol != IP_PROTOCOL_ICMP6)
+    *icmp_type_or_tcp_flags = 0;
+  return 0;
+}
 always_inline ip6_sv_reass_rc_t
 ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 		     ip6_sv_reass_main_t *rm, ip6_sv_reass_t *reass, u32 bi0,
@@ -407,18 +590,26 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
   fvnb->ip.reass.ip6_frag_hdr_offset =
     (u8 *) frag_hdr - (u8 *) vlib_buffer_get_current (fb);
   ip6_header_t *fip = vlib_buffer_get_current (fb);
-  if (fb->current_length < sizeof (*fip) ||
-      fvnb->ip.reass.ip6_frag_hdr_offset == 0 ||
-      fvnb->ip.reass.ip6_frag_hdr_offset >= fb->current_length)
+
+  vec_add1 (reass->cached_buffers, bi0);
+
+  /* The offset is relative to the first buffer and the whole header has to be
+   * in it: the header fields are read and the buffered fragment is handed to
+   * the next node from that buffer alone.
+   */
+  if (fb->current_length < sizeof (*fip) || fvnb->ip.reass.ip6_frag_hdr_offset == 0 ||
+      fvnb->ip.reass.ip6_frag_hdr_offset + sizeof (ip6_frag_hdr_t) > fb->current_length)
     {
       return IP6_SV_REASS_RC_INTERNAL_ERROR;
     }
 
   u32 fragment_first = fvnb->ip.reass.fragment_first =
     ip6_frag_hdr_offset_bytes (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, fb) -
-    (fvnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+  if (!ip6_reass_fragment_data_len (vm, fb, &fragment_length))
+    {
+      return IP6_SV_REASS_RC_INVALID_FRAG_LEN;
+    }
   if (0 == fragment_length)
     {
       return IP6_SV_REASS_RC_INVALID_FRAG_LEN;
@@ -427,15 +618,13 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
     fragment_first + fragment_length - 1;
   fvnb->ip.reass.range_first = fragment_first;
   fvnb->ip.reass.range_last = fragment_last;
-  fvnb->ip.reass.next_range_bi = ~0;
   void *l4_hdr = NULL;
   if (0 == fragment_first)
     {
-      if (!ip6_get_port (vm, fb, fip, fb->current_length, &reass->ip_proto,
-			 &reass->l4_src_port, &reass->l4_dst_port,
-			 &reass->icmp_type_or_tcp_flags,
-			 &reass->tcp_ack_number, &reass->tcp_seq_number,
-			 &l4_hdr))
+      if (ip6_sv_reass_get_l4_info_and_ports (
+	    vm, fb, fip, fb->current_length, &reass->ip_proto, &reass->l4_src_port,
+	    &reass->l4_dst_port, &reass->icmp_type_or_tcp_flags, &reass->tcp_ack_number,
+	    &reass->tcp_seq_number, &l4_hdr))
 	return IP6_SV_REASS_RC_UNSUPP_IP_PROTO;
 
       reass->first_fragment_seen = true;
@@ -443,6 +632,8 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  reass->first_fragment_total_ip_header_length =
 	    (u8 *) l4_hdr - (u8 *) fip;
+	  if (~0 != reass->first_fragment_clone_bi)
+	    vlib_buffer_free_one (vm, reass->first_fragment_clone_bi);
 	  vlib_buffer_t *clone = vlib_buffer_copy_no_chain (
 	    vm, fb, &reass->first_fragment_clone_bi);
 	  if (!clone)
@@ -461,7 +652,7 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (!ip6_frag_hdr_more (frag_hdr))
     {
       reass->last_fragment_seen = true;
-      reass->total_ip_payload_length = fragment_last - 1;
+      reass->total_ip_payload_length = fragment_last + 1;
       vlib_buffer_t *b0 = vlib_get_buffer (vm, bi0);
       if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
 	{
@@ -469,8 +660,6 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
 				  ~0, ~0);
 	}
     }
-
-  vec_add1 (reass->cached_buffers, bi0);
 
   if (!ip6_sv_reass_is_complete (reass, extended))
     {
@@ -508,12 +697,15 @@ always_inline bool
 ip6_sv_reass_verify_fragment_multiple_8 (vlib_main_t *vm, vlib_buffer_t *b,
 					 ip6_frag_hdr_t *frag_hdr)
 {
-  vnet_buffer_opaque_t *vnb = vnet_buffer (b);
   ip6_header_t *ip = vlib_buffer_get_current (b);
   int more_fragments = ip6_frag_hdr_more (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, b) -
-    (vnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+
+  if (!ip6_reass_fragment_data_len (vm, b, &fragment_length))
+    {
+      ip6_reass_set_payload_length_error (b);
+      return false;
+    }
   if (more_fragments && 0 != fragment_length % 8)
     {
       icmp6_error_set_vnet_buffer (
@@ -529,11 +721,14 @@ always_inline bool
 ip6_sv_reass_verify_packet_size_lt_64k (vlib_main_t *vm, vlib_buffer_t *b,
 					ip6_frag_hdr_t *frag_hdr)
 {
-  vnet_buffer_opaque_t *vnb = vnet_buffer (b);
   u32 fragment_first = ip6_frag_hdr_offset_bytes (frag_hdr);
-  u32 fragment_length =
-    vlib_buffer_length_in_chain (vm, b) -
-    (vnb->ip.reass.ip6_frag_hdr_offset + sizeof (*frag_hdr));
+  u32 fragment_length;
+
+  if (!ip6_reass_fragment_data_len (vm, b, &fragment_length))
+    {
+      ip6_reass_set_payload_length_error (b);
+      return false;
+    }
   if (fragment_first + fragment_length > 65535)
     {
       ip6_header_t *ip0 = vlib_buffer_get_current (b);
@@ -627,6 +822,25 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      is_atomic_fragment = (0 == ip6_frag_hdr_offset (frag_hdr) &&
 				    !ip6_frag_hdr_more (frag_hdr));
 	    }
+	  else
+	    {
+	      u32 truncated_frag_hdr_offset;
+
+	      /* The walk stops at a fragment header the packet does not hold in
+	       * full, so an unfragmented packet and one cut off inside that
+	       * header reach this point alike. Answer the latter instead of
+	       * forwarding a packet whose headers could not be parsed.
+	       */
+	      if (ip6_reass_truncated_fragment_header (b0, ip0, &hdr_chain,
+						       &truncated_frag_hdr_offset))
+		{
+		  ip6_reass_set_truncated_fragment_header_error (b0, truncated_frag_hdr_offset);
+		  error0 = IP6_ERROR_REASS_INVALID_FRAG_LEN;
+		  b0->error = node->errors[error0];
+		  next0 = IP6_SV_REASSEMBLY_NEXT_ICMP_ERROR;
+		  goto packet_enqueue;
+		}
+	    }
 
 	  if (res < 0 ||
 	      hdr_chain.eh[res].protocol != IP_PROTOCOL_IPV6_FRAGMENTATION ||
@@ -635,9 +849,8 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      void *l4_hdr;
 	      // this is a regular unfragmented packet or an atomic
 	      // fragment
-	      if (!ip6_get_port (
-		    vm, b0, ip0, b0->current_length,
-		    &(vnet_buffer (b0)->ip.reass.ip_proto),
+	      if (ip6_sv_reass_get_l4_info_and_ports (
+		    vm, b0, ip0, b0->current_length, &(vnet_buffer (b0)->ip.reass.ip_proto),
 		    &(vnet_buffer (b0)->ip.reass.l4_src_port),
 		    &(vnet_buffer (b0)->ip.reass.l4_dst_port),
 		    &(vnet_buffer (b0)->ip.reass.icmp_type_or_tcp_flags),
@@ -652,6 +865,7 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (a.extended)
 		ip6_sv_reass_reset_vnet_buffer2 (b0);
 	      vnet_buffer (b0)->ip.reass.l4_hdr_truncated = 0;
+	      vnet_buffer (b0)->ip.reass.is_fragment = 0;
 	      vnet_buffer (b0)->ip.reass.is_non_first_fragment = 0;
 	      next0 = a.custom_next ? vnet_buffer (b0)->ip.reass.next_index :
 				      IP6_SV_REASSEMBLY_NEXT_INPUT;
@@ -731,6 +945,7 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (ip6_sv_reass_is_complete (reass, a.extended))
 	    {
 	      vnet_buffer (b0)->ip.reass.l4_hdr_truncated = 0;
+	      vnet_buffer (b0)->ip.reass.is_fragment = 1;
 	      vnet_buffer (b0)->ip.reass.is_non_first_fragment =
 		!!ip6_frag_hdr_offset (frag_hdr);
 	      vnet_buffer (b0)->ip.reass.ip_proto = reass->ip_proto;
@@ -808,6 +1023,7 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  frag_hdr = vlib_buffer_get_current (b0) +
 			     vnet_buffer (b0)->ip.reass.ip6_frag_hdr_offset;
 		  vnet_buffer (b0)->ip.reass.l4_hdr_truncated = 0;
+		  vnet_buffer (b0)->ip.reass.is_fragment = 1;
 		  vnet_buffer (b0)->ip.reass.is_non_first_fragment =
 		    !!ip6_frag_hdr_offset (frag_hdr);
 		  vnet_buffer (b0)->ip.reass.ip_proto = reass->ip_proto;
@@ -946,11 +1162,54 @@ VLIB_REGISTER_NODE (ip6_sv_reass_node_feature) = {
         },
 };
 
+VLIB_NODE_FN (ip6_sv_reass_mcast_node_feature)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  if (ip6_sv_reass_main.extended_refcount > 0)
+    return ip6_sv_reassembly_inline (vm, node, frame,
+				     (struct ip6_sv_reass_args){
+				       .is_feature = true,
+				       .is_output_feature = false,
+				       .custom_context = false,
+				       .custom_next = false,
+				       .extended = true,
+				     });
+  return ip6_sv_reassembly_inline (vm, node, frame,
+				   (struct ip6_sv_reass_args){
+				     .is_feature = true,
+				     .is_output_feature = false,
+				     .custom_context = false,
+				     .custom_next = false,
+				     .extended = false,
+				   });
+}
+
 VNET_FEATURE_INIT (ip6_sv_reassembly_feature) = {
   .arc_name = "ip6-unicast",
   .node_name = "ip6-sv-reassembly-feature",
   .runs_before = VNET_FEATURES ("ip6-lookup"),
   .runs_after = 0,
+};
+
+VLIB_REGISTER_NODE (ip6_sv_reass_mcast_node_feature) = {
+    .name = "ip6-sv-reassembly-mcast-feature",
+    .vector_size = sizeof (u32),
+    .format_trace = format_ip6_sv_reass_trace,
+    .n_errors = IP6_N_ERROR,
+    .error_counters = ip6_error_counters,
+    .n_next_nodes = IP6_SV_REASSEMBLY_N_NEXT,
+    .next_nodes =
+        {
+                [IP6_SV_REASSEMBLY_NEXT_INPUT] = "ip6-input",
+                [IP6_SV_REASSEMBLY_NEXT_DROP] = "ip6-drop",
+                [IP6_SV_REASSEMBLY_NEXT_ICMP_ERROR] = "ip6-icmp-error",
+                [IP6_SV_REASSEMBLY_NEXT_HANDOFF] = "ip6-sv-reass-mcast-feature-hoff",
+        },
+};
+
+VNET_FEATURE_INIT (ip6_sv_reassembly_mcast_feature) = {
+  .arc_name = "ip6-multicast",
+  .node_name = "ip6-sv-reassembly-mcast-feature",
 };
 
 VLIB_NODE_FN (ip6_sv_reass_node_output_feature)
@@ -1032,20 +1291,19 @@ VLIB_REGISTER_NODE (ip6_sv_reass_custom_context_node) = {
 
 #ifndef CLIB_MARCH_VARIANT
 static u32
-ip6_sv_reass_get_nbuckets ()
+ip6_sv_reass_get_nbuckets (u32 max_reass_n)
 {
-  ip6_sv_reass_main_t *rm = &ip6_sv_reass_main;
-  u32 nbuckets;
-  u8 i;
+  u64 nbuckets;
+  u32 i = 0;
 
-  nbuckets = (u32) (rm->max_reass_n / IP6_SV_REASS_HT_LOAD_FACTOR);
+  nbuckets = (u64) max_reass_n / IP6_SV_REASS_HT_LOAD_FACTOR;
 
-  for (i = 0; i < 31; i++)
-    if ((1 << i) >= nbuckets)
-      break;
-  nbuckets = 1 << i;
+  /* round up to a power of two; the loop stops at 2^31 so the shift never
+   * reaches the sign bit */
+  while (i < 31 && (1ull << i) < nbuckets)
+    i++;
 
-  return nbuckets;
+  return 1u << i;
 }
 #endif /* CLIB_MARCH_VARIANT */
 
@@ -1088,13 +1346,16 @@ vnet_api_error_t
 ip6_sv_reass_set (u32 timeout_ms, u32 max_reassemblies,
 		  u32 max_reassembly_length, u32 expire_walk_interval_ms)
 {
-  u32 old_nbuckets = ip6_sv_reass_get_nbuckets ();
+  u32 new_nbuckets = ip6_sv_reass_get_nbuckets (max_reassemblies);
+  if (new_nbuckets > IP6_SV_REASS_MAX_NBUCKETS)
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  u32 old_nbuckets = ip6_sv_reass_get_nbuckets (ip6_sv_reass_main.max_reass_n);
   ip6_sv_reass_set_params (timeout_ms, max_reassemblies, max_reassembly_length,
 			   expire_walk_interval_ms);
   vlib_process_signal_event (ip6_sv_reass_main.vlib_main,
 			     ip6_sv_reass_main.ip6_sv_reass_expire_node_idx,
 			     IP6_EVENT_CONFIG_CHANGED, 0);
-  u32 new_nbuckets = ip6_sv_reass_get_nbuckets ();
   if (ip6_sv_reass_main.max_reass_n > 0 && new_nbuckets > old_nbuckets)
     {
       clib_bihash_48_8_t new_hash;
@@ -1162,20 +1423,28 @@ ip6_sv_reass_init_function (vlib_main_t *vm)
 			   IP6_SV_REASS_MAX_REASSEMBLY_LENGTH_DEFAULT,
 			   IP6_SV_REASS_EXPIRE_WALK_INTERVAL_DEFAULT_MS);
 
-  nbuckets = ip6_sv_reass_get_nbuckets ();
+  nbuckets = ip6_sv_reass_get_nbuckets (rm->max_reass_n);
   clib_bihash_init_48_8 (&rm->hash, "ip6-sv-reass", nbuckets,
 			 (uword) nbuckets * 1024);
 
   if ((error = vlib_call_init_function (vm, ip_main_init)))
     return error;
 
-  rm->fq_index = vlib_frame_queue_main_init (ip6_sv_reass_node.index, 0);
-  rm->fq_feature_index =
-    vlib_frame_queue_main_init (ip6_sv_reass_node_feature.index, 0);
-  rm->fq_output_feature_index =
-    vlib_frame_queue_main_init (ip6_sv_reass_node_output_feature.index, 0);
-  rm->fq_custom_context_index =
-    vlib_frame_queue_main_init (ip6_sv_reass_custom_context_node.index, 0);
+  rm->fq_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_sv_reass_node.index,
+  });
+  rm->fq_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_sv_reass_node_feature.index,
+  });
+  rm->fq_multicast_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_sv_reass_mcast_node_feature.index,
+  });
+  rm->fq_output_feature_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_sv_reass_node_output_feature.index,
+  });
+  rm->fq_custom_context_index = vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+    .node_index = ip6_sv_reass_custom_context_node.index,
+  });
 
   rm->feature_use_refcount_per_intf = NULL;
 
@@ -1368,6 +1637,12 @@ ip6_sv_reass_enable_disable (u32 sw_if_index, u8 enable_disable)
 {
   return ip6_sv_reass_enable_disable_with_refcnt (sw_if_index, enable_disable);
 }
+
+vnet_api_error_t
+ip6_sv_reass_multicast_enable_disable (u32 sw_if_index, u8 enable_disable)
+{
+  return ip6_sv_reass_multicast_enable_disable_with_refcnt (sw_if_index, enable_disable);
+}
 #endif /* CLIB_MARCH_VARIANT */
 
 #define foreach_ip6_sv_reassembly_handoff_error                               \
@@ -1410,6 +1685,7 @@ struct ip6_sv_reass_hoff_args
   bool is_feature;
   bool is_output_feature;
   bool custom_context;
+  bool is_multicast;
 };
 
 always_inline uword
@@ -1432,10 +1708,11 @@ ip6_sv_reassembly_handoff_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   b = bufs;
   ti = thread_indices;
 
-  const u32 fq_index = a.is_output_feature ? rm->fq_output_feature_index :
-		       a.is_feature	   ? rm->fq_feature_index :
-		       a.custom_context	   ? rm->fq_custom_context_index :
-					     rm->fq_index;
+  const u32 fq_index =
+    a.is_output_feature ? rm->fq_output_feature_index :
+    a.is_feature	? a.is_multicast ? rm->fq_multicast_feature_index : rm->fq_feature_index :
+    a.custom_context	? rm->fq_custom_context_index :
+			  rm->fq_index;
 
   while (n_left_from > 0)
     {
@@ -1454,11 +1731,11 @@ ip6_sv_reassembly_handoff_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       b += 1;
     }
   if (a.custom_context)
-    n_enq = vlib_buffer_enqueue_to_thread_with_aux (
-      vm, node, fq_index, from, context, thread_indices, frame->n_vectors, 1);
+    n_enq = vlib_buffer_enqueue_to_thread_with_aux (vm, node, fq_index, from, context,
+						    thread_indices, frame->n_vectors);
   else
-    n_enq = vlib_buffer_enqueue_to_thread (
-      vm, node, fq_index, from, thread_indices, frame->n_vectors, 1);
+    n_enq =
+      vlib_buffer_enqueue_to_thread (vm, node, fq_index, from, thread_indices, frame->n_vectors);
 
   if (n_enq < frame->n_vectors)
     vlib_node_increment_counter (
@@ -1503,6 +1780,32 @@ VLIB_NODE_FN (ip6_sv_reassembly_feature_handoff_node)
 
 VLIB_REGISTER_NODE (ip6_sv_reassembly_feature_handoff_node) = {
   .name = "ip6-sv-reass-feature-hoff",
+  .vector_size = sizeof (u32),
+  .n_errors = ARRAY_LEN(ip6_sv_reassembly_handoff_error_strings),
+  .error_strings = ip6_sv_reassembly_handoff_error_strings,
+  .format_trace = format_ip6_sv_reassembly_handoff_trace,
+
+  .n_next_nodes = 1,
+
+  .next_nodes = {
+    [0] = "error-drop",
+  },
+};
+
+VLIB_NODE_FN (ip6_sv_reassembly_feature_mcast_handoff_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return ip6_sv_reassembly_handoff_inline (vm, node, frame,
+					   (struct ip6_sv_reass_hoff_args){
+					     .is_feature = true,
+					     .is_output_feature = false,
+					     .custom_context = false,
+					     .is_multicast = true,
+					   });
+}
+
+VLIB_REGISTER_NODE (ip6_sv_reassembly_feature_mcast_handoff_node) = {
+  .name = "ip6-sv-reass-mcast-feature-hoff",
   .vector_size = sizeof (u32),
   .n_errors = ARRAY_LEN(ip6_sv_reassembly_handoff_error_strings),
   .error_strings = ip6_sv_reassembly_handoff_error_strings,
@@ -1591,6 +1894,32 @@ ip6_sv_reass_enable_disable_with_refcnt (u32 sw_if_index, int is_enable)
   return 0;
 }
 
+int
+ip6_sv_reass_multicast_enable_disable_with_refcnt (u32 sw_if_index, int is_enable)
+{
+  ip6_sv_reass_main_t *rm = &ip6_sv_reass_main;
+  vec_validate (rm->multicast_feature_use_refcount_per_intf, sw_if_index);
+  if (is_enable)
+    {
+      if (!rm->multicast_feature_use_refcount_per_intf[sw_if_index])
+	{
+	  int rv = vnet_feature_enable_disable ("ip6-multicast", "ip6-sv-reassembly-mcast-feature",
+						sw_if_index, 1, 0, 0);
+	  if (0 != rv)
+	    return rv;
+	}
+      ++rm->multicast_feature_use_refcount_per_intf[sw_if_index];
+    }
+  else
+    {
+      --rm->multicast_feature_use_refcount_per_intf[sw_if_index];
+      if (!rm->multicast_feature_use_refcount_per_intf[sw_if_index])
+	return vnet_feature_enable_disable ("ip6-multicast", "ip6-sv-reassembly-mcast-feature",
+					    sw_if_index, 0, 0, 0);
+    }
+  return 0;
+}
+
 vnet_api_error_t
 ip6_sv_reass_output_enable_disable_with_refcnt (u32 sw_if_index, int is_enable)
 {
@@ -1675,6 +2004,10 @@ ip6_sv_reass_extended_unlock (vlib_buffer_t *b)
   ip6_sv_reass_per_thread_t *per_thread =
     &ip6_sv_reass_main
        .per_thread_data[vnet_buffer2 (b)->ip.reass.thread_index];
+
+  if (!vec_is_member (ip6_sv_reass_main.per_thread_data, per_thread))
+    return;
+
   clib_spinlock_unlock (&per_thread->lock);
 }
 #endif

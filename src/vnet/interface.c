@@ -10,6 +10,7 @@
 #include <vnet/adj/adj.h>
 #include <vnet/adj/adj_mcast.h>
 #include <vnet/ip/ip.h>
+#include <vnet/ip/ip6_link.h>
 #include <vnet/interface/rx_queue_funcs.h>
 #include <vnet/interface/tx_queue_funcs.h>
 
@@ -578,6 +579,8 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
   clib_error_t *error;
   vnet_hw_interface_t *hi;
   vnet_device_class_t *dev_class;
+  vnet_subif_add_del_function_t *subif_add_del_function;
+  u32 subif_hw_if_index;
 
   if (template->sub.eth.flags.two_tags == 1
       && template->sub.eth.flags.exact_match == 1
@@ -593,12 +596,15 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
   hi = vnet_get_sup_hw_interface (vnm, template->sup_sw_if_index);
   dev_class = vnet_get_device_class (vnm, hi->dev_class_index);
 
-  if (template->type == VNET_SW_INTERFACE_TYPE_SUB &&
-      dev_class->subif_add_del_function)
+  /* Copied before the callbacks below run: plugin code can resize both the
+   * device class vector and the hardware interface pool. */
+  subif_add_del_function = dev_class->subif_add_del_function;
+  subif_hw_if_index = hi->hw_if_index;
+
+  if (template->type == VNET_SW_INTERFACE_TYPE_SUB && subif_add_del_function)
     {
-      error = dev_class->subif_add_del_function (vnm, hi->hw_if_index,
-						 (struct vnet_sw_interface_t
-						  *) template, 1);
+      error =
+	subif_add_del_function (vnm, subif_hw_if_index, (struct vnet_sw_interface_t *) template, 1);
       if (error)
 	return error;
     }
@@ -614,6 +620,19 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
       log_err ("create_sw_interface: set flags failed\n  %U",
 	       format_clib_error, error);
       call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0);
+
+      /* undo the sub-interface programming done above */
+      if (template->type == VNET_SW_INTERFACE_TYPE_SUB && subif_add_del_function)
+	{
+	  clib_error_t *del_error = subif_add_del_function (
+	    vnm, subif_hw_if_index, (struct vnet_sw_interface_t *) template, 0);
+	  if (del_error)
+	    {
+	      del_error = clib_error_return (del_error, "sub-interface rollback failed");
+	      clib_error_report (del_error);
+	    }
+	}
+
       vnet_sw_interface_t *sw =
 	pool_elt_at_index (im->sw_interfaces, *sw_if_index);
       pool_put (im->sw_interfaces, sw);
@@ -774,6 +793,7 @@ setup_tx_node (vlib_main_t * vm,
   vlib_register_errors (vm, node_index, dev_class->tx_function_n_errors,
 			dev_class->tx_function_error_strings,
 			dev_class->tx_function_error_counters);
+  vlib_node_update_runtime_errors (vm, node_index);
 }
 
 static void
@@ -831,7 +851,7 @@ vnet_register_interface (vnet_main_t * vnm,
   vlib_main_t *vm = vnm->vlib_main;
   vnet_feature_config_main_t *fcm;
   vnet_config_main_t *cm;
-  u32 hw_index, i;
+  u32 hw_index, i, recycle_index;
   vlib_node_t *if_out_node =
     vlib_get_node (vm, vnet_interface_output_node.index);
 
@@ -883,14 +903,23 @@ vnet_register_interface (vnet_main_t * vnm,
   if (dev_class->tx_function == 0 && dev_class->tx_fn_registrations == 0)
     goto no_output_nodes;	/* No output/tx nodes to create */
 
-  /* If we have previously deleted interface nodes, re-use them. */
-  if (vec_len (im->deleted_hw_interface_nodes) > 0)
+  /* Re-use deleted nodes only from the same device class: classes wire tx
+   * next-node slots differently and a reused node keeps its graph. */
+  recycle_index = ~0;
+  vec_foreach_index (i, im->deleted_hw_interface_nodes)
+    if (im->deleted_hw_interface_nodes[i].dev_class_index == dev_class_index)
+      {
+	recycle_index = i;
+	break;
+      }
+
+  if (recycle_index != ~0)
     {
       vnet_hw_interface_nodes_t *hn;
       vlib_node_t *node;
       vlib_node_runtime_t *nrt;
 
-      hn = vec_end (im->deleted_hw_interface_nodes) - 1;
+      hn = vec_elt_at_index (im->deleted_hw_interface_nodes, recycle_index);
 
       hw->tx_node_index = hn->tx_node_index;
       hw->output_node_index = hn->output_node_index;
@@ -950,7 +979,7 @@ vnet_register_interface (vnet_main_t * vnm,
 					  VLIB_NODE_RUNTIME_PERF_RESET);
 	}
 
-      vec_dec_len (im->deleted_hw_interface_nodes, 1);
+      vec_delete (im->deleted_hw_interface_nodes, 1, recycle_index);
     }
   else
     {
@@ -1088,7 +1117,7 @@ vnet_delete_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
   /* Delete software interface corresponding to hardware interface. */
   vnet_delete_sw_interface (vnm, hw->sw_if_index);
 
-  if (dev_class->tx_function)
+  if (dev_class->tx_function || dev_class->tx_fn_registrations)
     {
       /* Put output/tx nodes into recycle pool */
       vnet_hw_interface_nodes_t *dn;
@@ -1103,15 +1132,17 @@ vnet_delete_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
 	  rt->is_deleted = 1;
 	}
 
-      vlib_node_rename (vm, hw->output_node_index,
-			"interface-%d-output-deleted", hw_if_index);
-      vlib_node_rename (vm, hw->tx_node_index, "interface-%d-tx-deleted",
-			hw_if_index);
+      /* Interface and node pools can reuse elements in different orders.
+       * Use the node index to keep deleted node names unique. */
+      vlib_node_rename (vm, hw->output_node_index, "interface-%u-output-deleted",
+			hw->output_node_index);
+      vlib_node_rename (vm, hw->tx_node_index, "interface-%u-tx-deleted", hw->tx_node_index);
       vlib_unregister_errors (vm, hw->output_node_index);
       vlib_unregister_errors (vm, hw->tx_node_index);
       vec_add2 (im->deleted_hw_interface_nodes, dn, 1);
       dn->tx_node_index = hw->tx_node_index;
       dn->output_node_index = hw->output_node_index;
+      dn->dev_class_index = hw->dev_class_index;
     }
   hash_unset_mem (im->hw_interface_by_name, hw->name);
   vec_free (hw->name);
@@ -1573,13 +1604,9 @@ vnet_hw_interface_add_del_mac_address (vnet_main_t * vnm,
     vnet_get_device_class (vnm, hi->dev_class_index);
 
   if (!hi->hw_address)
-    {
-      error =
-	clib_error_return
-	(0, "Secondary MAC Addresses not supported for interface index %u",
-	 hw_if_index);
-      goto done;
-    }
+    return clib_error_return_code (0, VNET_API_ERROR_NON_ETHERNET, 0,
+				   "Secondary MAC Addresses not supported for interface index %u",
+				   hw_if_index);
 
   if (dev_class->mac_addr_add_del_function)
     error = dev_class->mac_addr_add_del_function (hi, mac_address, is_add);
@@ -1599,7 +1626,6 @@ vnet_hw_interface_add_del_mac_address (vnet_main_t * vnm,
     ethernet_interface_add_del_address (&ethernet_main, hw_if_index,
 					mac_address, is_add);
 
-done:
   if (error)
     log_err ("hw_add_del_mac_address: %U", format_clib_error, error);
   return error;
@@ -1735,7 +1761,10 @@ vnet_sw_interface_update_unnumbered (u32 unnumbered_sw_if_index,
   if (was_unnum != (si->flags & VNET_SW_INTERFACE_FLAG_UNNUMBERED))
     {
       ip4_sw_interface_enable_disable (unnumbered_sw_if_index, enable);
-      ip6_sw_interface_enable_disable (unnumbered_sw_if_index, enable);
+      if (enable)
+	ip6_link_enable (unnumbered_sw_if_index, NULL);
+      else
+	ip6_link_disable (unnumbered_sw_if_index);
     }
 
   return 0;

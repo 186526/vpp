@@ -445,11 +445,18 @@ vnet_gro_flow_table_flush (vlib_main_t * vm, gro_flow_table_t * flow_table,
   return 0;
 }
 
-static_always_inline void
-vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm,
-						 vnet_hw_if_tx_queue_t *txq,
+/*
+ * Hands the stored packets of a GRO flow table to its dispatcher when the
+ * flush timeout is due. Returns 1 only when a frame was actually queued, so
+ * that a caller can tell a real flush from a due timeout that flushed
+ * nothing.
+ */
+static_always_inline u8
+vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm, vnet_hw_if_tx_queue_t *txq,
 						 gro_flow_table_t *flow_table)
 {
+  u8 is_dispatched = 0;
+
   if (gro_flow_table_is_timeout (vm, flow_table))
     {
       u32 to[GRO_FLOW_TABLE_MAX_SIZE] = { 0 };
@@ -473,9 +480,48 @@ vnet_gro_flow_table_schedule_node_on_dispatcher (vlib_main_t *vm,
 	      f->n_vectors++;
 	    }
 	  vlib_put_frame_to_node (vm, node_index, f);
+	  is_dispatched = 1;
 	}
       gro_flow_table_set_timeout (vm, flow_table, GRO_FLOW_TABLE_FLUSH);
     }
+
+  return is_dispatched;
+}
+
+/*
+ * One pre-input poll of a tx queue whose GRO flow table is shared by several
+ * VPP threads. Only the thread that takes the queue lock may hand the stored
+ * packets to the dispatcher, and the queue stays marked scheduled until its
+ * next TX clears *is_scheduled, so a second poll does not queue a frame for
+ * packets that are already in flight.
+ *
+ * *is_scheduled is the queue's scheduled flag and is set only when the
+ * dispatcher actually queued a frame. The return value repeats the flag as
+ * read under the lock after the poll, so it reports the queue's scheduled
+ * state rather than whether this poll dispatched: a queue that was already
+ * scheduled is left alone and still returns 1, while a poll that did not take
+ * the lock, or that flushed nothing, returns 0.
+ *
+ * tap_pre_input.c keeps the same policy inline rather than calling this,
+ * because its tx_is_scheduled flag is a one-bit field and cannot be passed by
+ * address. The C dispatch test in the unittest plugin drives this helper, so
+ * the policy is covered even though the TAP path has no call site here.
+ */
+static_always_inline u8
+vnet_gro_flow_table_poll_shared_queue (vlib_main_t *vm, u8 *lockp, u8 *is_scheduled,
+				       vnet_hw_if_tx_queue_t *txq, gro_flow_table_t *flow_table)
+{
+  u8 scheduled;
+
+  if (!CLIB_SPINLOCK_TRYLOCK (*lockp))
+    return 0;
+
+  if (!*is_scheduled && vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, flow_table))
+    *is_scheduled = 1;
+  scheduled = *is_scheduled;
+
+  CLIB_SPINLOCK_UNLOCK (*lockp);
+  return scheduled;
 }
 
 static_always_inline u32

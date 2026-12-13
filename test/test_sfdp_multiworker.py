@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright(c) 2025 Cisco Systems, Inc.
 #
-# Multi-worker test for SFDP kill immediacy.
+# Multi-worker tests for SFDP handoff and kill immediacy.
 #
 # This test validates that sfdp_expire_session_now sends the interrupt to the
 # correct worker thread (via vlib_get_main_by_index) so that killing a session
@@ -23,6 +23,7 @@ import unittest
 from asfframework import VppTestRunner
 from framework import VppTestCase
 from config import config
+from test_sfdp import BaseSfdpTest
 
 from scapy.layers.l2 import Ether
 from scapy.layers.inet import IP, TCP
@@ -32,10 +33,90 @@ from scapy.layers.inet import IP, TCP
     "sfdp_services" in config.excluded_plugins,
     "SFDP_Services plugin is required to run SFDP tests",
 )
+class TestSfdpTwoWorkers(BaseSfdpTest):
+    """SFDP packet handoff between two workers"""
+
+    # Two workers plus the main thread need three physical cores. The runner
+    # hands out one whole core per VPP thread (get_cores_required and
+    # assign_cores in asfframework.py) and deliberately leaves each core's
+    # sibling idle so no two VPP threads share a core; a runner with fewer
+    # cores skips this class rather than packing threads onto shared cores.
+    # Reporting two cores while declaring two workers is worse than a skip:
+    # VPP would start with a corelist-workers shorter than its worker count,
+    # and these tests need both worker threads (see the worker=1 send below).
+    # Do not lower the count to make it run here - the suite would lose a
+    # worker.
+    vpp_worker_count = 2
+
+    # Increase stats-segment memory, as 32M default
+    # is not sufficient with SFDP running with two workers
+    extra_vpp_config = ["statseg {size 64M}"]
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestSfdpTwoWorkers, cls).setUpClass()
+        try:
+            cls.create_pg_interfaces(range(4))
+            for i in cls.pg_interfaces:
+                i.config_ip4()
+                i.config_ip6()
+                i.resolve_arp()
+                i.resolve_ndp()
+                i.admin_up()
+        except Exception:
+            super(TestSfdpTwoWorkers, cls).tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for i in cls.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.admin_down()
+        super(TestSfdpTwoWorkers, cls).tearDownClass()
+
+    def test_session_handoff_between_workers(self):
+        self._configure_sfdp()
+        # Create SFDP session on first worker
+        packet = self.create_tcp_packet(
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            self.pg0.remote_ip4,
+            self.pg1.remote_ip4,
+            sport=12345,
+            dport=80,
+        )
+
+        self.send_and_expect(self.pg0, packet, self.pg1, worker=0)
+        sessions = self.sessions()
+        self.assertEqual(len(sessions), 1)
+
+        # Send packet associated with session on second worker
+        # Handoff counter should increase
+        remote_before = self.statistics.get_err_counter(
+            "/err/sfdp-lookup-ip4/remote flow"
+        )
+        self.send_and_expect(self.pg0, packet, self.pg1, worker=1)
+
+        self.assertEqual(
+            self.statistics.get_err_counter("/err/sfdp-lookup-ip4/remote flow"),
+            remote_before + 1,
+        )
+
+        # Cleanup
+        self._cleanup_sfdp()
+
+
+@unittest.skipIf(
+    "sfdp_services" in config.excluded_plugins,
+    "SFDP_Services plugin is required to run SFDP tests",
+)
 class TestSfdpKillMultiWorker(VppTestCase):
     """SFDP kill immediacy with multiple worker threads"""
 
-    # 1 worker thread: sessions go to thread index 1 (worker 0)
+    # One worker thread: sessions go to VPP thread index 1 (worker 0). Two
+    # cores (main + worker), so this class runs on a two-core runner; the
+    # two-worker classes below are the ones that need a third core.
     vpp_worker_count = 1
 
     # 20ms per tick; sessions-log2 5 = 32 sessions (small memory footprint)
@@ -215,7 +296,8 @@ class TestSfdpKillMultiWorker(VppTestCase):
         """
         # No sessions exist yet — kill index 0 must fail gracefully
         with self.vapi.assert_negative_api_retval():
-            self.vapi.sfdp_kill_session(session_index=0, is_all=False)
+            reply = self.vapi.sfdp_kill_session(session_index=0, is_all=False)
+        self.assertEqual(reply.retval, -6)
 
         # Create a real session and verify the table is still intact
         self._send_syns(self._make_syn("198.51.100.2", 30001), worker=0)
@@ -308,6 +390,10 @@ class TestSfdpKillTwoWorkers(VppTestCase):
 
     # 2 worker threads: sessions go to thread index 1 (worker 0)
     # and thread index 2 (worker 1)
+    #
+    # Three physical cores (main + two workers), one whole core per VPP
+    # thread; see the note on TestSfdpTwoWorkers for why the runner skips
+    # this class instead of sharing cores on a smaller runner.
     vpp_worker_count = 2
 
     # 20ms per tick; sessions-log2 5 = 32 sessions (small memory footprint)
@@ -405,6 +491,40 @@ class TestSfdpKillTwoWorkers(VppTestCase):
             f"Sessions not killed across workers: "
             f"{[(s.thread_index, s.session_idx) for s in remaining]}",
         )
+
+    def test_kill_session_batch_across_two_workers(self):
+        """Test api to kill sfdp sessions in batches with multiple workers"""
+        # Create four sessions: two across worker 0 and two across worker 1
+        for worker, sport in ((0, 61001), (0, 61002), (1, 61003), (1, 61004)):
+            self._send_syns(self._make_syn("198.51.100.2", sport), worker=worker)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.pg_start()
+
+        # Verify that sessions have been created, with two sessions on each worker thread
+        sessions = self._sessions()
+        self.assertEqual(len(sessions), 4)
+
+        # Verify that there are two sessions associated with each worker thread
+        self.assertEqual(sum(s.thread_index == 1 for s in sessions), 2)
+        self.assertEqual(sum(s.thread_index == 2 for s in sessions), 2)
+
+        # Pause expiry so that batching occurs before either worker removes a flow.
+        self.vapi.cli("test sfdp expiry disable")
+        self.vapi.sfdp_kill_session_batch(max=3)
+        self.virtual_sleep(0.2)
+        self.assertEqual(len(self._sessions()), 4)
+
+        # Re-enable expiry, three sessions should have been removed globally across workers
+        self.vapi.cli("test sfdp expiry enable")
+        self.virtual_sleep(0.2)
+        remaining = self._sessions()
+        self.assertEqual(len(remaining), 1)
+
+        # Kill the last remaining session
+        self.vapi.sfdp_kill_session_batch(max=1)
+        self.virtual_sleep(0.2)
+        remaining = self._sessions()
+        self.assertEqual(len(remaining), 0)
 
     def test_kill_individual_sessions_on_different_workers(self):
         """Killing sessions individually works regardless of owning worker

@@ -140,19 +140,48 @@ reply:
   REPLY_MACRO (VL_API_SR_LOCALSID_ADD_DEL_V2_REPLY);
 }
 
+/*
+ * An SR policy needs a segment list of at least one SID: create_sl hands the
+ * vector to compute_rewrite_encaps, which reads its first entry
+ * unconditionally. The CLI rejects an empty list with "No Segment List
+ * specified" (sr_policy_command_fn).
+ *
+ * The upper bound is the declared length of sids[]: the generated
+ * vl_api_srv6_sid_list_t_calc_size() returns sizeof (*a), so the calc_size <=
+ * msg_len gate in api_shared.c accepts any num_sids the u8 field can hold. The
+ * array ends at the end of the fixed-size message, so a count of 17..255 makes
+ * the loop below read up to 239 entries (3824 bytes) past it.
+ */
+static int
+sr_policy_segments_decode (const vl_api_srv6_sid_list_t *sids, ip6_address_t **segments)
+{
+  ip6_address_t *seg;
+  int i;
+
+  *segments = 0;
+
+  if (sids->num_sids == 0 || sids->num_sids > ARRAY_LEN (sids->sids))
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  for (i = 0; i < sids->num_sids; i++)
+    {
+      vec_add2 (*segments, seg, 1);
+      ip6_address_decode (sids->sids[i], seg);
+    }
+
+  return 0;
+}
+
 static void
 vl_api_sr_policy_add_t_handler (vl_api_sr_policy_add_t *mp)
 {
   vl_api_sr_policy_add_reply_t *rmp;
-  ip6_address_t *segments = 0, *seg;
+  ip6_address_t *segments = 0;
   ip6_address_t bsid_addr;
 
-  int i;
-  for (i = 0; i < mp->sids.num_sids; i++)
-    {
-      vec_add2 (segments, seg, 1);
-      ip6_address_decode (mp->sids.sids[i], seg);
-    }
+  int rv = sr_policy_segments_decode (&mp->sids, &segments);
+  if (rv)
+    goto reply;
 
   ip6_address_decode (mp->bsid_addr, &bsid_addr);
 
@@ -162,10 +191,11 @@ vl_api_sr_policy_add_t_handler (vl_api_sr_policy_add_t *mp)
    *                u32 weight, u8 behavior, u32 fib_table, u8 is_encap,
    *                u16 behavior, void *plugin_mem)
    */
-  int rv = 0;
   rv =
     sr_policy_add (&bsid_addr, segments, NULL, ntohl (mp->sids.weight),
 		   mp->is_spray, ntohl (mp->fib_table), mp->is_encap, 0, NULL);
+
+reply:
   vec_free (segments);
 
   REPLY_MACRO (VL_API_SR_POLICY_ADD_REPLY);
@@ -175,19 +205,21 @@ static void
 vl_api_sr_policy_mod_t_handler (vl_api_sr_policy_mod_t * mp)
 {
   vl_api_sr_policy_mod_reply_t *rmp;
-  ip6_address_t *segments = 0, *seg;
+  ip6_address_t *segments = 0;
   ip6_address_t bsid_addr;
+  int rv = 0;
 
-  int i;
-  for (i = 0; i < mp->sids.num_sids; i++)
+  /* Only adding a Segment List consumes the SID list, the other operations
+   * address an existing Segment List by sl_index. */
+  if (mp->operation == SR_POLICY_OP_API_ADD)
     {
-      vec_add2 (segments, seg, 1);
-      ip6_address_decode (mp->sids.sids[i], seg);
+      rv = sr_policy_segments_decode (&mp->sids, &segments);
+      if (rv)
+	goto reply;
     }
 
   ip6_address_decode (mp->bsid_addr, &bsid_addr);
 
-  int rv = 0;
   /*
    * int
    * sr_policy_mod(ip6_address_t *bsid, u32 index, u32 fib_table,
@@ -198,6 +230,8 @@ vl_api_sr_policy_mod_t_handler (vl_api_sr_policy_mod_t * mp)
   rv = sr_policy_mod (&bsid_addr, ntohl (mp->sr_policy_index),
 		      ntohl (mp->fib_table), mp->operation, segments, NULL,
 		      ntohl (mp->sl_index), ntohl (mp->sids.weight));
+
+reply:
   vec_free (segments);
 
   REPLY_MACRO (VL_API_SR_POLICY_MOD_REPLY);
@@ -207,16 +241,13 @@ static void
 vl_api_sr_policy_add_v2_t_handler (vl_api_sr_policy_add_v2_t *mp)
 {
   vl_api_sr_policy_add_v2_reply_t *rmp;
-  ip6_address_t *segments = 0, *seg;
+  ip6_address_t *segments = 0;
   ip6_address_t bsid_addr;
   ip6_address_t encap_src;
 
-  int i;
-  for (i = 0; i < mp->sids.num_sids; i++)
-    {
-      vec_add2 (segments, seg, 1);
-      ip6_address_decode (mp->sids.sids[i], seg);
-    }
+  int rv = sr_policy_segments_decode (&mp->sids, &segments);
+  if (rv)
+    goto reply;
 
   ip6_address_decode (mp->bsid_addr, &bsid_addr);
   ip6_address_decode (mp->encap_src, &encap_src);
@@ -231,10 +262,11 @@ vl_api_sr_policy_add_v2_t_handler (vl_api_sr_policy_add_v2_t *mp)
    *                u32 weight, u8 behavior, u32 fib_table, u8 is_encap,
    *                u16 behavior, void *plugin_mem)
    */
-  int rv = 0;
   rv =
     sr_policy_add (&bsid_addr, segments, &encap_src, ntohl (mp->sids.weight),
 		   mp->type, ntohl (mp->fib_table), mp->is_encap, 0, NULL);
+
+reply:
   vec_free (segments);
 
   REPLY_MACRO (VL_API_SR_POLICY_ADD_V2_REPLY);
@@ -244,15 +276,16 @@ static void
 vl_api_sr_policy_mod_v2_t_handler (vl_api_sr_policy_mod_v2_t *mp)
 {
   vl_api_sr_policy_mod_v2_reply_t *rmp;
-  ip6_address_t *segments = 0, *seg;
+  ip6_address_t *segments = 0;
   ip6_address_t bsid_addr;
   ip6_address_t encap_src;
+  int rv = 0;
 
-  int i;
-  for (i = 0; i < mp->sids.num_sids; i++)
+  if (mp->operation == SR_POLICY_OP_API_ADD)
     {
-      vec_add2 (segments, seg, 1);
-      ip6_address_decode (mp->sids.sids[i], seg);
+      rv = sr_policy_segments_decode (&mp->sids, &segments);
+      if (rv)
+	goto reply;
     }
 
   ip6_address_decode (mp->bsid_addr, &bsid_addr);
@@ -263,7 +296,6 @@ vl_api_sr_policy_mod_v2_t_handler (vl_api_sr_policy_mod_v2_t *mp)
       encap_src = *sr_get_encaps_source ();
     }
 
-  int rv = 0;
   /*
    * int
    * sr_policy_mod(ip6_address_t *bsid, u32 index, u32 fib_table,
@@ -275,6 +307,8 @@ vl_api_sr_policy_mod_v2_t_handler (vl_api_sr_policy_mod_v2_t *mp)
     sr_policy_mod (&bsid_addr, ntohl (mp->sr_policy_index),
 		   ntohl (mp->fib_table), mp->operation, segments, &encap_src,
 		   ntohl (mp->sl_index), ntohl (mp->sids.weight));
+
+reply:
   vec_free (segments);
 
   REPLY_MACRO (VL_API_SR_POLICY_MOD_V2_REPLY);
@@ -466,15 +500,34 @@ vl_api_sr_localsids_with_packet_stats_dump_t_handler (
     }
 }
 
+/*
+ * The API handlers reject a list longer than sids[16], and the CLI caps it at
+ * the same length, but sr_policy_add and sr_policy_mod stay unbounded because
+ * plugins call them directly. Report the truncated count in num_sids: a larger
+ * count would only be a lie, and it would let a receiver index past its own
+ * sids[] as well.
+ */
+static u8
+sr_policy_segments_encode (const ip6_sr_sl_t *segment_list, vl_api_ip6_address_t *sids,
+			   u32 max_sids)
+{
+  u32 num_sids = clib_min (vec_len (segment_list->segments), max_sids);
+  u32 i;
+
+  for (i = 0; i < num_sids; i++)
+    ip6_address_encode (&segment_list->segments[i], sids[i]);
+
+  return num_sids;
+}
+
 static void send_sr_policies_details
   (ip6_sr_policy_t * t, vl_api_registration_t * reg, u32 context)
 {
   vl_api_sr_policies_details_t *rmp;
   ip6_sr_main_t *sm = &sr_main;
 
-  u32 *sl_index, slidx = 0;
+  u32 *sl_index;
   ip6_sr_sl_t *segment_list = 0;
-  ip6_address_t *segment;
   vl_api_srv6_sid_list_t *api_sid_list;
 
   rmp = vl_msg_api_alloc (sizeof (*rmp) +
@@ -499,13 +552,9 @@ static void send_sr_policies_details
 
     api_sid_list = &rmp->sid_lists[sl_index - t->segments_lists];
 
-    api_sid_list->num_sids = vec_len (segment_list->segments);
+    api_sid_list->num_sids =
+      sr_policy_segments_encode (segment_list, api_sid_list->sids, ARRAY_LEN (api_sid_list->sids));
     api_sid_list->weight = htonl (segment_list->weight);
-    slidx = 0;
-    vec_foreach (segment, segment_list->segments)
-    {
-      ip6_address_encode (segment, api_sid_list->sids[slidx++]);
-    }
   }
 
   rmp->context = context;
@@ -536,9 +585,8 @@ send_sr_policies_v2_details (ip6_sr_policy_t *t, vl_api_registration_t *reg,
   vl_api_sr_policies_v2_details_t *rmp;
   ip6_sr_main_t *sm = &sr_main;
 
-  u32 *sl_index, slidx = 0;
+  u32 *sl_index;
   ip6_sr_sl_t *segment_list = 0;
-  ip6_address_t *segment;
   vl_api_srv6_sid_list_t *api_sid_list;
 
   rmp = vl_msg_api_alloc (sizeof (*rmp) + vec_len (t->segments_lists) *
@@ -562,13 +610,9 @@ send_sr_policies_v2_details (ip6_sr_policy_t *t, vl_api_registration_t *reg,
 
       api_sid_list = &rmp->sid_lists[sl_index - t->segments_lists];
 
-      api_sid_list->num_sids = vec_len (segment_list->segments);
+      api_sid_list->num_sids = sr_policy_segments_encode (segment_list, api_sid_list->sids,
+							  ARRAY_LEN (api_sid_list->sids));
       api_sid_list->weight = htonl (segment_list->weight);
-      slidx = 0;
-      vec_foreach (segment, segment_list->segments)
-	{
-	  ip6_address_encode (segment, api_sid_list->sids[slidx++]);
-	}
     }
 
   rmp->context = context;
@@ -598,9 +642,8 @@ static void send_sr_policies_details_with_sl_index
   vl_api_sr_policies_with_sl_index_details_t *rmp;
   ip6_sr_main_t *sm = &sr_main;
 
-  u32 *sl_index, slidx = 0;
+  u32 *sl_index;
   ip6_sr_sl_t *segment_list = 0;
-  ip6_address_t *segment;
   vl_api_srv6_sid_list_with_sl_index_t *api_sid_list;
 
   rmp = vl_msg_api_alloc (sizeof (*rmp) +
@@ -626,13 +669,9 @@ static void send_sr_policies_details_with_sl_index
 
     api_sid_list = &rmp->sid_lists[sl_index - t->segments_lists];
     api_sid_list->sl_index = htonl (*sl_index);
-    api_sid_list->num_sids = vec_len (segment_list->segments);
+    api_sid_list->num_sids =
+      sr_policy_segments_encode (segment_list, api_sid_list->sids, ARRAY_LEN (api_sid_list->sids));
     api_sid_list->weight = htonl (segment_list->weight);
-    slidx = 0;
-    vec_foreach (segment, segment_list->segments)
-    {
-      ip6_address_encode (segment, api_sid_list->sids[slidx++]);
-    }
   }
 
   rmp->context = context;

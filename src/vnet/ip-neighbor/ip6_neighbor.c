@@ -42,6 +42,10 @@ ip6_neighbor_advertise (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
   u8 *rewrite, rewrite_len;
   u8 dst_address[6];
 
+  /* The advertisement carries this interface's MAC address. */
+  if (PREDICT_FALSE (NULL == hi->hw_address))
+    return;
+
   if (NULL == addr)
     addr = ip6_interface_first_address (i6m, sw_if_index);
 
@@ -70,8 +74,11 @@ ip6_neighbor_advertise (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
 	(ICMP6_NEIGHBOR_ADVERTISEMENT_FLAG_OVERRIDE);
       h->link_layer_option.header.type =
 	ICMP6_NEIGHBOR_DISCOVERY_OPTION_target_link_layer_address;
-      clib_memcpy (h->link_layer_option.ethernet_address,
-		   hi->hw_address, vec_len (hi->hw_address));
+      /* The option carries this interface's MAC in its 6 byte field. */
+      clib_memset (h->link_layer_option.ethernet_address, 0,
+		   sizeof (h->link_layer_option.ethernet_address));
+      clib_memcpy (h->link_layer_option.ethernet_address, hi->hw_address,
+		   sizeof (h->link_layer_option.ethernet_address));
       h->neighbor.icmp.checksum =
 	ip6_tcp_udp_icmp_compute_checksum (vm, 0, &h->ip, &bogus_length);
       ASSERT (bogus_length == 0);
@@ -82,10 +89,15 @@ ip6_neighbor_advertise (vlib_main_t *vm, vnet_main_t *vnm, u32 sw_if_index,
 				      IP6_MULTICAST_GROUP_ID_all_hosts);
       rewrite =
 	ethernet_build_rewrite (vnm, sw_if_index, VNET_LINK_IP6, dst_address);
+      if (PREDICT_FALSE (NULL == rewrite))
+	{
+	  vlib_buffer_free (vm, &bi, 1);
+	  return;
+	}
       rewrite_len = vec_len (rewrite);
       vlib_buffer_advance (b, -rewrite_len);
       ethernet_header_t *e = vlib_buffer_get_current (b);
-      clib_memcpy (e->dst_address, rewrite, rewrite_len);
+      clib_memcpy (e, rewrite, rewrite_len);
       vec_free (rewrite);
 
       /* Send unsolicited ND advertisement packet out the specified interface */

@@ -605,6 +605,19 @@ ip4_sw_interface_enable_disable (u32 sw_if_index, u32 is_enable)
   }
 }
 
+static int
+ip4_interface_has_owned_address (u32 sw_if_index)
+{
+  ip_interface_address_t *address;
+
+  pool_foreach (address, ip4_main.lookup_main.if_address_pool)
+    {
+      if (address->sw_if_index == sw_if_index)
+	return 1;
+    }
+  return 0;
+}
+
 static clib_error_t *
 ip4_add_del_interface_address_internal (vlib_main_t * vm,
 					u32 sw_if_index,
@@ -766,7 +779,8 @@ ip4_add_del_interface_address_internal (vlib_main_t * vm,
     goto done;
 
   ip4_sw_interface_enable_disable (sw_if_index, !is_del);
-  ip4_mfib_interface_enable_disable (sw_if_index, !is_del);
+  if (!is_del || !ip4_interface_has_owned_address (sw_if_index))
+    ip4_mfib_interface_enable_disable (sw_if_index, !is_del);
 
   /* intf addr routes are added/deleted on admin up/down */
   if (vnet_sw_interface_is_admin_up (vnm, sw_if_index))
@@ -1137,6 +1151,7 @@ ip4_lookup_init (vlib_main_t * vm)
   return error;
 }
 
+__clib_export extern vlib_init_function_t *VLIB_INIT_FUNCTION_SYMBOL (ip4_lookup_init);
 VLIB_INIT_FUNCTION (ip4_lookup_init);
 
 typedef struct
@@ -1352,7 +1367,7 @@ ip4_tcp_udp_validate_checksum (vlib_main_t * vm, vlib_buffer_t * p0)
 }
 #endif
 
-VNET_FEATURE_ARC_INIT (ip4_local) = {
+VNET_FEATURE_ARC_INIT (ip4_local, __clib_export) = {
   .arc_name = "ip4-local",
   .start_nodes = VNET_FEATURES ("ip4-local", "ip4-receive"),
   .last_in_arc = "ip4-local-end-of-arc",
@@ -1475,6 +1490,44 @@ typedef struct
   u8 first;
 } ip4_local_last_check_t;
 
+/*
+ * Attached export copies the receive entry of a local prefix into every
+ * importing table, and the copied entry keeps naming the interface of the
+ * exporting table. A receive DPO speaks for its address only in the table
+ * its interface belongs to, so an entry imported into another table must
+ * not terminate the packet there.
+ */
+static_always_inline u8
+ip4_receive_dpo_crosses_table (const receive_dpo_t *rd, u32 fib_index)
+{
+  return (rd->rd_sw_if_index != ~0 &&
+	  ip4_fib_table_get_index_for_sw_if_index (rd->rd_sw_if_index) != fib_index);
+}
+
+/*
+ * The table a packet is looked up in, after the transmit interface override
+ * that ip4_local_check_src applies.
+ */
+static_always_inline u32
+ip4_local_buffer_fib_index (vlib_buffer_t *b)
+{
+  if (vnet_buffer (b)->sw_if_index[VLIB_TX] != ~0)
+    return vnet_buffer (b)->sw_if_index[VLIB_TX];
+
+  return vnet_buffer (b)->ip.fib_index;
+}
+
+static_always_inline void
+ip4_local_reject_foreign_receive (vlib_buffer_t *b, u8 *error)
+{
+  const receive_dpo_t *rd;
+
+  rd = receive_dpo_get (vnet_buffer (b)->ip.adj_index[VLIB_TX]);
+  if (PREDICT_FALSE (ip4_receive_dpo_crosses_table (rd, ip4_local_buffer_fib_index (b))) &&
+      *error == IP4_ERROR_UNKNOWN_PROTOCOL)
+    *error = IP4_ERROR_DST_LOOKUP_MISS;
+}
+
 always_inline void
 ip4_local_check_src (vlib_buffer_t *b, ip4_header_t *ip0, ip4_local_last_check_t *last_check,
 		     u8 *error0, int is_receive_dpo)
@@ -1486,6 +1539,20 @@ ip4_local_check_src (vlib_buffer_t *b, ip4_header_t *ip0, ip4_local_last_check_t
   vnet_buffer (b)->ip.fib_index =
     vnet_buffer (b)->sw_if_index[VLIB_TX] != ~0 ?
     vnet_buffer (b)->sw_if_index[VLIB_TX] : vnet_buffer (b)->ip.fib_index;
+
+  /*
+   * ip4_fib_forwarding_lookup () indexes the ip4_fibs pool with this
+   * value without checking it. The packet is handled like one whose
+   * source route is missing, and first = 1 stops the next packet from
+   * reusing the last check.
+   */
+  if (PREDICT_FALSE (pool_is_free_index (ip4_main.fibs, vnet_buffer (b)->ip.fib_index)))
+    {
+      *error0 = IP4_ERROR_SRC_LOOKUP_MISS;
+      last_check->lbi = ~0;
+      last_check->first = 1;
+      return;
+    }
 
   vnet_buffer (b)->ip.rx_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
   if (is_receive_dpo)
@@ -1561,6 +1628,7 @@ ip4_local_check_src_x2 (vlib_buffer_t **b, ip4_header_t **ip, ip4_local_last_che
   load_balance_t *lb[2];
   u32 not_last_hit;
   u32 lbi[2];
+  u8 bad_fib[2];
 
   not_last_hit = last_check->first;
   not_last_hit |= ip[0]->src_address.as_u32 ^ last_check->src.as_u32;
@@ -1578,6 +1646,28 @@ ip4_local_check_src_x2 (vlib_buffer_t **b, ip4_header_t **ip, ip4_local_last_che
 
   not_last_hit |= vnet_buffer (b[0])->ip.fib_index ^ last_check->fib_index;
   not_last_hit |= vnet_buffer (b[1])->ip.fib_index ^ last_check->fib_index;
+
+  /*
+   * A packet whose table index is not live is handled by the single
+   * packet path, which applies the same guard, so neither of them uses
+   * this pair lookup.
+   */
+  bad_fib[0] = pool_is_free_index (ip4_main.fibs, vnet_buffer (b[0])->ip.fib_index);
+  bad_fib[1] = pool_is_free_index (ip4_main.fibs, vnet_buffer (b[1])->ip.fib_index);
+  if (PREDICT_FALSE (bad_fib[0] | bad_fib[1]))
+    {
+      if (bad_fib[0] == 0)
+	ip4_local_check_src (b[0], ip[0], last_check, &error[0], is_receive_dpo);
+      else if (error[0] == IP4_ERROR_UNKNOWN_PROTOCOL)
+	error[0] = IP4_ERROR_SRC_LOOKUP_MISS;
+
+      if (bad_fib[1] == 0)
+	ip4_local_check_src (b[1], ip[1], last_check, &error[1], is_receive_dpo);
+      else if (error[1] == IP4_ERROR_UNKNOWN_PROTOCOL)
+	error[1] = IP4_ERROR_SRC_LOOKUP_MISS;
+
+      return;
+    }
 
   vnet_buffer (b[0])->ip.rx_sw_if_index =
     vnet_buffer (b[0])->sw_if_index[VLIB_RX];
@@ -1753,6 +1843,12 @@ ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *fram
       b[0]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
       b[1]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
 
+      if (is_receive_dpo)
+	{
+	  ip4_local_reject_foreign_receive (b[0], &error[0]);
+	  ip4_local_reject_foreign_receive (b[1], &error[1]);
+	}
+
       pt[0] = ip4_local_classify (b[0], ip[0], &next[0]);
       pt[1] = ip4_local_classify (b[1], ip[1], &next[1]);
 
@@ -1801,6 +1897,10 @@ ip4_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *fram
       ip[0] = vlib_buffer_get_current (b[0]);
       vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
       b[0]->flags |= VNET_BUFFER_F_IS_IP4 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+
+      if (is_receive_dpo)
+	ip4_local_reject_foreign_receive (b[0], &error[0]);
+
       pt[0] = ip4_local_classify (b[0], ip[0], &next[0]);
 
       if (head_of_feature_arc == 0 || pt[0])
@@ -2797,7 +2897,7 @@ vnet_set_ip4_classify_intfc (vlib_main_t * vm, u32 sw_if_index,
   if (table_index != ~0 && pool_is_free_index (cm->tables, table_index))
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  vec_validate (lm->classify_table_index_by_sw_if_index, sw_if_index);
+  vec_validate_init_empty (lm->classify_table_index_by_sw_if_index, sw_if_index, ~0);
   lm->classify_table_index_by_sw_if_index[sw_if_index] = table_index;
 
   if_addr = ip4_interface_first_address (ipm, sw_if_index, NULL);

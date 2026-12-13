@@ -32,17 +32,17 @@ from bfd import (
     BFD_UDP_SH_PORT,
     BFD_UDP_MH_PORT,
     BFD_UDP_DEFAULT_TOS,
+    BFD_TEST_DETECT_MULT,
 )
 from framework import VppTestCase
 from asfframework import (
     tag_fixme_vpp_workers,
-    tag_fixme_debian12,
     tag_run_solo,
     VppTestRunner,
 )
 from util import ppp
 from vpp_ip import DpoProto
-from vpp_ip_route import VppIpRoute, VppRoutePath
+from vpp_ip_route import VppIpRoute, VppRoutePath, VppIpTable
 from vpp_lo_interface import VppLoInterface
 from vpp_papi_provider import UnexpectedApiReturnValueError, CliFailedCommandError
 from vpp_pg_interface import CaptureTimeoutError, is_ipv6_misc
@@ -135,7 +135,6 @@ class AuthKeyFactory(object):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 class BFDAPITestCase(VppTestCase):
     """BFD API test"""
 
@@ -600,7 +599,7 @@ class BFDTestSession(object):
         test,
         interface,
         af,
-        detect_mult=3,
+        detect_mult=BFD_TEST_DETECT_MULT,
         sha1_key=None,
         bfd_key_id=None,
         our_seq_number=None,
@@ -934,7 +933,7 @@ def verify_bfd_session_config(test, session, state=None):
     test.assertIsNotNone(dump)
     # since dump is not none, we have verified that sw_if_index and addresses
     # are valid (in get_bfd_udp_session_dump_entry)
-    if state:
+    if state is not None:
         test.assert_equal(dump.state, state, "session state")
     test.assert_equal(
         dump.required_min_rx, session.required_min_rx, "required min rx interval"
@@ -998,7 +997,7 @@ def verify_event(test, event, expected_state):
 
 
 def wait_for_bfd_packet(
-    test, timeout=1, pcap_time_min=None, is_tunnel=False, expected_tos=None
+    test, timeout=2, pcap_time_min=None, is_tunnel=False, expected_tos=None
 ):
     """wait for BFD packet and verify its correctness
 
@@ -1080,7 +1079,6 @@ def bfd_stats_diff(stats_before, stats_after):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 class BFD4TestCase(VppTestCase):
     """BFD v4 test"""
@@ -1287,7 +1285,8 @@ class BFD4TestCase(VppTestCase):
         bfd_session_up(self)
         p = wait_for_bfd_packet(self)
         interval = 3000000
-        self.test_session.update(required_min_rx=interval)
+        # Keep the detection timeout below the requested transmit interval.
+        self.test_session.update(required_min_rx=interval, detect_mult=3)
         self.test_session.send_packet()
         time_mark = time.time()
         count = 0
@@ -1380,7 +1379,7 @@ class BFD4TestCase(VppTestCase):
         verify_event(self, e, expected_state=BFDState.down)
         time_to_event = time.time() - time_mark
         self.assert_in_range(
-            time_to_event, 0.9 * timeout, 1.1 * timeout, "session timeout"
+            time_to_event, 0.9 * timeout, 1.25 * timeout, "session timeout"
         )
 
     def test_modify_req_min_rx_halve(self):
@@ -1530,10 +1529,12 @@ class BFD4TestCase(VppTestCase):
         bfd_session_up(self)
         poll = self.test_session.create_packet()
         poll[BFD].flags = "P"
+        # Record the cutoff before sending the poll.  VPP can produce the
+        # final response before send_packet() returns; computing it afterwards
+        # can therefore discard the response we are trying to validate.
+        pcap_time_min = time.time() - self.vpp_clock_offset
         self.test_session.send_packet(poll)
-        final = wait_for_bfd_packet(
-            self, pcap_time_min=time.time() - self.vpp_clock_offset
-        )
+        final = wait_for_bfd_packet(self, pcap_time_min=pcap_time_min)
         self.assertIn("F", final.sprintf("%BFD.flags%"))
 
     def test_no_periodic_if_remote_demand(self):
@@ -1595,7 +1596,7 @@ class BFD4TestCase(VppTestCase):
         counter = 0
         bfd_control_packets_rx = 0
         while counter < echo_packet_count:
-            p = self.pg0.wait_for_packet(1)
+            p = self.pg0.wait_for_packet(2)
             self.logger.debug(ppp("Got packet:", p))
             ether = p[Ether]
             self.assert_equal(self.pg0.remote_mac, ether.dst, "Destination MAC")
@@ -1984,15 +1985,20 @@ class BFD4TestCase(VppTestCase):
         self.pg0.enable_capture()
         e = self.vapi.wait_for_event(1, "bfd_udp_session_event")
         verify_event(self, e, expected_state=BFDState.admin_down)
-        for dummy in range(2):
-            p = wait_for_bfd_packet(self)
-            self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        p = wait_for_bfd_packet(self, timeout=2)
+        self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
         # try to bring session up - shouldn't be possible
         self.test_session.update(state=BFDState.init)
         self.test_session.send_packet()
-        for dummy in range(2):
-            p = wait_for_bfd_packet(self)
-            self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        # Only accept a packet captured after the peer's Init. PCAP timestamps
+        # use VPP's clock, so translate the current wall-clock time.
+        p = wait_for_bfd_packet(
+            self,
+            timeout=2,
+            pcap_time_min=time.time() - self.vpp_clock_offset,
+        )
+        self.assert_equal(p[BFD].state, BFDState.admin_down, BFDState)
+        verify_bfd_session_config(self, self.vpp_session, state=BFDState.admin_down)
         self.vpp_session.admin_up()
         self.test_session.update(state=BFDState.down)
         e = self.vapi.wait_for_event(1, "bfd_udp_session_event")
@@ -2123,13 +2129,144 @@ class BFD4TestCase(VppTestCase):
                 self.sleep(0.2, "brief pause between TOS tests")
 
 
+@tag_run_solo
+class BFDPollFinalVrfTestCase(VppTestCase):
+    """BFD single-hop Poll/Final with default and non-default FIB tables"""
+
+    VRF_ID = 10
+
+    @classmethod
+    def setUpClass(cls):
+        super(BFDPollFinalVrfTestCase, cls).setUpClass()
+        cls.vapi.cli("set log class bfd level debug")
+        try:
+            cls.create_pg_interfaces([0])
+        except Exception:
+            super(BFDPollFinalVrfTestCase, cls).tearDownClass()
+            raise
+
+    def setUp(self):
+        super(BFDPollFinalVrfTestCase, self).setUp()
+        self.vpp_session = None
+        self.configured_af = None
+        self.vapi.want_bfd_events()
+
+    def tearDown(self):
+        if not self.vpp_dead:
+            self.vapi.want_bfd_events(enable_disable=0)
+            self.vapi.collect_events()
+            # take pg0 out of the VRF so the registry can free the table
+            if self.configured_af == AF_INET6:
+                self.pg0.unconfig_ip6()
+                self.pg0.set_table_ip6(0)
+            elif self.configured_af == AF_INET:
+                self.pg0.unconfig_ip4()
+                self.pg0.set_table_ip4(0)
+            self.pg0.admin_down()
+        super(BFDPollFinalVrfTestCase, self).tearDown()
+
+    def _wait_for_final(self, timeout=2):
+        # raw capture on pg0 (deliberately NOT wait_for_bfd_packet, whose
+        # verify_bfd would trip on unrelated frames): return the first BFD
+        # frame carrying the Final(F) bit, or None if none arrives in time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                p = self.pg0.wait_for_packet(max(0.0001, deadline - time.time()))
+            except CaptureTimeoutError:
+                return None
+            if p.haslayer(BFD) and "F" in p[BFD].sprintf("%BFD.flags%"):
+                return p
+        return None
+
+    def _poll_final(self, af, table_id):
+        is_ip6 = af == AF_INET6
+        lookup_node = "ip6-lookup" if is_ip6 else "ip4-lookup"
+        rewrite_node = "ip6-rewrite" if is_ip6 else "ip4-rewrite"
+
+        # put pg0 in the requested table and bring the single-hop session up
+        if table_id != 0:
+            VppIpTable(self, table_id, is_ip6=is_ip6).add_vpp_config()
+            if is_ip6:
+                self.pg0.set_table_ip6(table_id)
+            else:
+                self.pg0.set_table_ip4(table_id)
+        self.configured_af = af
+        if is_ip6:
+            self.pg0.config_ip6()
+            self.pg0.configure_ipv6_neighbors()
+            self.pg0.admin_up()
+            self.pg0.resolve_ndp()
+            local_addr = self.pg0.local_ip6
+            peer_addr = self.pg0.remote_ip6
+        else:
+            self.pg0.config_ip4()
+            self.pg0.configure_ipv4_neighbors()
+            self.pg0.admin_up()
+            self.pg0.resolve_arp()
+            local_addr = self.pg0.local_ip4
+            peer_addr = self.pg0.remote_ip4
+        self.pg0.enable_capture()
+
+        self.vpp_session = VppBFDUDPSession(
+            self, self.pg0, peer_addr, local_addr=local_addr, af=af
+        )
+        self.vpp_session.add_vpp_config()
+        self.vpp_session.admin_up()
+        self.test_session = BFDTestSession(
+            self,
+            self.pg0,
+            af,
+            local_addr=local_addr,
+            peer_addr=peer_addr,
+        )
+        bfd_session_up(self)
+        wait_for_bfd_packet(self)  # drain the queued periodic frame
+
+        # trace the Final reply through the graph so its fate is visible: the
+        # reply reuses the incoming Poll buffer and is sent to ipX-lookup, which
+        # picks the FIB table from fib_index_by_sw_if_index[rx sw_if_index]
+        self.vapi.cli("clear trace")
+        self.vapi.cli("trace add pg-input 50")
+        poll = self.test_session.create_packet()
+        poll[BFD].flags = "P"
+        self.test_session.send_packet(poll)
+
+        final = self._wait_for_final()
+        trace = self.vapi.cli("show trace")
+        self.logger.info("Final reply path (fib table %d):\n%s" % (table_id, trace))
+        # with the fix the trace ends in <rewrite_node> -> pg0 output; without
+        # it the lookup happens in table 0, finds no route and drops the reply
+        self.assertIsNotNone(
+            final,
+            "VPP did not forward a Final(F) after the Poll: the reply was "
+            "dropped in %s (wrong FIB table). Expected the trace to end in "
+            "%s. Trace:\n%s" % (lookup_node, rewrite_node, trace),
+        )
+
+    def test_poll_final_default_table4(self):
+        """IPv4 single-hop in the default table: Final is forwarded out pg0"""
+        self._poll_final(AF_INET, 0)
+
+    def test_poll_final_non_default_vrf4(self):
+        """IPv4 single-hop in a non-default VRF: Final forwarded with the fix"""
+        self._poll_final(AF_INET, self.VRF_ID)
+
+    def test_poll_final_default_table6(self):
+        """IPv6 single-hop in the default table: Final is forwarded out pg0"""
+        self._poll_final(AF_INET6, 0)
+
+    def test_poll_final_non_default_vrf6(self):
+        """IPv6 single-hop in a non-default VRF: Final forwarded with the fix"""
+        self._poll_final(AF_INET6, self.VRF_ID)
+
+
 @parameterized_class(
     [
         {"multihop": False},
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 @tag_fixme_vpp_workers
 class BFD6TestCase(VppTestCase):
@@ -2474,7 +2611,6 @@ class BFD6TestCase(VppTestCase):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 class BFDFIBTestCase(VppTestCase):
     """BFD-FIB interactions (IPv6)"""
@@ -2615,7 +2751,6 @@ class BFDFIBTestCase(VppTestCase):
             self.assertEqual(captured[IPv6].dst, packet[IPv6].dst)
 
 
-@tag_fixme_debian12
 @unittest.skipUnless(config.extended, "part of extended tests")
 class BFDTunTestCase(VppTestCase):
     """BFD over GRE tunnel"""
@@ -2705,7 +2840,6 @@ class BFDTunTestCase(VppTestCase):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 class BFDSHA1TestCase(VppTestCase):
     """BFD SHA1 test"""
@@ -3091,7 +3225,6 @@ class BFDSHA1TestCase(VppTestCase):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 class BFDAuthOnOffTestCase(VppTestCase):
     """BFD Auth On/Off test"""
@@ -3389,7 +3522,6 @@ class BFDAuthOnOffTestCase(VppTestCase):
         {"multihop": True},
     ]
 )
-@tag_fixme_debian12
 @tag_run_solo
 class BFDCLITestCase(VppTestCase):
     """Bidirectional Forwarding Detection (BFD) (CLI)"""

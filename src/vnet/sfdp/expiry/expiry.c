@@ -22,22 +22,10 @@ sfdp_set_expiry_callbacks (const sfdp_expiry_callbacks_t *callbacks)
   return 0;
 }
 
-int
-sfdp_init_timeouts (const sfdp_timeout_t *timeouts, u32 n)
-{
-  sfdp_main_t *sfdp = &sfdp_main;
-  if (expiry_is_enabled)
-    {
-      return -1;
-    }
-  clib_memset (sfdp->timeouts, 0, sizeof (sfdp->timeouts));
-  clib_memcpy (sfdp->timeouts, timeouts, sizeof (*timeouts) * n);
-  return 0;
-}
-
 void
 sfdp_enable_disable_expiry_node (u8 is_disable, int skip_main)
 {
+  expiry_is_enabled = !is_disable;
   u32 n_vms = vlib_num_workers () + 1;
   for (int i = !!skip_main; i < n_vms; i++)
     {
@@ -58,7 +46,6 @@ sfdp_enable_disable_expiry (u8 is_disable)
 
   if (!is_disable)
     { /* Init module first */
-      expiry_is_enabled = true;
       sfdp->expiry_callbacks.enable ();
     }
 
@@ -68,7 +55,6 @@ sfdp_enable_disable_expiry (u8 is_disable)
   if (is_disable)
     { /* De-init module last */
       sfdp->expiry_callbacks.disable ();
-      expiry_is_enabled = false;
     }
 }
 

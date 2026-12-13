@@ -258,18 +258,20 @@ dpdk_counters_xstats_init (dpdk_device_t *xd)
     {
       vec_foreach_index (i, xstats_names)
 	{
+	  /* Keep xstats separate from interface counters whose packet and byte
+	   * components are exported as suffixed metric names. */
 	  /* There is a bug in the ENA driver where the xstats names are not
 	   * unique. */
-	  xd->xstats_symlinks[i] = vlib_stats_add_symlink (
-	    xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/%s%c",
-	    format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index,
-	    xstats_names[i].name, 0);
+	  xd->xstats_symlinks[i] =
+	    vlib_stats_add_symlink (xd->xstats_counters.stats_entry_index, i,
+				    "/interfaces/%U/xstats-%s%c", format_vnet_sw_if_index_name,
+				    vnet_get_main (), xd->sw_if_index, xstats_names[i].name, 0);
 	  if (xd->xstats_symlinks[i] == STAT_SEGMENT_INDEX_INVALID)
 	    {
 	      xd->xstats_symlinks[i] = vlib_stats_add_symlink (
-		xd->xstats_counters.stats_entry_index, i,
-		"/interfaces/%U/%s_%d%c", format_vnet_sw_if_index_name,
-		vnet_get_main (), xd->sw_if_index, xstats_names[i].name, i, 0);
+		xd->xstats_counters.stats_entry_index, i, "/interfaces/%U/xstats-%s_%d%c",
+		format_vnet_sw_if_index_name, vnet_get_main (), xd->sw_if_index,
+		xstats_names[i].name, i, 0);
 	    }
 	}
     }
@@ -358,6 +360,22 @@ dpdk_lib_init (dpdk_main_t * dm)
 	  continue;
 	}
 
+      u16 n_rx_queues = dm->default_port_conf.n_rx_queues;
+      if (devconf->num_rx_queues > 1 && di.max_rx_queues >= devconf->num_rx_queues)
+	n_rx_queues = devconf->num_rx_queues;
+
+      if (devconf->workers)
+	{
+	  uword n_workers = clib_bitmap_count_set_bits (devconf->workers);
+	  if (n_workers != n_rx_queues || n_rx_queues > di.max_rx_queues)
+	    {
+	      dpdk_log_warn ("[%u] worker map requires %wu RX queues (effective %u, maximum %u). "
+			     "Skipping device.",
+			     port_id, n_workers, n_rx_queues, di.max_rx_queues);
+	      continue;
+	    }
+	}
+
       vec_add2_aligned (dm->devices, xd, 1, CLIB_CACHE_LINE_BYTES);
       xd->port_id = port_id;
       xd->device_index = xd - dm->devices;
@@ -365,6 +383,7 @@ dpdk_lib_init (dpdk_main_t * dm)
 
       clib_memcpy (&xd->conf, &dm->default_port_conf,
 		   sizeof (dpdk_port_conf_t));
+      xd->conf.n_rx_queues = n_rx_queues;
 
       /* find driver datea for this PMD */
       if ((dr = dpdk_driver_find (di.driver_name, &xd->if_desc)))
@@ -472,7 +491,7 @@ dpdk_lib_init (dpdk_main_t * dm)
 	  }
       }
 
-      /* number of RX and TX queues */
+      /* number of TX queues */
       if (devconf->num_tx_queues > 0)
 	{
 	  if (di.max_tx_queues < devconf->num_tx_queues)
@@ -484,10 +503,8 @@ dpdk_lib_init (dpdk_main_t * dm)
 
       xd->conf.n_tx_queues = clib_min (di.max_tx_queues, xd->conf.n_tx_queues);
 
-      if (devconf->num_rx_queues > 1 &&
-	  di.max_rx_queues >= devconf->num_rx_queues)
+      if (n_rx_queues > 1)
 	{
-	  xd->conf.n_rx_queues = devconf->num_rx_queues;
 	  if (devconf->rss_fn)
 	    {
 	      u64 unsupported_bits;
@@ -518,24 +535,49 @@ dpdk_lib_init (dpdk_main_t * dm)
 		      di.max_lro_pkt_size);
       dpdk_log_debug ("[%u] driver frame overhead is %u", port_id, xd->driver_frame_overhead);
 
-      /* number of RX and TX tescriptors */
-      if (devconf->num_rx_desc)
-	xd->conf.n_rx_desc = devconf->num_rx_desc;
-      else if (dr && dr->n_rx_desc)
-	xd->conf.n_rx_desc = dr->n_rx_desc;
+      /* number of RX and TX descriptors */
+      {
+	uword n_rx_desc = xd->conf.n_rx_desc;
+	uword n_tx_desc = xd->conf.n_tx_desc;
 
-      if (devconf->num_tx_desc)
-	xd->conf.n_tx_desc = devconf->num_tx_desc;
-      else if (dr && dr->n_tx_desc)
-	xd->conf.n_tx_desc = dr->n_tx_desc;
+	if (devconf->num_rx_desc)
+	  n_rx_desc = devconf->num_rx_desc;
+	else if (dr && dr->n_rx_desc)
+	  n_rx_desc = dr->n_rx_desc;
 
-      if (xd->conf.n_tx_desc > di.tx_desc_lim.nb_max)
-	{
-	  dpdk_log_warn ("[%u] Configured number of TX descriptors (%u) is "
-			 "bigger than maximum supported (%u)",
-			 port_id, xd->conf.n_tx_desc, di.tx_desc_lim.nb_max);
-	  xd->conf.n_tx_desc = di.tx_desc_lim.nb_max;
-	}
+	if (devconf->num_tx_desc)
+	  n_tx_desc = devconf->num_tx_desc;
+	else if (dr && dr->n_tx_desc)
+	  n_tx_desc = dr->n_tx_desc;
+
+	/* The startup values are uword while the fields below and the driver
+	   limits are u16, so adjust before narrowing: a count above the
+	   maximum used to be truncated first, which landed on a different
+	   value the driver accepts instead of being reported. A count below
+	   the minimum or not a multiple of the alignment was passed to the
+	   queue setup calls unchanged, which rejected it and left the port in
+	   error with nothing naming the descriptor value. */
+	if (n_rx_desc > (uword) di.rx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of RX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_rx_desc, di.rx_desc_lim.nb_max);
+	  }
+
+	n_rx_desc = dpdk_desc_count_clamp (n_rx_desc, &di.rx_desc_lim);
+
+	if (n_tx_desc > (uword) di.tx_desc_lim.nb_max)
+	  {
+	    dpdk_log_warn ("[%u] Configured number of TX descriptors (%wu) is "
+			   "bigger than maximum supported (%u)",
+			   port_id, n_tx_desc, di.tx_desc_lim.nb_max);
+	  }
+
+	n_tx_desc = dpdk_desc_count_clamp (n_tx_desc, &di.tx_desc_lim);
+
+	xd->conf.n_rx_desc = (u16) n_rx_desc;
+	xd->conf.n_tx_desc = (u16) n_tx_desc;
+      }
 
       dpdk_log_debug (
 	"[%u] n_rx_queues: %u n_tx_queues: %u n_rx_desc: %u n_tx_desc: %u",
@@ -546,6 +588,14 @@ dpdk_lib_init (dpdk_main_t * dm)
 			    CLIB_CACHE_LINE_BYTES);
       vec_validate_aligned (xd->tx_queues, xd->conf.n_tx_queues - 1,
 			    CLIB_CACHE_LINE_BYTES);
+
+      for (u32 q = 0; q < vec_len (xd->rx_queues); q++)
+	{
+	  dpdk_rx_queue_t *rxq = vec_elt_at_index (xd->rx_queues, q);
+	  rxq->efd = -1;
+	  rxq->clib_file_index = ~0;
+	  rxq->clib_file_registered = 0;
+	}
 
       rte_eth_macaddr_get (port_id, (void *) addr);
 
@@ -626,6 +676,11 @@ dpdk_lib_init (dpdk_main_t * dm)
 	xd->conf.enable_rxq_int = 0;
 
       dpdk_device_setup (xd);
+      if (vec_len (xd->errors))
+	{
+	  dpdk_log_err ("[%u] setup failed Errors:\n  %U", port_id, format_dpdk_device_errors, xd);
+	  continue;
+	}
 
       /* rss queues should be configured after dpdk_device_setup() */
       if (devconf->rss_queues)
@@ -635,9 +690,6 @@ dpdk_lib_init (dpdk_main_t * dm)
 	    dpdk_log_warn ("[%u] Failed to set rss queues", port_id);
 	}
 
-      if (vec_len (xd->errors))
-	dpdk_log_err ("[%u] setup failed Errors:\n  %U", port_id,
-		      format_dpdk_device_errors, xd);
       dpdk_counters_xstats_init (xd);
     }
 
@@ -756,13 +808,11 @@ dpdk_bind_devices_to_uio (dpdk_config_main_t * conf)
     else if (d->vendor_id == 0x8086 && d->device_class == PCI_CLASS_NETWORK_ETHERNET)
       ;
     /* all Intel QAT devices VFs */
-    else if (d->vendor_id == 0x8086 &&
-	     d->device_class == PCI_CLASS_PROCESSOR_CO &&
-	     (d->device_id == 0x0443 || d->device_id == 0x18a1 ||
-	      d->device_id == 0x19e3 || d->device_id == 0x37c9 ||
-	      d->device_id == 0x6f55 || d->device_id == 0x18ef ||
-	      d->device_id == 0x4941 || d->device_id == 0x4943 ||
-	      d->device_id == 0x4945))
+    else if (d->vendor_id == 0x8086 && d->device_class == PCI_CLASS_PROCESSOR_CO &&
+	     (d->device_id == 0x0443 || d->device_id == 0x18a1 || d->device_id == 0x19e3 ||
+	      d->device_id == 0x37c9 || d->device_id == 0x6f55 || d->device_id == 0x18ef ||
+	      d->device_id == 0x4941 || d->device_id == 0x4943 || d->device_id == 0x4945 ||
+	      d->device_id == 0x4947))
       ;
     /* Cisco VIC */
     else if (d->vendor_id == 0x1137 &&
@@ -829,6 +879,9 @@ dpdk_bind_devices_to_uio (dpdk_config_main_t * conf)
       ;
     /* Google vNIC */
     else if (d->vendor_id == 0x1ae0 && d->device_id == 0x0042)
+      ;
+    /* Huawei Hi1822 */
+    else if (d->vendor_id == 0x19e5 && d->device_id == 0x1822)
       ;
     else
       {
@@ -1021,14 +1074,18 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
   unformat_skip_white_space (input);
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
+      u32 n;
+
       if (unformat (input, "num-rx-queues %u", &devconf->num_rx_queues))
 	;
       else if (unformat (input, "num-tx-queues %u", &devconf->num_tx_queues))
 	;
-      else if (unformat (input, "num-rx-desc %u", &devconf->num_rx_desc))
-	;
-      else if (unformat (input, "num-tx-desc %u", &devconf->num_tx_desc))
-	;
+      /* %u stores an int, while the fields are uword; parse into the width
+	 the formatter writes so the whole field is defined. */
+      else if (unformat (input, "num-rx-desc %u", &n))
+	devconf->num_rx_desc = n;
+      else if (unformat (input, "num-tx-desc %u", &n))
+	devconf->num_tx_desc = n;
       else if (unformat (input, "name %v", &devconf->name))
 	;
       else if (unformat (input, "tag %s", &devconf->tag))
@@ -1209,6 +1266,8 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
 
       else if (unformat (input, "no-multi-seg"))
 	dm->default_port_conf.disable_multi_seg = 1;
+      else if (unformat (input, "enable-mbuf-fast-free"))
+	dm->default_port_conf.enable_mbuf_fast_free = 1;
       else if (unformat (input, "enable-lro"))
 	dm->default_port_conf.enable_lro = 1;
       else if (unformat (input, "max-simd-bitwidth %U",
@@ -1331,6 +1390,14 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
       else if (unformat (input, "trace-dir %s", &tracedir))
 	{
 	  tmp = format (0, "--trace-dir=%s%c", (char *) tracedir, 0);
+	  vec_add1 (conf->eal_init_args, tmp);
+	}
+
+      else if (unformat (input, "trace-bufsz %s", &tmp))
+	{
+	  u8 *bufsz_arg = format (0, "--trace-bufsz=%s%c", (char *) tmp, 0);
+	  vec_free (tmp);
+	  tmp = bufsz_arg;
 	  vec_add1 (conf->eal_init_args, tmp);
 	}
 
@@ -1724,11 +1791,8 @@ dpdk_init (vlib_main_t * vm)
   /* verify that structs are cacheline aligned */
   STATIC_ASSERT (offsetof (dpdk_device_t, cacheline0) == 0,
 		 "Cache line marker must be 1st element in dpdk_device_t");
-  STATIC_ASSERT (offsetof (dpdk_device_t, cacheline1) ==
-		 CLIB_CACHE_LINE_BYTES,
+  STATIC_ASSERT (offsetof (dpdk_device_t, cacheline1) == CLIB_CACHE_LINE_BYTES,
 		 "Data in cache line 0 is bigger than cache line size");
-  STATIC_ASSERT (offsetof (frame_queue_trace_t, cacheline0) == 0,
-		 "Cache line marker must be 1st element in frame_queue_trace_t");
 
   dpdk_cli_reference ();
 

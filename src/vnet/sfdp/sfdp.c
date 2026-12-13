@@ -53,6 +53,41 @@ SFDP_SERVICE_DECLARE (drop)
 
 sfdp_main_t sfdp_main;
 
+void
+sfdp_timeout_add_registration (sfdp_timeout_registration_t *registration)
+{
+  sfdp_main_t *sfdp = &sfdp_main;
+
+  if (PREDICT_FALSE (sfdp->timeouts_initialized))
+    clib_panic ("SFDP timeout '%s' registered after initialization", registration->timeout.name);
+
+  registration->next = sfdp->next_timeout_registration;
+  sfdp->next_timeout_registration = registration;
+}
+
+clib_error_t *
+sfdp_timeout_register (sfdp_main_t *sfdp, sfdp_timeout_t *timeout)
+{
+  u32 i, timeout_index;
+
+  if (timeout == 0 || timeout->name == 0 || timeout->name[0] == 0 ||
+      strnlen (timeout->name, SFDP_TIMEOUT_NAME_LEN) == SFDP_TIMEOUT_NAME_LEN)
+    return clib_error_return (0, "invalid SFDP timeout name");
+
+  timeout_index = SFDP_N_BASE_TIMEOUTS + sfdp->n_custom_timeouts;
+  if (timeout_index >= SFDP_MAX_TIMEOUTS)
+    return clib_error_return (0, "too many SFDP timeouts (maximum is %u)", SFDP_MAX_TIMEOUTS);
+
+  for (i = 0; i < timeout_index; i++)
+    if (!strcmp (sfdp->timeouts[i].name, timeout->name))
+      return clib_error_return (0, "SFDP timeout '%s' already registered", timeout->name);
+
+  timeout->index = timeout_index;
+  sfdp->timeouts[timeout_index] = *timeout;
+  sfdp->n_custom_timeouts++;
+  return 0;
+}
+
 static void
 sfdp_init_ptd_counters ()
 {
@@ -140,9 +175,13 @@ sfdp_init_main_if_needed (sfdp_main_t *sfdp)
 			sfdp_ip4_num_buckets (), sfdp_ip4_mem_size ());
 
   sfdp->icmp4_error_frame_queue_index =
-    vlib_frame_queue_main_init (sfdp_lookup_ip4_icmp_node.index, 0);
+    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+      .node_index = sfdp_lookup_ip4_icmp_node.index,
+    });
   sfdp->icmp6_error_frame_queue_index =
-    vlib_frame_queue_main_init (sfdp_lookup_ip6_icmp_node.index, 0);
+    vlib_handoff_alloc_queues (&(vlib_handoff_alloc_queues_args_t){
+      .node_index = sfdp_lookup_ip6_icmp_node.index,
+    });
 
   /* User timer as default if no other has been registered yet. */
   if (!sfdp->expiry_callbacks.expire_or_evict_sessions)
@@ -158,6 +197,7 @@ sfdp_init (vlib_main_t *vm)
 {
   sfdp_main_t *sfdp = &sfdp_main;
   clib_error_t *err;
+  u32 timeout_index = 0;
 #define _(val, default) sfdp->val = sfdp->val ? sfdp->val : default;
 
   _ (log2_sessions, SFDP_DEFAULT_LOG2_SESSIONS)
@@ -173,7 +213,14 @@ sfdp_init (vlib_main_t *vm)
 	 sfdp->eviction_sessions_margin)) != 0)
     return err;
 
-  // vlib_call_init_function (vm, sfdp_service_init);
+#define _(id, value, string)                                                                       \
+  sfdp_timeout_registration_##id.timeout.index = timeout_index;                                    \
+  sfdp->timeouts[timeout_index++] = sfdp_timeout_registration_##id.timeout;
+  foreach_sfdp_timeout
+#undef _
+
+    ASSERT (timeout_index == SFDP_N_BASE_TIMEOUTS);
+
   return 0;
 }
 
@@ -203,7 +250,7 @@ sfdp_tenant_clear_counters (sfdp_main_t *sfdp, u32 tenant_idx)
 static void
 sfdp_tenant_init_timeouts (sfdp_tenant_t *tenant)
 {
-  for (u32 idx = 0; idx < SFDP_MAX_TIMEOUTS; idx++)
+  for (u32 idx = 0; idx < SFDP_N_REGISTERED_TIMEOUTS; idx++)
     {
       tenant->timeouts[idx] = sfdp_main.timeouts[idx].val;
     }
@@ -289,8 +336,7 @@ sfdp_set_services (sfdp_main_t *sfdp, u32 tenant_id, sfdp_bitmap_t bitmap,
   clib_bihash_kv_8_8_t kv = { .key = tenant_id, .value = 0 };
   sfdp_tenant_t *tenant;
   if (clib_bihash_search_inline_8_8 (&sfdp->tenant_idx_by_id, &kv))
-    return clib_error_return (
-      0, "Can't assign service map: tenant id %d not found", tenant_id);
+    return clib_error_return (0, "Can't assign service map: tenant id %u not found", tenant_id);
 
   tenant = sfdp_tenant_at_index (sfdp, kv.value);
   tenant->bitmaps[direction] = bitmap;
@@ -304,9 +350,11 @@ sfdp_set_timeout (sfdp_main_t *sfdp, u32 tenant_id, u32 timeout_idx,
   sfdp_init_main_if_needed (sfdp);
   clib_bihash_kv_8_8_t kv = { .key = tenant_id, .value = 0 };
   sfdp_tenant_t *tenant;
+  if (timeout_idx >= SFDP_N_REGISTERED_TIMEOUTS)
+    return clib_error_return (0, "Can't configure timeout: timeout index %u outside valid range",
+			      timeout_idx);
   if (clib_bihash_search_inline_8_8 (&sfdp->tenant_idx_by_id, &kv))
-    return clib_error_return (
-      0, "Can't configure timeout: tenant id %d not found", tenant_id);
+    return clib_error_return (0, "Can't configure timeout: tenant id %u not found", tenant_id);
   tenant = sfdp_tenant_at_index (sfdp, kv.value);
   tenant->timeouts[timeout_idx] = timeout_val;
   return 0;
@@ -320,8 +368,8 @@ sfdp_set_sp_node (sfdp_main_t *sfdp, u32 tenant_id, u32 sp_index,
   clib_bihash_kv_8_8_t kv = { .key = tenant_id, .value = 0 };
   sfdp_tenant_t *tenant;
   if (clib_bihash_search_inline_8_8 (&sfdp->tenant_idx_by_id, &kv))
-    return clib_error_return (
-      0, "Can't configure slow path node: tenant id %d not found", tenant_id);
+    return clib_error_return (0, "Can't configure slow path node: tenant id %u not found",
+			      tenant_id);
   tenant = sfdp_tenant_at_index (sfdp, kv.value);
   tenant->sp_node_indices[sp_index] = node_index;
   return 0;
@@ -337,8 +385,8 @@ sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id, u8 is_ip6,
   sfdp_tenant_t *tenant;
   uword next_index;
   if (clib_bihash_search_inline_8_8 (&sfdp->tenant_idx_by_id, &kv))
-    return clib_error_return (
-      0, "Can't configure icmp error node: tenant id %d not found", tenant_id);
+    return clib_error_return (0, "Can't configure icmp error node: tenant id %u not found",
+			      tenant_id);
   tenant = sfdp_tenant_at_index (sfdp, kv.value);
   if (is_ip6)
     {
@@ -361,16 +409,13 @@ sfdp_set_icmp_error_node (sfdp_main_t *sfdp, u32 tenant_id, u8 is_ip6,
  * Both call sites guarantee this:
  *   - CLI:  vlib/cli.c dispatches non-is_mp_safe commands under barrier_sync
  *   - API:  vlibmemory/memory_api.c acquires vl_msg_api_barrier_sync() for
- *           non-is_mp_safe messages, which includes sfdp_kill_session
+ *           non-is_mp_safe messages, which include sfdp_kill_session and
+ *           sfdp_kill_session_batch
  *
  * With workers stopped it is safe to:
  *   - write directly into the worker-owned ptd->expired_sessions vector
  *     without a lock (no concurrent reader/writer),
- *   - call sfdp_session_timer_stop() on the worker-owned timer wheel
- *     (the wheel cannot advance while the worker is paused, so the handle
- *     is always valid: a session that had already naturally expired would
- *     have been fully removed in the previous dispatch and would not reach
- *     this function because sfdp_session_at_index_if_valid() returns NULL).
+ *   - call sfdp_session_timer_stop() on the worker-owned timer wheel.
  */
 static void
 sfdp_expire_session_now (sfdp_session_t *session, f64 now)
@@ -383,6 +428,12 @@ sfdp_expire_session_now (sfdp_session_t *session, f64 now)
   u32 session_index = session - sfdp->sessions;
   sfdp_timer_per_thread_data_t *tptd = sfdp_timer_get_per_thread_data (thread_index);
   sfdp_session_timer_t *timer = SFDP_SESSION_TIMER (session);
+
+  /* Check if session has already been marked for expiry */
+  if (timer->expiry_pending)
+    return;
+
+  timer->expiry_pending = 1;
 
   /* Directly add session to the expired list, bypassing the timing wheel's
    * nticks >= 1 constraint (tw_timer_template.c). The session is processed
@@ -398,7 +449,7 @@ sfdp_expire_session_now (sfdp_session_t *session, f64 now)
   vlib_node_set_interrupt_pending (vlib_get_main_by_index (thread_index), sfdp_expire_node.index);
 }
 
-clib_error_t *
+int
 sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
 {
   vlib_main_t *vm = vlib_get_main ();
@@ -407,7 +458,7 @@ sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
   uword index;
 
   if (vec_len (sfdp_timer_main.per_thread_data) == 0)
-    return clib_error_return (0, "sfdp timer module is not initialized");
+    return VNET_API_ERROR_INIT_FAILED;
 
   if (is_all)
     {
@@ -417,16 +468,39 @@ sfdp_kill_session (sfdp_main_t *sfdp, u32 session_index, u8 is_all)
 
   session = sfdp_session_at_index_if_valid (session_index);
   if (!session)
-    return clib_error_return (0, "Session index %u not found", session_index);
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
 
   sfdp_expire_session_now (session, now);
   return 0;
 }
 
 int
-sfdp_create_session (vlib_main_t *vm, vlib_buffer_t *b, u32 context_id,
-		     u32 thread_index, u32 tenant_index, u32 *session_index,
-		     int is_ipv6)
+sfdp_kill_session_batch (sfdp_main_t *sfdp, u32 max)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  f64 now = vlib_time_now (vm);
+  sfdp_session_t *session;
+  uword index;
+  u32 inspected = 0;
+
+  if (vec_len (sfdp_timer_main.per_thread_data) == 0)
+    return VNET_API_ERROR_INIT_FAILED;
+
+  sfdp_foreach_session (sfdp, index, session)
+  {
+    if (inspected == max)
+      break;
+
+    inspected++;
+    sfdp_expire_session_now (session, now);
+  }
+
+  return 0;
+}
+
+int
+sfdp_create_session (vlib_main_t *vm, vlib_buffer_t *b, u32 context_id, u32 thread_index,
+		     u32 tenant_index, u32 *session_index, int is_ipv6)
 {
   return sfdp_create_session_with_scope_index (
     vm, b, context_id, thread_index, tenant_index, session_index, 0, is_ipv6);

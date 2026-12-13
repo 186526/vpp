@@ -46,7 +46,7 @@ func (s *LdpSuite) SetupSuite() {
 	time.Sleep(1 * time.Second)
 	s.HstSuite.SetupSuite()
 	s.ConfigureNetworkTopology("2taps")
-	s.LoadContainerTopology("2peerVeth")
+	s.LoadContainerTopology("2peerVpps")
 	s.Interfaces.Client = s.GetInterfaceByName("hstcln")
 	s.Interfaces.Server = s.GetInterfaceByName("hstsrv")
 	s.Containers.ServerVpp = s.GetContainerByName("server-vpp")
@@ -57,6 +57,7 @@ func (s *LdpSuite) SetupSuite() {
 }
 
 func (s *LdpSuite) SetupTest() {
+	s.SkipIfLDPreloadASan()
 	s.HstSuite.SetupTest()
 	s.SetupAppContainers()
 
@@ -247,7 +248,7 @@ var _ = Describe("LdpSuiteSolo", Ordered, ContinueOnFailure, Serial, Label("LDP"
 	}
 })
 
-var _ = Describe("LdpMWSuite", Ordered, ContinueOnFailure, Serial, Label("LDP", "VCL", "MW"), func() {
+var _ = DescribeMWSuite("LdpMWSuite", MWWideLabels("LDP", "VCL", "MW"), func() {
 	var s LdpSuite
 	BeforeAll(func() {
 		s.SetupSuite()

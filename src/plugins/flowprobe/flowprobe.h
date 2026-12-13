@@ -29,7 +29,6 @@ typedef enum
   FLOW_RECORD_L4 = 1 << 2,
   FLOW_RECORD_L2_IP4 = 1 << 3,
   FLOW_RECORD_L2_IP6 = 1 << 4,
-  FLOW_N_RECORDS = 1 << 5,
 } flowprobe_record_t;
 
 typedef enum __attribute__ ((__packed__))
@@ -97,6 +96,13 @@ typedef struct
   timestamp_nsec_t flow_end;
   f64 last_updated;
   f64 last_exported;
+  /** Handle of the passive timer armed for this entry, or ~0 when none is
+   * armed.  Only the worker that owns this pool element arms, stops or
+   * clears it.  The wheel frees an expired slot before delivering the
+   * expiry, so a handle whose timer already fired names a free slot;
+   * flowprobe_expired_timer_callback clears the handle of every live entry
+   * it reports, before that entry is looked at again, which is what keeps a
+   * stop from reaching such a slot. */
   u32 passive_timer_handle;
   union
   {
@@ -117,8 +123,11 @@ typedef struct
   u16 msg_id_base;
 
   flowprobe_protocol_context_t context[FLOW_N_VARIANTS];
-  u16 template_reports[FLOW_N_RECORDS];
-  u16 template_size[FLOW_N_RECORDS];
+  /* Indexed by flowprobe_variant_t.  Each variant owns an independent
+   * template slot so that IP4, IP6, L2, L2_IP4 and L2_IP6 cannot overwrite
+   * one another when they share the same record flags. */
+  u16 template_reports[FLOW_N_VARIANTS];
+  u16 template_size[FLOW_N_VARIANTS];
 
   /** Time reference pair */
   u64 nanosecond_time_0;
@@ -129,7 +138,18 @@ typedef struct
   u32 **hash_per_worker;
   flowprobe_entry_t **pool_per_worker;
   TWT (tw_timer_wheel) ** timers_per_worker;
+  /** Expired passive timer indices, owned by the worker that drains them. */
   u32 **expired_passive_per_worker;
+  /**
+   * Published view of whether the owning worker still has work for the
+   * timer process: expired indices to drain, or a wheel that is due for a
+   * tick.  The vector header above is private to its worker and must never
+   * be read from the main thread, so the worker publishes this hint
+   * atomically and the timer process polls only this array.
+   */
+  u8 *expired_passive_backlog_per_worker;
+  u64 *flush_completed_generation_per_worker[FLOW_N_VARIANTS];
+  u64 flush_generation[FLOW_N_VARIANTS];
 
   flowprobe_record_t record;
   u32 active_timer;
@@ -138,6 +158,7 @@ typedef struct
 
   bool initialized;
   bool disabled;
+  u32 flush_in_progress;
 
   u16 template_per_flow[FLOW_N_VARIANTS];
   u8 *flow_per_interface;
@@ -152,11 +173,31 @@ typedef struct
 extern flowprobe_main_t flowprobe_main;
 extern vlib_node_registration_t flowprobe_walker_node;
 
+/**
+ * Whether the exporter has nowhere to send.
+ *
+ * The walk latches the answer into fm->disabled so that the packet path only
+ * loads a bool.  Write the latch only where a refresher can exist: the walk
+ * refreshes it once per tick, and the timer process that pokes the walk is
+ * started when the stateful mode creates its state tables and then loops for
+ * the life of the process, so a process that was stateful keeps its walk
+ * running even after a switch to the stateless mode.  A process that never
+ * was stateful has no refresher, and the stateless half must not depend on
+ * one.
+ */
+static inline bool
+flowprobe_exporter_disabled (void)
+{
+  ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+
+  return (ip_address_is_zero (&exp->ipfix_collector) || ip_address_is_zero (&exp->src_address));
+}
+
 void flowprobe_delete_by_index (u32 my_cpu_number, u32 poolindex);
 
-void flowprobe_flush_callback_ip4 (void);
-void flowprobe_flush_callback_ip6 (void);
-void flowprobe_flush_callback_l2 (void);
+u64 flowprobe_flush_callback_ip4 (void);
+u64 flowprobe_flush_callback_ip6 (void);
+u64 flowprobe_flush_callback_l2 (void);
 u8 *format_flowprobe_entry (u8 * s, va_list * args);
 
 #endif

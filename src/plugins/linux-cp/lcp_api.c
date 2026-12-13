@@ -164,12 +164,39 @@ vl_api_lcp_itf_pair_add_del_v3_t_handler (vl_api_lcp_itf_pair_add_del_v3_t *mp)
 		    }));
 }
 
+/*
+ * Copy a NUL-terminated vector into a fixed-size API string field, keeping the
+ * last byte of the field for the terminating NUL. The whole field is cleared
+ * first because replies are allocated from uncleared shared memory and would
+ * otherwise send the tail of the previous message to the client.
+ */
+static void
+lcp_api_copy_string (u8 *dst, size_t dst_size, u8 *src)
+{
+  u32 len = src ? vec_len (src) : 0;
+
+  if (len > dst_size - 1)
+    len = dst_size - 1;
+
+  clib_memset (dst, 0, dst_size);
+  clib_memcpy (dst, src, len);
+  dst[len] = 0;
+}
+
 static void
 send_lcp_itf_pair_details (index_t lipi, vl_api_registration_t *rp,
 			   u32 context)
 {
   vl_api_lcp_itf_pair_details_t *rmp;
   lcp_itf_pair_t *lcp_pair = lcp_itf_pair_get (lipi);
+
+  /*
+   * REPLY_MACRO_DETAILS4_END does not check rp, and vl_api_send_msg
+   * dereferences rp->registration_type. The client index in the request
+   * header can name a registration that has already been freed.
+   */
+  if (rp == 0)
+    return;
 
   REPLY_MACRO_DETAILS4_END (
     VL_API_LCP_ITF_PAIR_DETAILS, rp, context, ({
@@ -178,13 +205,8 @@ send_lcp_itf_pair_details (index_t lipi, vl_api_registration_t *rp,
       rmp->vif_index = lcp_pair->lip_vif_index;
       rmp->host_if_type = api_encode_host_type (lcp_pair->lip_host_type);
 
-      memcpy_s (rmp->host_if_name, sizeof (rmp->host_if_name),
-		lcp_pair->lip_host_name, vec_len (lcp_pair->lip_host_name));
-      rmp->host_if_name[vec_len (lcp_pair->lip_host_name)] = 0;
-
-      memcpy_s (rmp->netns, sizeof (rmp->netns), lcp_pair->lip_namespace,
-		vec_len (lcp_pair->lip_namespace));
-      rmp->netns[vec_len (lcp_pair->lip_namespace)] = 0;
+      lcp_api_copy_string (rmp->host_if_name, sizeof (rmp->host_if_name), lcp_pair->lip_host_name);
+      lcp_api_copy_string (rmp->netns, sizeof (rmp->netns), lcp_pair->lip_namespace);
     }));
 }
 
@@ -207,9 +229,8 @@ vl_api_lcp_itf_pair_get_v2_t_handler (vl_api_lcp_itf_pair_get_v2_t *mp)
 
   if (mp->sw_if_index == ~0)
     {
-      REPLY_AND_DETAILS_MACRO_END (
-	VL_API_LCP_ITF_PAIR_GET_REPLY, lcp_itf_pair_pool,
-	({ send_lcp_itf_pair_details (cursor, rp, mp->context); }));
+      REPLY_AND_DETAILS_MACRO_END (VL_API_LCP_ITF_PAIR_GET_V2_REPLY, lcp_itf_pair_pool,
+				   ({ send_lcp_itf_pair_details (cursor, rp, mp->context); }));
     }
   else
     {
@@ -250,6 +271,8 @@ vl_api_lcp_default_ns_get_t_handler (vl_api_lcp_default_ns_get_t *mp)
 
   REPLY_MACRO_DETAILS2 (VL_API_LCP_DEFAULT_NS_GET_REPLY, ({
 			  char *ns = (char *) lcp_get_default_ns ();
+
+			  clib_memset (rmp->netns, 0, sizeof (rmp->netns));
 			  if (ns)
 			    clib_strncpy ((char *) rmp->netns, ns,
 					  LCP_NS_LEN - 1);

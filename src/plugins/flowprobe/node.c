@@ -14,7 +14,7 @@
 #include <vnet/udp/udp_local.h>
 #include <vlibmemory/api.h>
 
-static void flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e);
+static bool flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e);
 
 /**
  * @file node.c
@@ -130,6 +130,53 @@ typedef enum
 #define FLOWPROBE_NEXT_NODES {					\
     [FLOWPROBE_NEXT_DROP] = "error-drop",			\
     [FLOWPROBE_NEXT_IP4_LOOKUP] = "ip4-lookup",		\
+}
+
+/*
+ * The L2 variant runs on two different kinds of arc.  On device-input /
+ * interface-output (physical ports) current_data points at the Ethernet
+ * header.  On the L3 feature arcs ethernet-input has already consumed the L2
+ * header on RX, so the Ethernet header must be taken from l2_hdr_offset; on TX
+ * the rewritten header is again at current_data.
+ */
+static_always_inline ethernet_header_t *
+flowprobe_eth_header (vlib_buffer_t *b, flowprobe_direction_t direction)
+{
+  if (direction == FLOW_DIRECTION_RX && (b->flags & VNET_BUFFER_F_L2_HDR_OFFSET_VALID))
+    return ethernet_buffer_get_header (b);
+  return vlib_buffer_get_current (b);
+}
+
+/*
+ * Walk the (possibly stacked) VLAN tags and return the innermost ethertype,
+ * counting the tags in *n_tags.  The walk stops at the end of the frame, so a
+ * truncated tag header is never read.
+ */
+static_always_inline u16
+flowprobe_vlan_walk (vlib_buffer_t *b, flowprobe_direction_t direction, u16 *n_tags)
+{
+  ethernet_header_t *eth = flowprobe_eth_header (b, direction);
+  ethernet_vlan_header_tv_t *ethv = (ethernet_vlan_header_tv_t *) &eth->type;
+  u8 *end = b->data + b->current_data + b->current_length;
+  u16 ethertype = clib_net_to_host_u16 (ethv->type);
+
+  *n_tags = 0;
+  while (ethernet_frame_is_tagged (ethertype) && (u8 *) (ethv + 1) + sizeof (ethv->type) <= end)
+    {
+      ethv++;
+      (*n_tags)++;
+      ethertype = clib_net_to_host_u16 (ethv->type);
+    }
+  return ethertype;
+}
+
+/* Innermost ethertype, skipping any (stacked) VLAN tags. */
+static_always_inline u16
+flowprobe_inner_ethertype (vlib_buffer_t *b, flowprobe_direction_t direction)
+{
+  u16 n_tags;
+
+  return flowprobe_vlan_walk (b, direction, &n_tags);
 }
 
 static inline flowprobe_variant_t
@@ -348,6 +395,13 @@ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
   fm->hash_per_worker[my_cpu_number][h] = *poolindex;
 
   e->key = *k;
+  /* pool_get() hands back a recycled element without clearing it. */
+  e->packetcount = 0;
+  e->octetcount = 0;
+  e->prot.tcp.flags = 0;
+  /* No timer in the wheel until one is started below; never leave a stale
+   * handle that a later stop would apply to someone else's timer. */
+  e->passive_timer_handle = ~0;
 
   if (fm->passive_timer > 0)
     {
@@ -377,11 +431,11 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
   flowprobe_record_t flags = fm->context[which].flags;
   bool collect_ip4 = false, collect_ip6 = false;
   ASSERT (b);
-  ethernet_header_t *eth = (direction == FLOW_DIRECTION_TX) ?
-				   vlib_buffer_get_current (b) :
-				   ethernet_buffer_get_header (b);
-  u16 ethertype = clib_net_to_host_u16 (eth->type);
-  i16 l3_hdr_offset = (u8 *) eth - b->data + sizeof (ethernet_header_t);
+  ethernet_header_t *eth = flowprobe_eth_header (b, direction);
+  u16 n_tags = 0;
+  u16 ethertype = flowprobe_vlan_walk (b, direction, &n_tags);
+  i16 l3_hdr_offset =
+    (u8 *) eth - b->data + sizeof (ethernet_header_t) + n_tags * sizeof (ethernet_vlan_header_tv_t);
   flowprobe_key_t k = {};
   ip4_header_t *ip4 = 0;
   ip6_header_t *ip6 = 0;
@@ -400,25 +454,12 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   k.which = which;
   k.direction = direction;
+  k.ethertype = ethertype;
 
   if (flags & FLOW_RECORD_L2)
     {
       clib_memcpy_fast (k.src_mac, eth->src_address, 6);
       clib_memcpy_fast (k.dst_mac, eth->dst_address, 6);
-      k.ethertype = ethertype;
-    }
-  if (ethertype == ETHERNET_TYPE_VLAN)
-    {
-      /*VLAN TAG*/
-      ethernet_vlan_header_tv_t *ethv =
-	(ethernet_vlan_header_tv_t *) (&(eth->type));
-      /*Q in Q possibility */
-      while (clib_net_to_host_u16 (ethv->type) == ETHERNET_TYPE_VLAN)
-	{
-	  ethv++;
-	  l3_hdr_offset += sizeof (ethernet_vlan_header_tv_t);
-	}
-      k.ethertype = ethertype = clib_net_to_host_u16 ((ethv)->type);
     }
   if (collect_ip6 && ethertype == ETHERNET_TYPE_IP6)
     {
@@ -493,13 +534,45 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
       e = flowprobe_lookup (my_cpu_number, &k, &poolindex, &collision);
       if (collision)
 	{
-	  /* Flush data and clean up entry for reuse. */
-	  if (e->packetcount)
-	    flowprobe_export_entry (vm, e);
-	  e->key = k;
-	  e->flow_start = timestamp;
 	  vlib_node_increment_counter (vm, node->node_index,
 				       FLOWPROBE_ERROR_COLLISION, 1);
+	  /*
+	   * The hash slot is taken by a different flow.  Reuse the entry only
+	   * once its counters have been flushed: export appends the record to
+	   * the pending IPFIX buffer and only sends it when the buffer fills,
+	   * so an export that fails to obtain a buffer leaves the old counters
+	   * pending here.  Rewriting the key then would report the old traffic
+	   * under the new flow, so a failed export keeps the old key and
+	   * counters and this packet is not accounted; forwarding is
+	   * unaffected either way.
+	   */
+	  if (e->packetcount == 0 || flowprobe_export_entry (vm, e))
+	    {
+	      e->key = k;
+	      e->flow_start = timestamp;
+	      e->last_exported = now;
+	      /*
+	       * The entry now carries a different flow, so the passive
+	       * lifetime starts over.  A timer still armed for the previous
+	       * flow is replaced by a full interval, and an expiry already
+	       * queued for the entry finds the handle armed again and is
+	       * dropped by the walk, so it cannot end the new flow early.
+	       * The interval is at least one tick because tw_timer_start
+	       * asserts a nonzero one.
+	       */
+	      if (fm->passive_timer > 0)
+		{
+		  if (e->passive_timer_handle != ~0)
+		    tw_timer_stop_2t_1w_2048sl (fm->timers_per_worker[my_cpu_number],
+						e->passive_timer_handle);
+		  e->passive_timer_handle = tw_timer_start_2t_1w_2048sl (
+		    fm->timers_per_worker[my_cpu_number], poolindex, 0, fm->passive_timer);
+		}
+	      else
+		e->passive_timer_handle = ~0;
+	    }
+	  else
+	    return;
 	}
       if (!e)			/* Create new entry */
 	{
@@ -548,7 +621,6 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
   ipfix_message_header_t *h;
   ip4_header_t *ip;
   udp_header_t *udp;
-  flowprobe_record_t flags = fm->context[which].flags;
   u32 my_cpu_number = vm->thread_index;
 
   /* Fill in header */
@@ -599,10 +671,8 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
   h->sequence_number = stream->sequence_number++;
   h->sequence_number = clib_host_to_net_u32 (h->sequence_number);
 
-  s->set_id_length = ipfix_set_id_length (fm->template_reports[flags],
-					  b0->current_length -
-					  (sizeof (*ip) + sizeof (*udp) +
-					   sizeof (*h)));
+  s->set_id_length = ipfix_set_id_length (
+    fm->template_reports[which], b0->current_length - (sizeof (*ip) + sizeof (*udp) + sizeof (*h)));
   h->version_length = version_length (b0->current_length -
 				      (sizeof (*ip) + sizeof (*udp)));
 
@@ -685,8 +755,8 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
   return b0;
 }
 
-static void
-flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+static bool
+flowprobe_export_entry (vlib_main_t *vm, flowprobe_entry_t *e)
 {
   u32 my_cpu_number = vm->thread_index;
   flowprobe_main_t *fm = &flowprobe_main;
@@ -705,7 +775,7 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
   b0 = flowprobe_get_buffer (vm, which);
   /* No available buffer, what to do... */
   if (b0 == 0)
-    return;
+    return false;
 
   if (flags & FLOW_RECORD_L3)
     {
@@ -738,8 +808,10 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
 
   fm->context[which].next_record_offset_per_worker[my_cpu_number] = offset;
   /* Time to flush the buffer? */
-  if (offset + fm->template_size[flags] > exp->path_mtu)
+  if (offset + fm->template_size[which] > exp->path_mtu)
     flowprobe_export_send (vm, b0, which);
+
+  return true;
 }
 
 uword
@@ -801,8 +873,7 @@ flowprobe_node_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  vnet_feature_next (&next1, b1);
 
 	  len0 = vlib_buffer_length_in_chain (vm, b0);
-	  ethernet_header_t *eh0 = vlib_buffer_get_current (b0);
-	  u16 ethertype0 = clib_net_to_host_u16 (eh0->type);
+	  u16 ethertype0 = flowprobe_inner_ethertype (b0, direction);
 
 	  if (PREDICT_TRUE ((b0->flags & VNET_BUFFER_F_FLOW_REPORT) == 0))
 	    add_to_flow_record_state (
@@ -812,8 +883,7 @@ flowprobe_node_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      direction, 0);
 
 	  len1 = vlib_buffer_length_in_chain (vm, b1);
-	  ethernet_header_t *eh1 = vlib_buffer_get_current (b1);
-	  u16 ethertype1 = clib_net_to_host_u16 (eh1->type);
+	  u16 ethertype1 = flowprobe_inner_ethertype (b1, direction);
 
 	  if (PREDICT_TRUE ((b1->flags & VNET_BUFFER_F_FLOW_REPORT) == 0))
 	    add_to_flow_record_state (
@@ -848,8 +918,7 @@ flowprobe_node_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  vnet_feature_next (&next0, b0);
 
 	  len0 = vlib_buffer_length_in_chain (vm, b0);
-	  ethernet_header_t *eh0 = vlib_buffer_get_current (b0);
-	  u16 ethertype0 = clib_net_to_host_u16 (eh0->type);
+	  u16 ethertype0 = flowprobe_inner_ethertype (b0, direction);
 
 	  if (PREDICT_TRUE ((b0->flags & VNET_BUFFER_F_FLOW_REPORT) == 0))
 	    {
@@ -925,18 +994,37 @@ flowprobe_output_l2_node_fn (vlib_main_t *vm, vlib_node_runtime_t *node,
 }
 
 static inline void
-flush_record (flowprobe_variant_t which)
+flush_record (vlib_main_t *vm, flowprobe_variant_t which)
 {
-  vlib_main_t *vm = vlib_get_main ();
   vlib_buffer_t *b = flowprobe_get_buffer (vm, which);
   if (b)
     flowprobe_export_send (vm, b, which);
 }
 
-void
+static u64
+flowprobe_flush_generation_next (flowprobe_variant_t which)
+{
+  flowprobe_main_t *fm = &flowprobe_main;
+
+  return clib_atomic_add_fetch (&fm->flush_generation[which], 1);
+}
+
+static void
+flowprobe_flush_complete (vlib_main_t *vm, flowprobe_variant_t which)
+{
+  flowprobe_main_t *fm = &flowprobe_main;
+  u64 generation = clib_atomic_load_acq_n (&fm->flush_generation[which]);
+
+  clib_atomic_store_rel_n (&fm->flush_completed_generation_per_worker[which][vm->thread_index],
+			   generation);
+}
+
+u64
 flowprobe_flush_callback_ip4 (void)
 {
+  vlib_main_t *vm = vlib_get_main ();
   vlib_main_t *worker_vm;
+  u64 generation = flowprobe_flush_generation_next (FLOW_VARIANT_IP4);
   u32 i;
 
   /* Flush for each worker thread */
@@ -949,13 +1037,16 @@ flowprobe_flush_callback_ip4 (void)
     }
 
   /* Flush for the main thread */
-  flush_record (FLOW_VARIANT_IP4);
+  flush_record (vm, FLOW_VARIANT_IP4);
+  return generation;
 }
 
-void
+u64
 flowprobe_flush_callback_ip6 (void)
 {
+  vlib_main_t *vm = vlib_get_main ();
   vlib_main_t *worker_vm;
+  u64 generation = flowprobe_flush_generation_next (FLOW_VARIANT_IP6);
   u32 i;
 
   /* Flush for each worker thread */
@@ -968,13 +1059,16 @@ flowprobe_flush_callback_ip6 (void)
     }
 
   /* Flush for the main thread */
-  flush_record (FLOW_VARIANT_IP6);
+  flush_record (vm, FLOW_VARIANT_IP6);
+  return generation;
 }
 
-void
+u64
 flowprobe_flush_callback_l2 (void)
 {
+  vlib_main_t *vm = vlib_get_main ();
   vlib_main_t *worker_vm;
+  u64 generation = flowprobe_flush_generation_next (FLOW_VARIANT_L2);
   u32 i;
 
   /* Flush for each worker thread */
@@ -987,9 +1081,10 @@ flowprobe_flush_callback_l2 (void)
     }
 
   /* Flush for the main thread */
-  flush_record (FLOW_VARIANT_L2);
-  flush_record (FLOW_VARIANT_L2_IP4);
-  flush_record (FLOW_VARIANT_L2_IP6);
+  flush_record (vm, FLOW_VARIANT_L2);
+  flush_record (vm, FLOW_VARIANT_L2_IP4);
+  flush_record (vm, FLOW_VARIANT_L2_IP6);
+  return generation;
 }
 
 void
@@ -1018,62 +1113,127 @@ flowprobe_walker_process (vlib_main_t * vm,
 {
   flowprobe_main_t *fm = &flowprobe_main;
   flowprobe_entry_t *e;
-  ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+  u32 cpu_index = os_get_thread_index ();
+
+  /*
+   * A flush owns the pools until it completes.  Nothing here drains the
+   * queue or advances the wheel, so this path has no new work to publish:
+   * keep the last hint and let the next walk update it.
+   */
+  if (clib_atomic_load_acq_n (&fm->flush_in_progress))
+    return 0;
 
   /*
    * $$$$ Remove this check from here and track FRM status and disable
    * this process if required.
    */
-  if (ip_address_is_zero (&exp->ipfix_collector) ||
-      ip_address_is_zero (&exp->src_address))
+  if (flowprobe_exporter_disabled ())
     {
       fm->disabled = true;
+      /*
+       * Nothing is drained while disabled, so clear the backlog hint here
+       * instead of at the end of the walk; leaving it set would make the
+       * timer process poll this node at the spin rate indefinitely.
+       */
+      clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index], 0);
       return 0;
     }
   fm->disabled = false;
 
-  u32 cpu_index = os_get_thread_index ();
-  u32 *to_be_removed = 0, *i;
+  u32 *i;
 
   /*
    * Tick the timer when required and process the vector of expired
    * timers
    */
   f64 start_time = vlib_time_now (vm);
-  u32 count = 0;
+  u32 consumed = 0;
+  u32 exported = 0;
 
   tw_timer_expire_timers_2t_1w_2048sl (fm->timers_per_worker[cpu_index],
 				       start_time);
 
   vec_foreach (i, fm->expired_passive_per_worker[cpu_index])
   {
-    u32 exported = 0;
     f64 now = vlib_time_now (vm);
-    if (now > start_time + 100e-6
-	|| exported > FLOW_MAXIMUM_EXPORT_ENTRIES - 1)
+    if (now > start_time + 100e-6 || exported >= FLOW_MAXIMUM_EXPORT_ENTRIES)
       break;
+
+    /* Consume the slot whether or not it still names a live entry: a
+     * timer that fired for an entry deleted meanwhile must not pin the
+     * prefix of the backlog forever. */
+    consumed++;
+
+    /*
+     * Passive expiry is off, so nothing in the table has a timer of its
+     * own: this index is left over from a passive lifetime that ended
+     * before the parameters changed.  The pool element may already belong
+     * to a different flow, and its age cannot be compared against a zero
+     * interval without expiring it at once, so drop the reference.
+     */
+    if (fm->passive_timer == 0)
+      continue;
 
     if (pool_is_free_index (fm->pool_per_worker[cpu_index], *i))
       {
-	clib_warning ("Element is %d is freed already\n", *i);
+	/* The entry was already removed, by a teardown or by an earlier
+	 * reference to it in this same queue: nothing left to do. */
 	continue;
       }
-    else
-      e = pool_elt_at_index (fm->pool_per_worker[cpu_index], *i);
+    e = pool_elt_at_index (fm->pool_per_worker[cpu_index], *i);
 
     /* Check last update timestamp. If it is longer than passive time nuke
      * entry. Otherwise restart timer with what's left
      * Premature passive timer by more than 10%
      */
-    if ((now - e->last_updated) < (u64) (fm->passive_timer * 0.9))
+    if (e->passive_timer_handle != ~0)
       {
-	u64 delta = fm->passive_timer - (now - e->last_updated);
-	e->passive_timer_handle = tw_timer_start_2t_1w_2048sl
-	  (fm->timers_per_worker[cpu_index], *i, 0, delta);
+	/*
+	 * A timer is still armed for this entry: the queued index is a stale
+	 * reference left by an expiry that was superseded (the flow was
+	 * reused, or its timer was restarted), so acting on it would cut the
+	 * live passive lifetime short.  Drop the reference and leave the
+	 * armed timer alone.
+	 */
+	continue;
+      }
+    if ((now - e->last_updated) < (f64) fm->passive_timer * 0.9)
+      {
+	u64 delta = (u64) (fm->passive_timer - (now - e->last_updated));
+	e->passive_timer_handle = tw_timer_start_2t_1w_2048sl (fm->timers_per_worker[cpu_index], *i,
+							       0, clib_max (delta, 1));
       }
     else			/* Nuke entry */
       {
-	vec_add1 (to_be_removed, *i);
+	/*
+	 * Delete the entry only once its pending counters are on their way:
+	 * export appends the record to the pending IPFIX buffer and reports
+	 * failure when no buffer is available, so a failed export keeps the
+	 * counters in the entry.  Retry on the next tick instead of dropping
+	 * the traffic.  A successful export resets the counters.  Every
+	 * attempt counts against the per-walk budget, successful or not.
+	 */
+	if (e->packetcount)
+	  {
+	    exported++;
+	    if (!flowprobe_export_entry (vm, e))
+	      {
+		e->passive_timer_handle =
+		  tw_timer_start_2t_1w_2048sl (fm->timers_per_worker[cpu_index], *i, 0, 1);
+		continue;
+	      }
+	  }
+	/*
+	 * Delete right away instead of deferring to the end of the walk: the
+	 * same index can be queued twice (an expiry left pending, then the
+	 * entry reused and its new timer expired), and releasing one pool
+	 * element twice corrupts the free list.  The pool and hash table are
+	 * separate from the index vector this loop walks, so deleting here
+	 * does not disturb the iteration; a later duplicate reference then
+	 * finds the element free and is skipped above.
+	 */
+	flowprobe_delete_by_index (cpu_index, *i);
+	continue;
       }
     /* If anything to report send it to the exporter */
     if (e->packetcount && now > e->last_exported + fm->active_timer)
@@ -1081,13 +1241,18 @@ flowprobe_walker_process (vlib_main_t * vm,
 	exported++;
 	flowprobe_export_entry (vm, e);
       }
-    count++;
   }
-  if (count)
-    vec_delete (fm->expired_passive_per_worker[cpu_index], count, 0);
-
-  vec_foreach (i, to_be_removed) flowprobe_delete_by_index (cpu_index, *i);
-  vec_free (to_be_removed);
+  if (consumed)
+    vec_delete (fm->expired_passive_per_worker[cpu_index], consumed, 0);
+  /*
+   * The timer process polls this worker whenever the published hint is set.
+   * Work remains when indices are still queued, or when the wheel itself is
+   * due: a partially drained wheel keeps the remainder in the current slot
+   * and does not advance its clock, so nothing may wait for the next tick.
+   */
+  bool backlog = vec_len (fm->expired_passive_per_worker[cpu_index]) > 0 ||
+		 fm->timers_per_worker[cpu_index]->next_run_time <= vlib_time_now (vm);
+  clib_atomic_store_rel_n (&fm->expired_passive_backlog_per_worker[cpu_index], backlog);
 
   return 0;
 }
@@ -1095,7 +1260,8 @@ flowprobe_walker_process (vlib_main_t * vm,
 static uword
 flowprobe_flush_ip4 (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 {
-  flush_record (FLOW_VARIANT_IP4);
+  flush_record (vm, FLOW_VARIANT_IP4);
+  flowprobe_flush_complete (vm, FLOW_VARIANT_IP4);
 
   return 0;
 }
@@ -1103,7 +1269,8 @@ flowprobe_flush_ip4 (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 static uword
 flowprobe_flush_ip6 (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 {
-  flush_record (FLOW_VARIANT_IP6);
+  flush_record (vm, FLOW_VARIANT_IP6);
+  flowprobe_flush_complete (vm, FLOW_VARIANT_IP6);
 
   return 0;
 }
@@ -1111,9 +1278,10 @@ flowprobe_flush_ip6 (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 static uword
 flowprobe_flush_l2 (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 {
-  flush_record (FLOW_VARIANT_L2);
-  flush_record (FLOW_VARIANT_L2_IP4);
-  flush_record (FLOW_VARIANT_L2_IP6);
+  flush_record (vm, FLOW_VARIANT_L2);
+  flush_record (vm, FLOW_VARIANT_L2_IP4);
+  flush_record (vm, FLOW_VARIANT_L2_IP6);
+  flowprobe_flush_complete (vm, FLOW_VARIANT_L2);
 
   return 0;
 }

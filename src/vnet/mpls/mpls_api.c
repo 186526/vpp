@@ -254,9 +254,8 @@ vl_api_mpls_tunnel_add_del_t_handler (vl_api_mpls_tunnel_add_del_t * mp)
 	vnet_mpls_tunnel_del (tunnel_sw_if_index);
     }
 
-  vec_free (rpaths);
-
 out:
+  vec_free (rpaths);
   REPLY_MACRO2(VL_API_MPLS_TUNNEL_ADD_DEL_REPLY,
   ({
     rmp->sw_if_index = ntohl(tunnel_sw_if_index);
@@ -447,12 +446,14 @@ send_mpls_route_details (vpe_api_main_t * am,
 {
   fib_route_path_t *rpaths, *rpath;
   vl_api_mpls_route_details_t *mp;
+  fib_entry_flag_t entry_flags;
   const fib_prefix_t *pfx;
   vl_api_fib_path_t *fp;
   int path_count;
 
   rpaths = fib_entry_encode (fib_entry_index);
   pfx = fib_entry_get_prefix (fib_entry_index);
+  entry_flags = fib_entry_get_flags (fib_entry_index);
 
   path_count = vec_len (rpaths);
   mp = vl_msg_api_alloc (sizeof (*mp) + path_count * sizeof (*fp));
@@ -468,6 +469,7 @@ send_mpls_route_details (vpe_api_main_t * am,
   mp->mr_route.mr_eos = pfx->fp_eos;
   mp->mr_route.mr_eos_proto = pfx->fp_payload_proto;
   mp->mr_route.mr_label = htonl (pfx->fp_label);
+  mp->mr_route.mr_is_multicast = !!(entry_flags & FIB_ENTRY_FLAG_MULTICAST);
 
   mp->mr_route.mr_n_paths = path_count;
   fp = mp->mr_route.mr_paths;

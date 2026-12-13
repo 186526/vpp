@@ -52,7 +52,9 @@ typedef struct openssl_event_
   u32 ctx_index;
   int session_index;
   ssl_evt_status_type_t status;
-  transport_send_params_t *tran_sp;
+  /* Byte budget of the write this event resumes, kept by value: the send
+   * params of the tx call that armed the event are reused by later calls */
+  u32 wr_max_burst;
   openssl_tls_callback_arg_t cb_args;
 
 #define thread_idx cb_args.thread_index
@@ -382,6 +384,11 @@ tls_async_openssl_callback (SSL * s, void *cb_arg)
  * already been set in the initial call, and are meaningless here.
  * Therefore setting buf=null,num=0, to emphasize the point.
  * On successful write, TLS context total_async_write bytes are updated.
+ * A resumed job that did not write anything returns a non-positive value:
+ * a negative one when the write needs transport progress (WANT_WRITE,
+ * WANT_READ) or fails, zero when the peer sent close_notify or the job
+ * made no progress. Neither the tx fifo nor total_async_write is touched
+ * in that case, and the caller classifies the result with SSL_get_error().
  */
 static int
 openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
@@ -391,6 +398,9 @@ openssl_async_write_from_fifo_into_ssl (svm_fifo_t *f, SSL *ssl,
 
   wrote = SSL_write (ssl, NULL, 0);
   ossl_check_err_is_fatal (ssl, wrote);
+
+  if (PREDICT_FALSE (wrote <= 0))
+    return wrote;
 
   oc->async_ctx.total_async_write -= wrote;
   TLS_DBG (1, "CTX: %p Wrote: %d Remaining: %d", oc, wrote,
@@ -474,11 +484,12 @@ vpp_tls_async_init_event (tls_ctx_t *ctx, openssl_resume_handler *handler,
       if (wr_size > 0)
 	{
 	  transport_connection_deschedule (&ctx->connection);
-	  sp->flags |= TRANSPORT_SND_F_DESCHED;
+	  if (sp)
+	    sp->flags |= TRANSPORT_SND_F_DESCHED;
 	  oc->async_ctx.total_async_write = wr_size;
 	}
     }
-  event->tran_sp = sp;
+  event->wr_max_burst = wr_size;
   return 1;
 }
 
@@ -970,17 +981,11 @@ tls_async_write_event_handler (void *async_evt, void *unused)
   int wrote = 0, wrote_sum = 0, err;
   u32 space, enq_buf;
   svm_fifo_t *app_tx_fifo, *tls_tx_fifo;
-  transport_send_params_t *sp = event->tran_sp;
+  /* Read before re-arming an event: arming may grow the event pool */
+  u32 max_burst = event->wr_max_burst;
 
   app_session = session_get_from_handle (ctx->app_session_handle);
   tls_session = session_get_from_handle (ctx->tls_session_handle);
-  if (app_session->flags & SESSION_F_APP_CLOSED)
-    {
-      TLS_DBG (2, "Session State: App Closed");
-      SSL_shutdown (oc->ssl);
-      return 0;
-    }
-
   app_tx_fifo = app_session->tx_fifo;
 
   /* Check if already data write is completed or not */
@@ -988,20 +993,38 @@ tls_async_write_event_handler (void *async_evt, void *unused)
     return 0;
 
   wrote = openssl_async_write_from_fifo_into_ssl (app_tx_fifo, ssl, oc);
-  if (PREDICT_FALSE (!wrote))
-    {
-      if (SSL_want_async (ssl))
-	{
-	  TLS_DBG (1, "Want async write");
-	  return 0;
-	}
-    }
   err = SSL_get_error (ssl, wrote);
-  if (err == SSL_ERROR_WANT_WRITE)
+  if (err == SSL_ERROR_WANT_ASYNC && event->status != SSL_ASYNC_REENTER)
     {
-      vpp_tls_async_init_event (ctx, tls_async_write_event_handler,
-				tls_session, SSL_ASYNC_EVT_WR, sp,
-				sp->max_burst_size);
+      /*
+       * The job paused again in the engine. Arm an event for it as the read
+       * and handshake handlers do, without dequeuing anything from the app tx
+       * fifo. Arming installs the new event as the SSL async callback
+       * argument, and this event is retired by handle_async_cb_events() when
+       * this call returns, so one event waits on one completion.
+       *
+       * An engine that pauses from inside SSL_write() completes that pause
+       * before this handler resumes: tls_async_openssl_callback() found this
+       * event READY and recorded SSL_ASYNC_REENTER instead of queueing, and
+       * no second completion follows. Arming there would leave an event
+       * INFLIGHT that nothing completes, which vpp_openssl_is_inflight() would
+       * hold against transport close, so that case keeps the error path below.
+       */
+      vpp_tls_async_init_event (ctx, tls_async_write_event_handler, tls_session, SSL_ASYNC_EVT_WR,
+				NULL, max_burst);
+      return 0;
+    }
+
+  if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
+    {
+      /*
+       * The resumed job made no progress: it needs tx space for WANT_WRITE
+       * or rx data for WANT_READ. Re-arm the event so that the same paused
+       * job is resumed, as the handshake handler does, without dequeuing
+       * anything from the app tx fifo.
+       */
+      vpp_tls_async_init_event (ctx, tls_async_write_event_handler, tls_session, SSL_ASYNC_EVT_WR,
+				NULL, max_burst);
       return 0;
     }
 
@@ -1032,7 +1055,7 @@ tls_async_write_event_handler (void *async_evt, void *unused)
       u32 deq_max = svm_fifo_max_dequeue_cons (app_tx_fifo);
 
       deq_max = clib_min (deq_max, space);
-      deq_max = clib_min (deq_max, sp->max_burst_size);
+      deq_max = clib_min (deq_max, max_burst);
       if (!deq_max)
 	goto check_tls_fifo;
 
@@ -1065,8 +1088,8 @@ check_tls_fifo:
   /* we got here, async write is done */
   oc->async_ctx.total_async_write = 0;
 
-  if (PREDICT_FALSE (ctx->flags & TLS_CONN_F_APP_CLOSED &&
-		     BIO_ctrl_pending (oc->rbio) <= 0))
+  if (PREDICT_FALSE ((ctx->flags & TLS_CONN_F_APP_CLOSED) &&
+		     !svm_fifo_max_dequeue_cons (app_tx_fifo) && BIO_ctrl_pending (oc->rbio) <= 0))
     openssl_confirm_app_close (ctx);
 
   /* Deschedule and wait for deq notification if fifo is almost full */
@@ -1075,7 +1098,6 @@ check_tls_fifo:
     {
       svm_fifo_add_want_deq_ntf (tls_tx_fifo, SVM_FIFO_WANT_DEQ_NOTIF);
       transport_connection_deschedule (&ctx->connection);
-      sp->flags |= TRANSPORT_SND_F_DESCHED;
     }
   else
     {

@@ -20,6 +20,14 @@
 #define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA 16384
 #define VLIB_BUFFER_DEFAULT_BUFFERS_PER_NUMA_UNPRIV 8192
 
+/* A transport may reserve TRANSPORT_MAX_HDRS_LEN (140) bytes of the data area
+ * for protocol headers before it peeks payload into the buffer. A data area of
+ * that size or smaller leaves no payload room, and the unsigned subtraction
+ * that sizes the peek wraps. The budget is defined in
+ * <vnet/session/transport_types.h>, which vlib does not include; keep the two
+ * values in sync. */
+#define VLIB_BUFFER_MIN_DATA_SIZE 141 /* +1 over the header budget */
+
 #ifdef CLIB_HAVE_VEC128
 /* Assumptions by vlib_buffer_free_inline: */
 STATIC_ASSERT_FITS_IN (vlib_buffer_t, flags, 16);
@@ -30,19 +38,25 @@ STATIC_ASSERT_FITS_IN (vlib_buffer_t, buffer_pool_index, 16);
 u16 __vlib_buffer_external_hdr_size = 0;
 
 uword
-vlib_buffer_length_in_chain_slow_path (vlib_main_t * vm,
-				       vlib_buffer_t * b_first)
+vlib_buffer_length_in_chain_slow_path (vlib_main_t *vm, vlib_buffer_t *b_first,
+				       vlib_buffer_t **b_last, u16 *countp)
 {
   vlib_buffer_t *b = b_first;
   uword l_first = b_first->current_length;
   uword l = 0;
+  u16 count = 1;
   while (b->flags & VLIB_BUFFER_NEXT_PRESENT)
     {
       b = vlib_get_buffer (vm, b->next_buffer);
       l += b->current_length;
+      count++;
     }
   b_first->total_length_not_including_first_buffer = l;
   b_first->flags |= VLIB_BUFFER_TOTAL_LENGTH_VALID;
+  if (b_last)
+    *b_last = b;
+  if (countp)
+    *countp = count;
   return l + l_first;
 }
 
@@ -348,18 +362,26 @@ vlib_packet_template_get_packet (vlib_main_t * vm,
   return b->data;
 }
 
-/* Append given data to end of buffer, possibly allocating new buffers. */
+/* Append given data to end of buffer, possibly allocating new buffers.
+   When the caller passes ~0 as the buffer index, the freshly allocated head is
+   published to *buffer_index as soon as its allocation succeeds, so a failure
+   return leaves the caller with a handle to free. An existing chain passed in
+   by the caller is never freed here. */
 int
 vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
 		      u32 n_data_bytes)
 {
-  u32 n_buffer_bytes, n_left, n_left_this_buffer, bi;
+  u32 n_buffer_bytes, n_left, bi;
   vlib_buffer_t *b;
   void *d;
 
   bi = *buffer_index;
-  if (bi == ~0 && 1 != vlib_buffer_alloc (vm, &bi, 1))
-    goto out_of_buffers;
+  if (bi == ~0)
+    {
+      if (1 != vlib_buffer_alloc (vm, &bi, 1))
+	goto out_of_buffers;
+      *buffer_index = bi;
+    }
 
   d = data;
   n_left = n_data_bytes;
@@ -374,12 +396,30 @@ vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
 
   while (1)
     {
+      i64 n_left_this_buffer;
       u32 n;
 
-      ASSERT (n_buffer_bytes >= b->current_length);
-      n_left_this_buffer =
-	n_buffer_bytes - (b->current_data + b->current_length);
-      n = clib_min (n_left_this_buffer, n_left);
+      /* current_data is signed and may point into pre_data, so the room left
+	 in this buffer is only correct when computed in a signed type wide
+	 enough for any configured data size. Zero means exactly full, which
+	 simply gets a new chain link; negative means the buffer already
+	 overruns its data area. The pair must describe a window inside
+	 [-VLIB_BUFFER_PRE_DATA_SIZE, n_buffer_bytes): a current_data below the
+	 start of pre_data subtracts into a positive, seemingly roomy value while
+	 the copy destination lands before this buffer, which the bound on
+	 vlib_buffer_get_current only catches in a debug build. */
+      n_left_this_buffer = (i64) n_buffer_bytes - b->current_data - b->current_length;
+      if (PREDICT_FALSE ((signed) b->current_data < (signed) -VLIB_BUFFER_PRE_DATA_SIZE) ||
+	  PREDICT_FALSE (n_left_this_buffer < 0))
+	{
+	  clib_warning ("buffer 0x%x data extent is outside the buffer: "
+			"current data %d, length %d, data size %u",
+			vlib_get_buffer_index (vm, b), b->current_data, b->current_length,
+			n_buffer_bytes);
+	  return 1;
+	}
+
+      n = (u32) clib_min ((i64) n_left, n_left_this_buffer);
       clib_memcpy_fast (vlib_buffer_get_current (b) + b->current_length, d,
 			n);
       b->current_length += n;
@@ -396,7 +436,6 @@ vlib_buffer_add_data (vlib_main_t * vm, u32 * buffer_index, void *data,
       b = vlib_get_buffer (vm, b->next_buffer);
     }
 
-  *buffer_index = bi;
   return 0;
 
 out_of_buffers:
@@ -411,22 +450,29 @@ vlib_buffer_chain_append_data_with_alloc (vlib_main_t * vm,
 					  u16 data_len)
 {
   vlib_buffer_t *l = *last;
-  u32 n_buffer_bytes = vlib_buffer_get_default_data_size (vm);
   u16 copied = 0;
-  ASSERT (n_buffer_bytes >= l->current_length + l->current_data);
   while (data_len)
     {
-      u16 max = n_buffer_bytes - l->current_length - l->current_data;
-      if (max == 0)
+      i64 room_left;
+      u16 len;
+
+      if (PREDICT_FALSE (!vlib_buffer_chain_extent_ok (vm, l)))
+	{
+	  vlib_buffer_chain_report_bad_extent (vm, l);
+	  return copied;
+	}
+
+      room_left = vlib_buffer_chain_room_left (vm, l);
+      if (room_left == 0)
 	{
 	  if (1 != vlib_buffer_alloc_from_pool (vm, &l->next_buffer, 1,
 						first->buffer_pool_index))
 	    return copied;
 	  *last = l = vlib_buffer_chain_buffer (vm, l, l->next_buffer);
-	  max = n_buffer_bytes - l->current_length - l->current_data;
+	  continue;
 	}
 
-      u16 len = (data_len > max) ? max : data_len;
+      len = (data_len > room_left) ? (u16) room_left : data_len;
       clib_memcpy_fast (vlib_buffer_get_current (l) + l->current_length,
 			data + copied, len);
       vlib_buffer_chain_increase_length (first, l, len);
@@ -449,6 +495,19 @@ vlib_buffer_alloc_size (uword ext_hdr_size, uword data_size)
   return alloc_size;
 }
 
+static_always_inline void
+vlib_buffer_pool_add_buffer (vlib_main_t *vm, vlib_buffer_main_t *bm, vlib_buffer_pool_t *bp, u8 *p)
+{
+  vlib_buffer_t *b = (vlib_buffer_t *) (p + bm->ext_hdr_size);
+  u32 bi;
+
+  b->template = bp->buffer_template;
+  bi = vlib_get_buffer_index (vm, b);
+  ASSERT (bi != 0);
+  bp->buffers[bp->n_avail++] = bi;
+  vlib_get_buffer (vm, bi);
+}
+
 u8
 vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
 			 char *fmt, ...)
@@ -459,6 +518,8 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
   uword start = pointer_to_uword (m->base);
   uword size = (uword) m->n_pages << m->log2_page_size;
   uword page_mask = ~pow2_mask (m->log2_page_size);
+  uword page_size = (uword) 1 << m->log2_page_size;
+  u8 *page_start, *page, *end;
   u8 *p;
   u32 alloc_size;
   va_list va;
@@ -498,6 +559,7 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
   bp->index = bp - bm->buffer_pools;
   bp->buffer_template.buffer_pool_index = bp->index;
   bp->buffer_template.ref_count = 1;
+  bp->buffer_template.next_buffer = 0xDEADBEAF; /* force failure on non-initialized field */
   bp->physmem_map_index = physmem_map_index;
   bp->data_size = data_size;
   bp->numa_node = m->numa_node;
@@ -520,33 +582,61 @@ vlib_buffer_pool_create (vlib_main_t *vm, u32 data_size, u32 physmem_map_index,
 
   clib_spinlock_init (&bp->lock);
 
-  p = m->base;
-
-  /* start with naturally aligned address */
-  p += alloc_size - (uword) p % alloc_size;
-
-  /*
-   * Waste 1 buffer (maximum) so that 0 is never a valid buffer index.
-   * Allows various places to ASSERT (bi != 0). Much easier
-   * than debugging downstream crashes in successor nodes.
-   */
-  if (p == m->base)
-    p += alloc_size;
-
-  for (; p < (u8 *) m->base + size - alloc_size; p += alloc_size)
+  if (bm->layout == VLIB_BUFFER_LAYOUT_NATURAL)
     {
-      vlib_buffer_t *b;
-      u32 bi;
+      /*
+       * Keep a single stride across the whole memory map.  Aligning the first
+       * buffer to alloc_size makes every subsequent buffer naturally aligned,
+       * as required by some platforms.  Buffers crossing a page boundary must
+       * be skipped, which can waste a significant part of small pages.
+       */
+      p = m->base;
 
-      /* skip if buffer spans across page boundary */
-      if (((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
-	continue;
+      /* start with naturally aligned address */
+      p += alloc_size - (uword) p % alloc_size;
 
-      b = (vlib_buffer_t *) (p + bm->ext_hdr_size);
-      b->template = bp->buffer_template;
-      bi = vlib_get_buffer_index (vm, b);
-      bp->buffers[bp->n_avail++] = bi;
-      vlib_get_buffer (vm, bi);
+      /*
+       * Waste 1 buffer (maximum) so that 0 is never a valid buffer index.
+       * Allows various places to ASSERT (bi != 0). Much easier
+       * than debugging downstream crashes in successor nodes.
+       */
+      if (p == m->base)
+	p += alloc_size;
+
+      for (; p < (u8 *) m->base + size - alloc_size; p += alloc_size)
+	{
+	  /* skip if buffer spans across page boundary */
+	  if (((uword) p & page_mask) != ((uword) (p + alloc_size) & page_mask))
+	    continue;
+
+	  vlib_buffer_pool_add_buffer (vm, bm, bp, p);
+	}
+    }
+  else
+    {
+      /*
+       * Restart the stride at every page boundary.  This guarantees that
+       * buffers do not span pages and packs each small page independently,
+       * but buffers do not retain natural alloc_size alignment across the
+       * whole memory map.
+       */
+      /*
+       * Waste 1 buffer (maximum) so that 0 is never a valid buffer index.
+       * Allows various places to ASSERT (bi != 0). Much easier
+       * than debugging downstream crashes in successor nodes.
+       */
+      page_start = m->base + alloc_size;
+
+      end = (u8 *) m->base + size;
+      for (page = m->base; page < end; page += page_size)
+	{
+	  u8 *page_end = page + page_size;
+
+	  for (p = page_start; p + alloc_size <= page_end; p += alloc_size)
+	    vlib_buffer_pool_add_buffer (vm, bm, bp, p);
+
+	  page_start = page_end;
+	}
     }
 
   bp->n_buffers = bp->n_avail;
@@ -631,6 +721,7 @@ VLIB_CLI_COMMAND (show_buffers_command, static) = {
   .path = "show buffers",
   .short_help = "show buffers [detail] - show packet buffer allocation",
   .function = show_buffers,
+  .is_mp_safe = 1,
 };
 
 clib_error_t *
@@ -753,6 +844,8 @@ vlib_buffer_main_alloc (vlib_main_t * vm)
     clib_mem_alloc_aligned (sizeof (bm[0]), CLIB_CACHE_LINE_BYTES);
   clib_memset (vm->buffer_main, 0, sizeof (bm[0]));
   bm->default_data_size = VLIB_BUFFER_DEFAULT_DATA_SIZE;
+  bm->layout =
+    VLIB_BUFFER_NATURAL_ALIGN_DEFAULT ? VLIB_BUFFER_LAYOUT_NATURAL : VLIB_BUFFER_LAYOUT_PACKED;
 }
 
 static u32
@@ -957,9 +1050,21 @@ vlib_buffers_configure (vlib_main_t * vm, unformat_input_t * input)
       else if (unformat (input, "page-size %U", unformat_log2_page_size,
 			 &bm->log2_page_size))
 	;
-      else if (unformat (input, "default data-size %u",
-			 &bm->default_data_size))
-	;
+      else if (unformat (input, "default data-size %u", &bm->default_data_size))
+	{
+	  if (bm->default_data_size < VLIB_BUFFER_MIN_DATA_SIZE)
+	    return clib_error_return (0,
+				      "default data-size %u is below the %d "
+				      "byte minimum: a transport reserves "
+				      "TRANSPORT_MAX_HDRS_LEN of the data area "
+				      "for headers (see vnet/session/"
+				      "transport_types.h)",
+				      bm->default_data_size, VLIB_BUFFER_MIN_DATA_SIZE);
+	}
+      else if (unformat (input, "layout natural"))
+	bm->layout = VLIB_BUFFER_LAYOUT_NATURAL;
+      else if (unformat (input, "layout packed"))
+	bm->layout = VLIB_BUFFER_LAYOUT_PACKED;
       else if (unformat (input, "numa %u %U", &numa_node,
 			 unformat_vlib_cli_sub_input, &sub_input))
 	{

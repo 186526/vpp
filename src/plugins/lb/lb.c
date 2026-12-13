@@ -177,9 +177,8 @@ u8 *format_lb_vip (u8 * s, va_list * args)
 u8 *format_lb_as (u8 * s, va_list * args)
 {
   lb_as_t *as = va_arg (*args, lb_as_t *);
-  return format(s, "%U %s", format_ip46_address,
-                &as->address, IP46_TYPE_ANY,
-                (as->flags & LB_AS_FLAGS_USED)?"used":"removed");
+  return format (s, "%U weight:%u %s", format_ip46_address, &as->address, IP46_TYPE_ANY, as->weight,
+		 (as->flags & LB_AS_FLAGS_USED) ? "used" : "removed");
 }
 
 u8 *format_lb_vip_detailed (u8 * s, va_list * args)
@@ -250,13 +249,10 @@ u8 *format_lb_vip_detailed (u8 * s, va_list * args)
   u32 *as_index;
   pool_foreach (as_index, vip->as_indexes) {
       as = &lbm->ass[*as_index];
-      s = format(s, "%U    %U %u buckets   %Lu flows  dpo:%u %s\n",
-                   format_white_space, indent,
-                   format_ip46_address, &as->address, IP46_TYPE_ANY,
-                   count[as - lbm->ass],
-                   vlib_refcount_get(&lbm->as_refcount, as - lbm->ass),
-                   as->dpo.dpoi_index,
-                   (as->flags & LB_AS_FLAGS_USED)?"used":" removed");
+      s = format (s, "%U    %U weight:%u buckets:%u flows:%Lu dpo:%u %s\n", format_white_space,
+		  indent, format_ip46_address, &as->address, IP46_TYPE_ANY, as->weight,
+		  count[as - lbm->ass], vlib_refcount_get (&lbm->as_refcount, as - lbm->ass),
+		  as->dpo.dpoi_index, (as->flags & LB_AS_FLAGS_USED) ? "used" : " removed");
   }
 
   vec_free(count);
@@ -265,86 +261,102 @@ u8 *format_lb_vip_detailed (u8 * s, va_list * args)
 
 typedef struct {
   u32 as_index;
+  u32 replica; /* 0..weight-1 — distinguishes copies of the same AS */
   u32 last;
   u32 skip;
 } lb_pseudorand_t;
 
 static int lb_pseudorand_compare(void *a, void *b)
 {
-  lb_as_t *asa, *asb;
+  lb_pseudorand_t *pra = (lb_pseudorand_t *) a;
+  lb_pseudorand_t *prb = (lb_pseudorand_t *) b;
   lb_main_t *lbm = &lb_main;
-  asa = &lbm->ass[((lb_pseudorand_t *)a)->as_index];
-  asb = &lbm->ass[((lb_pseudorand_t *)b)->as_index];
+  lb_as_t *asa = &lbm->ass[pra->as_index];
+  lb_as_t *asb = &lbm->ass[prb->as_index];
+
+  /* Sorting by (replica, address) accomplishes two goals:
+   * 1) interleave all ASes at the same replica index so that the remainder buckets
+   *    (M mod total_weight) are spread evenly across ASes
+   * 2) guarantee a stable mapping across Maglev instances that have added the same
+   *    backend+weights, but in a different order. */
+  if (pra->replica != prb->replica)
+  return (int) pra->replica - (int) prb->replica;
   return memcmp(&asa->address, &asb->address, sizeof(asb->address));
 }
 
-static void lb_vip_garbage_collection(lb_vip_t *vip)
+static void
+lb_vip_garbage_collection (lb_vip_t *vip)
 {
   lb_main_t *lbm = &lb_main;
   lb_snat4_key_t m_key4;
   clib_bihash_kv_8_8_t kv4, value4;
   lb_snat6_key_t m_key6;
   clib_bihash_kv_24_8_t kv6, value6;
-  lb_snat_mapping_t *m = 0;
   CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
 
-  u32 now = (u32) vlib_time_now(vlib_get_main());
-  if (!clib_u32_loop_gt(now, vip->last_garbage_collection + LB_GARBAGE_RUN))
+  u32 now = (u32) vlib_time_now (vlib_get_main ());
+  if (!clib_u32_loop_gt (now, vip->last_garbage_collection + LB_GARBAGE_RUN))
     return;
 
   vip->last_garbage_collection = now;
   lb_as_t *as;
   u32 *as_index;
-  pool_foreach (as_index, vip->as_indexes) {
+  pool_foreach (as_index, vip->as_indexes)
+    {
       as = &lbm->ass[*as_index];
-      if (!(as->flags & LB_AS_FLAGS_USED) && //Not used
-          clib_u32_loop_gt(now, as->last_used + LB_CONCURRENCY_TIMEOUT) &&
-          (vlib_refcount_get(&lbm->as_refcount, as - lbm->ass) == 0))
-        { //Not referenced
+      if (!(as->flags & LB_AS_FLAGS_USED) && // Not used
+	  clib_u32_loop_gt (now, as->last_used + LB_CONCURRENCY_TIMEOUT) &&
+	  (vlib_refcount_get (&lbm->as_refcount, as - lbm->ass) == 0))
+	{ // Not referenced
 
-          if (lb_vip_is_nat4_port(vip)) {
-              m_key4.addr = as->address.ip4;
-              m_key4.port = vip->encap_args.target_port;
-              m_key4.protocol = 0;
-              m_key4.fib_index = 0;
+	  if (lb_vip_is_nat4_port (vip))
+	    {
+	      lb_snat_mapping_t *m = 0;
+	      m_key4.addr = as->address.ip4;
+	      m_key4.port = vip->encap_args.target_port;
+	      m_key4.protocol = 0;
+	      m_key4.fib_index = 0;
 
-              kv4.key = m_key4.as_u64;
-              if(!clib_bihash_search_8_8(&lbm->mapping_by_as4, &kv4, &value4))
-                m = pool_elt_at_index (lbm->snat_mappings, value4.value);
-              ASSERT (m);
+	      kv4.key = m_key4.as_u64;
+	      if (!clib_bihash_search_8_8 (&lbm->mapping_by_as4, &kv4, &value4))
+		m = pool_elt_at_index (lbm->snat_mappings, value4.value);
+	      if (m)
+		{
+		  kv4.value = m - lbm->snat_mappings;
+		  clib_bihash_add_del_8_8 (&lbm->mapping_by_as4, &kv4, 0);
+		  pool_put (lbm->snat_mappings, m);
+		}
+	    }
+	  else if (lb_vip_is_nat6_port (vip))
+	    {
+	      lb_snat_mapping_t *m = 0;
+	      m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
+	      m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
+	      m_key6.port = vip->encap_args.target_port;
+	      m_key6.protocol = 0;
+	      m_key6.fib_index = 0;
 
-              kv4.value = m - lbm->snat_mappings;
-              clib_bihash_add_del_8_8(&lbm->mapping_by_as4, &kv4, 0);
-              pool_put (lbm->snat_mappings, m);
-          } else if (lb_vip_is_nat6_port(vip)) {
-              m_key6.addr.as_u64[0] = as->address.ip6.as_u64[0];
-              m_key6.addr.as_u64[1] = as->address.ip6.as_u64[1];
-              m_key6.port = vip->encap_args.target_port;
-              m_key6.protocol = 0;
-              m_key6.fib_index = 0;
+	      kv6.key[0] = m_key6.as_u64[0];
+	      kv6.key[1] = m_key6.as_u64[1];
+	      kv6.key[2] = m_key6.as_u64[2];
 
-              kv6.key[0] = m_key6.as_u64[0];
-              kv6.key[1] = m_key6.as_u64[1];
-              kv6.key[2] = m_key6.as_u64[2];
+	      if (!clib_bihash_search_24_8 (&lbm->mapping_by_as6, &kv6, &value6))
+		m = pool_elt_at_index (lbm->snat_mappings, value6.value);
+	      if (m)
+		{
+		  kv6.value = m - lbm->snat_mappings;
+		  clib_bihash_add_del_24_8 (&lbm->mapping_by_as6, &kv6, 0);
+		  pool_put (lbm->snat_mappings, m);
+		}
+	    }
+	  fib_entry_child_remove (as->next_hop_fib_entry_index, as->next_hop_child_index);
+	  fib_table_entry_delete_index (as->next_hop_fib_entry_index, FIB_SOURCE_RR);
+	  as->next_hop_fib_entry_index = FIB_NODE_INDEX_INVALID;
 
-              if (!clib_bihash_search_24_8 (&lbm->mapping_by_as6, &kv6, &value6))
-                m = pool_elt_at_index (lbm->snat_mappings, value6.value);
-              ASSERT (m);
-
-              kv6.value = m - lbm->snat_mappings;
-              clib_bihash_add_del_24_8(&lbm->mapping_by_as6, &kv6, 0);
-              pool_put (lbm->snat_mappings, m);
-          }
-          fib_entry_child_remove(as->next_hop_fib_entry_index,
-                                as->next_hop_child_index);
-          fib_table_entry_delete_index(as->next_hop_fib_entry_index,
-                                       FIB_SOURCE_RR);
-          as->next_hop_fib_entry_index = FIB_NODE_INDEX_INVALID;
-
-          pool_put(vip->as_indexes, as_index);
-          pool_put(lbm->ass, as);
-        }
-  }
+	  pool_put (vip->as_indexes, as_index);
+	  pool_put (lbm->ass, as);
+	}
+    }
 }
 
 void lb_garbage_collection()
@@ -365,6 +377,7 @@ void lb_garbage_collection()
   vec_foreach(i, to_be_removed_vips) {
       vip = &lbm->vips[*i];
       pool_free (vip->as_indexes);
+      vec_free (vip->new_flow_table);
       pool_put (lbm->vips, vip);
   }
 
@@ -383,39 +396,39 @@ static void lb_vip_update_new_flow_table(lb_vip_t *vip)
 
   CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock); // We must have the lock
 
-  //Check if some AS is configured or not
+  // Check if some AS is configured with a non-zero weight
   i = 0;
   pool_foreach (as_index, vip->as_indexes) {
       as = &lbm->ass[*as_index];
-      if (as->flags & LB_AS_FLAGS_USED) { //Not used anymore
-        i = 1;
-        goto out; //Not sure 'break' works in this macro-loop
+      if ((as->flags & LB_AS_FLAGS_USED) && as->weight > 0)
+      {
+	i = 1;
+	goto out; // Not sure 'break' works in this macro-loop
       }
   }
 
 out:
   if (i == 0) {
-    //Only the default. i.e. no AS
-    vec_validate(new_flow_table, vip->new_flow_table_mask);
-    for (i=0; i<vec_len(new_flow_table); i++)
+      // Only the default. i.e. no AS (or all weights are 0)
+      vec_validate (new_flow_table, vip->new_flow_table_mask);
+      for (i = 0; i < vec_len (new_flow_table); i++)
       new_flow_table[i].as_index = 0;
 
     goto finished;
   }
 
-  //First, let's sort the ASs
-  vec_validate (sort_arr, pool_elts (vip->as_indexes) - 1);
-
-  i = 0;
+  /* Build sort_arr expanded by weight: each AS appears weight times,
+   * once per replica index. This gives proportional bucket allocation. */
   pool_foreach (as_index, vip->as_indexes) {
       as = &lbm->ass[*as_index];
-      if (!(as->flags & LB_AS_FLAGS_USED)) //Not used anymore
-        continue;
-
-      sort_arr[i].as_index = as - lbm->ass;
-      i++;
+      if (!(as->flags & LB_AS_FLAGS_USED) || as->weight == 0)
+      continue;
+      for (u32 r = 0; r < as->weight; r++)
+      {
+	lb_pseudorand_t e = { .as_index = as - lbm->ass, .replica = r };
+	vec_add1 (sort_arr, e);
+      }
   }
-  vec_set_len (sort_arr, i);
 
   vec_sort_with_function(sort_arr, lb_pseudorand_compare);
 
@@ -423,8 +436,9 @@ out:
   vec_foreach(pr, sort_arr) {
     lb_as_t *as = &lbm->ass[pr->as_index];
 
-    u64 seed = clib_xxhash(as->address.as_u64[0] ^
-                           as->address.as_u64[1]);
+    /* Mix replica into the seed so each copy of the same AS gets an
+     * independent permutation. skip must be odd (prime with 2^n). */
+    u64 seed = clib_xxhash (as->address.as_u64[0] ^ as->address.as_u64[1] ^ (u64) pr->replica);
     /* We have 2^n buckets.
      * skip must be prime with 2^n.
      * So skip must be odd.
@@ -471,7 +485,7 @@ int lb_conf(ip4_address_t *ip4_address, ip6_address_t *ip6_address,
 {
   lb_main_t *lbm = &lb_main;
 
-  if (!is_pow2(per_cpu_sticky_buckets))
+  if (0 == per_cpu_sticky_buckets || !is_pow2 (per_cpu_sticky_buckets))
     return VNET_API_ERROR_INVALID_MEMORY_SIZE;
 
   lb_get_writer_lock(); //Not exactly necessary but just a reminder that it exists for my future self
@@ -575,7 +589,8 @@ static int lb_as_find_index_vip(lb_vip_t *vip, ip46_address_t *address, u32 *as_
   return -1;
 }
 
-int lb_vip_add_ass(u32 vip_index, ip46_address_t *addresses, u32 n)
+int
+lb_vip_add_ass (u32 vip_index, ip46_address_t *addresses, u32 n, u8 weight, u8 flush)
 {
   lb_main_t *lbm = &lb_main;
   lb_get_writer_lock();
@@ -630,6 +645,11 @@ next:
   //Update reused ASs
   vec_foreach(ip, to_be_updated) {
     lbm->ass[*ip].flags = LB_AS_FLAGS_USED;
+    lbm->ass[*ip].weight = weight;
+    /* Evict any sticky entries left over from the previous incarnation
+     * of this pool slot, so the re-added AS starts with a clean slate. */
+    if (flush)
+    lb_flush_vip_as (vip_index, *ip);
   }
   vec_free(to_be_updated);
 
@@ -640,6 +660,7 @@ next:
     pool_get(lbm->ass, as);
     as->address = addresses[*ip];
     as->flags = LB_AS_FLAGS_USED;
+    as->weight = weight;
     as->vip_index = vip_index;
     pool_get(vip->as_indexes, as_index);
     *as_index = as - lbm->ass;
@@ -820,9 +841,6 @@ next:
   continue;
   }
 
-  //Garbage collection maybe
-  lb_vip_garbage_collection(vip);
-
   if (indexes != NULL) {
     vec_foreach(ip, indexes) {
       lbm->ass[*ip].flags &= ~LB_AS_FLAGS_USED;
@@ -839,6 +857,10 @@ next:
     lb_vip_update_new_flow_table(vip);
   }
 
+  /* Garbage collection maybe. Runs after the removals above so that the
+   * concurrency guard sees the last_used stamped on this call's ASs. */
+  lb_vip_garbage_collection (vip);
+
   vec_free(indexes);
   return 0;
 }
@@ -850,6 +872,38 @@ int lb_vip_del_ass(u32 vip_index, ip46_address_t *addresses, u32 n, u8 flush)
   lb_put_writer_lock();
 
   return ret;
+}
+
+int
+lb_vip_set_as_weight (u32 vip_index, ip46_address_t *addr, u8 weight, u8 flush)
+{
+  lb_main_t *lbm = &lb_main;
+  lb_vip_t *vip;
+  u32 as_index;
+
+  lb_get_writer_lock ();
+  if (!(vip = lb_vip_get_by_index (vip_index)))
+  {
+    lb_put_writer_lock ();
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  }
+
+  if (lb_as_find_index_vip (vip, addr, &as_index) || !(lbm->ass[as_index].flags & LB_AS_FLAGS_USED))
+  {
+    lb_put_writer_lock ();
+    return VNET_API_ERROR_NO_SUCH_ENTRY;
+  }
+
+  lbm->ass[as_index].weight = weight;
+  lb_vip_update_new_flow_table (vip);
+
+  /* Hard drain: evict sticky entries pointing at this AS so existing
+   * flows rehash via the updated Maglev table onto a different AS. */
+  if (flush)
+  lb_flush_vip_as (vip_index, as_index);
+
+  lb_put_writer_lock ();
+  return 0;
 }
 
 static int
@@ -1005,37 +1059,47 @@ static int lb_vip_del_port_filter(lb_main_t *lbm, lb_vip_t *vip)
 /**
  * Deletes the adjacency associated with the VIP
  */
-static void lb_vip_del_adjacency(lb_main_t *lbm, lb_vip_t *vip)
+static void
+lb_vip_del_adjacency (lb_main_t *lbm, lb_vip_t *vip)
 {
   fib_prefix_t pfx = {};
   u32 vip_idx = 0;
+
+  /* This must be called with the lock owned; the caller releases it. */
+  CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
 
   if (vip->port != 0)
     {
       /* If this vip adjacency is used by other per-port vip,
        * no need to del this adjacency. */
-      if (!lb_vip_port_find_diff_port(&(vip->prefix), vip->plen,
-                                      vip->protocol, vip->port, &vip_idx))
-        {
-          lb_put_writer_lock();
-          return;
-        }
+      if (!lb_vip_port_find_diff_port (&(vip->prefix), vip->plen, vip->protocol, vip->port,
+				       &vip_idx))
+	return;
 
       /* Return vip_prefix_index for per-port vip */
-      lb_vip_prefix_index_free(lbm, vip->vip_prefix_index);
-
+      lb_vip_prefix_index_free (lbm, vip->vip_prefix_index);
     }
 
-  if (lb_vip_is_ip4(vip->type)) {
+  if (lb_vip_is_ip4 (vip->type))
+    {
       pfx.fp_addr.ip4 = vip->prefix.ip4;
       pfx.fp_len = vip->plen - 96;
       pfx.fp_proto = FIB_PROTOCOL_IP4;
-  } else {
+    }
+  else
+    {
       pfx.fp_addr.ip6 = vip->prefix.ip6;
       pfx.fp_len = vip->plen;
       pfx.fp_proto = FIB_PROTOCOL_IP6;
-  }
+    }
   fib_table_entry_special_remove(0, &pfx, lb_fib_src);
+}
+
+static bool
+lb_vip_is_nodeport (lb_vip_type_t type, u16 port, u8 srv_type)
+{
+  return ((type == LB_VIP_TYPE_IP4_NAT4 || type == LB_VIP_TYPE_IP6_NAT6) && port != 0 &&
+	  srv_type == LB_SRV_TYPE_NODEPORT);
 }
 
 int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
@@ -1086,10 +1150,11 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
       return VNET_API_ERROR_INVALID_ARGUMENT;
     }
 
-  if (!is_pow2(args.new_length)) {
-    lb_put_writer_lock();
-    return VNET_API_ERROR_INVALID_MEMORY_SIZE;
-  }
+  if (args.new_length == 0 || !is_pow2 (args.new_length))
+    {
+      lb_put_writer_lock ();
+      return VNET_API_ERROR_INVALID_MEMORY_SIZE;
+    }
 
   if (ip46_prefix_is_ip4(&(args.prefix), args.plen) &&
       !lb_vip_is_ip4(type)) {
@@ -1108,6 +1173,22 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
     {
       lb_put_writer_lock();
       return VNET_API_ERROR_VALUE_EXIST;
+    }
+
+  /* NodePort VIPs are keyed by node port across the whole node, so the
+   * uniqueness check has to happen before anything is allocated: undoing a
+   * partial VIP is not sound for per-port VIPs, where lb_vip_add_adjacency
+   * shares the vip_prefix_index of a sibling port VIP instead of installing
+   * its own FIB entry. */
+  u16 nodeport_key = 0;
+  if (lb_vip_is_nodeport (args.type, args.port, args.encap_args.srv_type))
+    {
+      nodeport_key = clib_host_to_net_u16 (args.port);
+      if (hash_get_mem (lbm->vip_index_by_nodeport, &nodeport_key))
+	{
+	  lb_put_writer_lock ();
+	  return VNET_API_ERROR_VALUE_EXIST;
+	}
     }
 
   //Allocate
@@ -1163,21 +1244,10 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
   //Create adjacency to direct traffic
   lb_vip_add_adjacency(lbm, vip, &vip_prefix_index);
 
-  if ( (lb_vip_is_nat4_port(vip) || lb_vip_is_nat6_port(vip))
-      && (args.encap_args.srv_type == LB_SRV_TYPE_NODEPORT) )
+  if (lb_vip_is_nodeport (args.type, args.port, args.encap_args.srv_type))
     {
-      u32 key;
-      uword * entry;
-
       //Create maping from nodeport to vip_index
-      key = clib_host_to_net_u16(args.port);
-      entry = hash_get_mem (lbm->vip_index_by_nodeport, &key);
-      if (entry) {
-        lb_put_writer_lock();
-        return VNET_API_ERROR_VALUE_EXIST;
-      }
-
-      hash_set_mem (lbm->vip_index_by_nodeport, &key, vip - lbm->vips);
+      hash_set_mem_alloc (&lbm->vip_index_by_nodeport, &nodeport_key, vip - lbm->vips);
 
       /* receive packets destined to NodeIP:NodePort */
       udp_register_dst_port (vm, args.port, lb4_nodeport_node.index, 1);
@@ -1194,6 +1264,24 @@ int lb_vip_add(lb_vip_add_args_t args, u32 *vip_index)
 
   lb_put_writer_lock();
   return 0;
+}
+
+/**
+ * Remove the nodeport key owned by this VIP.
+ *
+ * lb_garbage_collection recycles the VIP pool slot only after lb_vip_del has
+ * cleared LB_VIP_FLAGS_USED, so removing the key here keeps it from outliving
+ * the slot it points at. The key is allocated by lb_vip_add.
+ */
+static void
+lb_vip_del_nodeport (lb_main_t *lbm, lb_vip_t *vip)
+{
+  u16 nodeport_key;
+
+  CLIB_SPINLOCK_ASSERT_LOCKED (&lbm->writer_lock);
+
+  nodeport_key = clib_host_to_net_u16 (vip->port);
+  hash_unset_mem_free (&lbm->vip_index_by_nodeport, &nodeport_key);
 }
 
 int lb_vip_del(u32 vip_index)
@@ -1238,6 +1326,9 @@ int lb_vip_del(u32 vip_index)
     {
       rv = lb_vip_del_port_filter(lbm, vip);
     }
+
+  if (lb_vip_is_nodeport (vip->type, vip->port, vip->encap_args.srv_type))
+    lb_vip_del_nodeport (lbm, vip);
 
   //Set the VIP as unused
   vip->flags &= ~LB_VIP_FLAGS_USED;
@@ -1454,3 +1545,21 @@ lb_init (vlib_main_t * vm)
 }
 
 VLIB_INIT_FUNCTION (lb_init);
+
+static uword
+lb_gc_process (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
+{
+  while (1)
+    {
+      vlib_process_wait_for_event_or_clock (vm, (f64) LB_GARBAGE_RUN);
+      vlib_process_get_events (vm, NULL);
+      lb_garbage_collection ();
+    }
+  return 0;
+}
+
+VLIB_REGISTER_NODE (lb_gc_process_node) = {
+  .function = lb_gc_process,
+  .type = VLIB_NODE_TYPE_PROCESS,
+  .name = "lb-gc-process",
+};

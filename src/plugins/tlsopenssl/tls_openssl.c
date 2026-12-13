@@ -62,8 +62,7 @@ openssl_ctx_free (tls_ctx_t * ctx)
   /* Cleanup ssl ctx unless migrated */
   if (!(ctx->flags & TLS_CONN_F_MIGRATED))
     {
-      if (SSL_is_init_finished (oc->ssl) &&
-	  !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
+      if (oc->ssl && SSL_is_init_finished (oc->ssl) && !(ctx->flags & TLS_CONN_F_PASSIVE_CLOSE))
 	{
 	  int rv = SSL_shutdown (oc->ssl);
 	  if (rv < 0)
@@ -132,6 +131,178 @@ openssl_ctx_get_w_thread (u32 ctx_index, u8 thread_index)
   return &(*ctx)->ctx;
 }
 
+static clib_error_t *
+openssl_test_dtls_migration (uword *cached_bytes)
+{
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  clib_mem_usage_t owned, migrated;
+  openssl_ctx_t *original, *copy;
+  tls_async_ctx_t async_ctx;
+  clib_error_t *error = 0;
+  SSL_CTX *ssl_ctx;
+  SSL *ssl;
+  u8 *hostname;
+  u32 ctx_index;
+
+  ssl_ctx = SSL_CTX_new (DTLS_client_method ());
+  if (!ssl_ctx)
+    return clib_error_return (0, "DTLS migration SSL context allocation failed");
+  ssl = SSL_new (ssl_ctx);
+  SSL_CTX_free (ssl_ctx);
+  if (!ssl)
+    return clib_error_return (0, "DTLS migration SSL allocation failed");
+  ctx_index = openssl_ctx_alloc ();
+  original = (openssl_ctx_t *) openssl_ctx_get (ctx_index);
+  original->ctx.srv_hostname = format (0, "migration.example.test%c", 0);
+  original->ctx.tls_session_handle = SESSION_INVALID_HANDLE;
+  original->ssl = ssl;
+  original->rbio = BIO_new_dtls (SESSION_INVALID_HANDLE);
+  original->wbio = BIO_new_dtls (SESSION_INVALID_HANDLE);
+  if (!original->rbio || !original->wbio)
+    {
+      BIO_free (original->rbio);
+      BIO_free (original->wbio);
+      openssl_ctx_free (&original->ctx);
+      return clib_error_return (0, "DTLS migration BIO allocation failed");
+    }
+  SSL_set_bio (ssl, original->rbio, original->wbio);
+  hostname = original->ctx.srv_hostname;
+  async_ctx = original->async_ctx;
+  copy = openssl_ctx_detach (&original->ctx);
+  clib_mem_get_heap_usage (clib_mem_get_heap (), &owned);
+  original->ctx.flags |= TLS_CONN_F_MIGRATED;
+  openssl_ctx_free (&original->ctx);
+  clib_mem_get_heap_usage (clib_mem_get_heap (), &migrated);
+  if (owned.bytes_used != migrated.bytes_used || copy->ctx.srv_hostname != hostname ||
+      strcmp ((char *) hostname, "migration.example.test") || copy->ssl != ssl ||
+      copy->async_ctx.rd_evt_list != async_ctx.rd_evt_list ||
+      copy->async_ctx.wr_evt_list != async_ctx.wr_evt_list ||
+      copy->async_ctx.hs_evt_list != async_ctx.hs_evt_list)
+    error = clib_error_return (0, "DTLS migration released transferred resources");
+
+  ctx_index = openssl_ctx_attach (thread_index, copy);
+  copy = (openssl_ctx_t *) openssl_ctx_get (ctx_index);
+  *cached_bytes = clib_mem_size (copy);
+  if (copy->ctx.flags & TLS_CONN_F_MIGRATED)
+    error = clib_error_return (error, "DTLS destination inherited migrated flag");
+  openssl_ctx_free (&copy->ctx);
+  if (copy->ctx.srv_hostname || copy->async_ctx.rd_evt_list || copy->async_ctx.wr_evt_list ||
+      copy->async_ctx.hs_evt_list)
+    error = clib_error_return (error, "DTLS destination retained owned resources");
+  return error;
+}
+
+static clib_error_t *
+openssl_test_dtls_failures (vnet_connect_args_t *args)
+{
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  transport_endpt_ext_cfg_t *ext;
+  clib_mem_usage_t before, after;
+  openssl_ctx_t *ctx;
+  clib_error_t *error;
+  uword before_cached, after_cached, before_rest, after_rest;
+  u32 ctx_index, n_contexts, n_sessions, n_half_open;
+  app_worker_t *app_wrk;
+  int rv;
+
+  ext = session_endpoint_get_ext_cfg (&args->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
+  app_wrk = application_get_default_worker (application_get (args->app_index));
+  n_half_open = pool_elts (app_wrk->half_open_table);
+  n_sessions = pool_elts (session_main.wrk[thread_index].sessions);
+  n_contexts = pool_elts (openssl_main.ctx_pool[thread_index]);
+  ctx_index = openssl_ctx_alloc ();
+  ctx = (openssl_ctx_t *) openssl_ctx_get (ctx_index);
+  openssl_ctx_free (&ctx->ctx);
+
+  for (u32 iteration = 0; iteration < 72; iteration++)
+    {
+      if (iteration == 8)
+	clib_mem_get_heap_usage (clib_mem_get_heap (), &before);
+      args->sh = SESSION_INVALID_HANDLE;
+      rv = vnet_connect (args);
+      if (rv != SESSION_E_NOINTF && rv != SESSION_E_NOROUTE && rv != SESSION_E_NOIP)
+	return clib_error_return (0, "DTLS expected immediate route failure, got %d", rv);
+      if (args->sh != SESSION_INVALID_HANDLE ||
+	  pool_elts (openssl_main.ctx_pool[thread_index]) != n_contexts ||
+	  pool_elts (session_main.wrk[thread_index].sessions) != n_sessions ||
+	  pool_elts (app_wrk->half_open_table) != n_half_open)
+	return clib_error_return (0, "DTLS immediate failure retained connection state");
+      if (ctx->ctx.srv_hostname || ctx->ssl || ctx->async_ctx.rd_evt_list ||
+	  ctx->async_ctx.wr_evt_list || ctx->async_ctx.hs_evt_list)
+	{
+	  vec_free (ctx->ctx.srv_hostname);
+	  if (openssl_main.async)
+	    tls_async_evts_free_list (&ctx->ctx);
+	  return clib_error_return (0,
+				    "DTLS immediate failure retained hostname/async ownership "
+				    "(named %u, async %d, iteration %u)",
+				    ext->crypto.hostname[0] != 0, openssl_main.async, iteration);
+	}
+    }
+  clib_mem_get_heap_usage (clib_mem_get_heap (), &after);
+  if (before.bytes_used != after.bytes_used)
+    return clib_error_return (0, "DTLS failures grew heap from %lu to %lu (named %u, async %d)",
+			      before.bytes_used, after.bytes_used, ext->crypto.hostname[0] != 0,
+			      openssl_main.async);
+
+  if ((error = openssl_test_dtls_migration (&before_cached)))
+    return error;
+  clib_mem_get_heap_usage (clib_mem_get_heap (), &before);
+  for (u32 iteration = 0; iteration < 64; iteration++)
+    if ((error = openssl_test_dtls_migration (&after_cached)))
+      return error;
+  clib_mem_get_heap_usage (clib_mem_get_heap (), &after);
+  /* A disposed context stays cached in its pool slot, so the loop replaces one
+   * live allocation of sizeof (openssl_ctx_t) on every iteration. dlmalloc
+   * charges whole chunks and absorbs a remainder below its minimum chunk size,
+   * so that one object can legitimately occupy a different number of bytes at
+   * the two boundaries. Subtract its charge from both heap totals and require
+   * the rest of the heap to be unchanged: growth anywhere else is still a leak,
+   * while this single known object is accounted for rather than tolerated. */
+  before_rest = before.bytes_used - before_cached;
+  after_rest = after.bytes_used - after_cached;
+  if (before_rest != after_rest)
+    return clib_error_return (
+      0, "DTLS migration/disposal grew heap from %lu to %lu, cached context %lu to %lu",
+      before.bytes_used, after.bytes_used, before_cached, after_cached);
+  return 0;
+}
+
+__clib_export clib_error_t *
+openssl_test_dtls_cleanup (vnet_connect_args_t *args)
+{
+  transport_endpt_ext_cfg_t *ext;
+  clib_error_t *error = 0;
+  int saved_async = openssl_main.async;
+
+  ASSERT (vlib_get_thread_index () == transport_cl_thread ());
+  for (u32 thread = 0; thread < vec_len (openssl_main.ctx_pool); thread++)
+    if (pool_elts (openssl_main.ctx_pool[thread]))
+      return clib_error_return (0, "DTLS cleanup test requires no active OpenSSL contexts");
+
+  ext = session_endpoint_add_ext_cfg (&args->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
+				      sizeof (transport_endpt_crypto_cfg_t));
+  ext->crypto.crypto_engine = CRYPTO_ENGINE_OPENSSL;
+  for (int async = 0; async <= 1; async++)
+    {
+      openssl_main.async = async;
+      for (int named = 0; named <= 1; named++)
+	{
+	  clib_memset (ext->crypto.hostname, 0, sizeof (ext->crypto.hostname));
+	  if (named)
+	    clib_memcpy (ext->crypto.hostname, "failure.example.test",
+			 sizeof ("failure.example.test"));
+	  if ((error = openssl_test_dtls_failures (args)))
+	    goto done;
+	}
+    }
+
+done:
+  openssl_main.async = saved_async;
+  session_endpoint_free_ext_cfgs (&args->sep_ext);
+  return error;
+}
+
 static u32
 openssl_listen_ctx_alloc (void)
 {
@@ -157,6 +328,22 @@ openssl_lctx_get (u32 lctx_index)
   return pool_elt_at_index (openssl_main.lctx_pool, lctx_index);
 }
 
+/* What tcp and openssl hold usually fits the chunks the fifo already has */
+static int
+openssl_provision_pending (svm_fifo_t *f, tls_ctx_t *ctx, svm_fifo_seg_t *fs, u32 n_segs,
+			   u32 max_enq)
+{
+  openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  session_t *ts = session_get_from_handle (ctx->tls_session_handle);
+  u32 n_pending;
+
+  n_pending = svm_fifo_max_dequeue_cons (ts->rx_fifo) + SSL_pending (oc->ssl);
+  if (!n_pending || n_pending >= max_enq)
+    return -1;
+
+  return svm_fifo_provision_chunks (f, fs, n_segs, n_pending);
+}
+
 int
 openssl_read_from_ssl_into_fifo (svm_fifo_t *f, tls_ctx_t *ctx, u32 max_len)
 {
@@ -173,8 +360,12 @@ openssl_read_from_ssl_into_fifo (svm_fifo_t *f, tls_ctx_t *ctx, u32 max_len)
 
   max_enq = clib_min (max_len, max_enq);
   n_fs = svm_fifo_provision_chunks (f, fs, n_segs, max_enq);
-  if (n_fs < 0)
-    return 0;
+  if (PREDICT_FALSE (n_fs < 0))
+    {
+      n_fs = openssl_provision_pending (f, ctx, fs, n_segs, max_enq);
+      if (n_fs < 0)
+	return 0;
+    }
 
   /* Return early if we can't read anything */
   read = SSL_read (ssl, fs[0].data, fs[0].len);
@@ -474,6 +665,7 @@ openssl_ctx_write_tls (tls_ctx_t *ctx, session_t *app_session,
 check_tls_fifo:
 
   if (PREDICT_FALSE ((ctx->flags & TLS_CONN_F_APP_CLOSED) &&
+		     !svm_fifo_max_dequeue_cons (app_session->tx_fifo) &&
 		     BIO_ctrl_pending (oc->rbio) <= 0))
     openssl_confirm_app_close (ctx);
 
@@ -578,7 +770,7 @@ int
 openssl_ctx_read_tls (tls_ctx_t *ctx, session_t *tls_session)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
-  const u32 max_len = 128 << 10;
+  const u32 max_len = 32 << 10;
   session_t *app_session;
   svm_fifo_t *f;
   int read;
@@ -590,6 +782,8 @@ openssl_ctx_read_tls (tls_ctx_t *ctx, session_t *tls_session)
 
       /* Application might force a session pool realloc on accept */
       tls_session = session_get_from_handle (ctx->tls_session_handle);
+      if (!((SSL_pending (oc->ssl) > 0) || svm_fifo_max_dequeue_cons (tls_session->rx_fifo)))
+	return 0;
     }
 
   app_session = session_get_from_handle (ctx->app_session_handle);
@@ -1117,9 +1311,16 @@ openssl_make_verify_flags (tls_verify_cfg_t verify_cfg)
 }
 
 static int
+openssl_app_verify_cb (int preverify_ok __clib_unused, X509_STORE_CTX *x509_ctx __clib_unused)
+{
+  return 1;
+}
+
+static int
 openssl_client_set_verify (tls_ctx_t *ctx)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  int (*verify_cb) (int, X509_STORE_CTX *) = 0;
 
   if (ctx->verify_cfg & (TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT))
     {
@@ -1144,7 +1345,10 @@ openssl_client_set_verify (tls_ctx_t *ctx)
 	    }
 	}
     }
-  SSL_set_verify (oc->ssl, openssl_make_verify_flags (ctx->verify_cfg), 0);
+  if (ctx->verify_cfg & TLS_VERIFY_F_PEER_CERT_APP_VERIFY)
+    verify_cb = openssl_app_verify_cb;
+
+  SSL_set_verify (oc->ssl, openssl_make_verify_flags (ctx->verify_cfg), verify_cb);
 
   return 0;
 }
@@ -1370,8 +1574,12 @@ openssl_start_listen (tls_ctx_t * lctx)
 
   if (lctx->verify_cfg)
     {
-      SSL_CTX_set_verify (ssl_ctx,
-			  openssl_make_verify_flags (lctx->verify_cfg), 0);
+      int (*verify_cb) (int, X509_STORE_CTX *) = 0;
+
+      if (lctx->verify_cfg & TLS_VERIFY_F_PEER_CERT_APP_VERIFY)
+	verify_cb = openssl_app_verify_cb;
+
+      SSL_CTX_set_verify (ssl_ctx, openssl_make_verify_flags (lctx->verify_cfg), verify_cb);
       /* Set the cert store for client verification */
       if (lctx->ca_trust_index)
 	{
@@ -1502,7 +1710,7 @@ openssl_server_async_cert_cb (app_crypto_async_reply_t *reply)
   ckpair = app_cert_key_pair_get_if_valid (reply->async_cert.ckpair_index);
   if (!ckpair || !ckpair->cert || !ckpair->key)
     {
-      TLS_DBG (1, "Invalid certificate/key pair %u", ckpair_index);
+      TLS_DBG (1, "Invalid certificate/key pair %u", reply->async_cert.ckpair_index);
       goto error;
     }
 
@@ -1783,13 +1991,63 @@ openssl_tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get,
     {
     case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
       {
-	X509 *peer_cert = SSL_get_peer_certificate (oc->ssl);
-	if (!peer_cert)
+	u32 requested = attr->tls_peer_cert.flags;
+
+	attr->tls_peer_cert.cert = 0;
+	attr->tls_peer_cert.chain = 0;
+	attr->tls_peer_cert.flags = 0;
+
+	if (!oc->ssl)
 	  {
 	    rv = -1;
 	    break;
 	  }
-	attr->tls_peer_cert.cert = peer_cert;
+
+	if (!requested)
+	  requested = TLS_CERT_F_LEAF;
+
+	if (requested & TLS_CERT_F_LEAF)
+	  {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	    X509 *peer_cert = SSL_get1_peer_certificate (oc->ssl);
+#else
+	    X509 *peer_cert = SSL_get_peer_certificate (oc->ssl);
+#endif
+	    if (peer_cert)
+	      {
+		attr->tls_peer_cert.cert = peer_cert;
+		attr->tls_peer_cert.flags |= TLS_CERT_F_LEAF;
+	      }
+	  }
+
+	if (requested & TLS_CERT_F_CHAIN)
+	  {
+	    STACK_OF (X509) *chain = SSL_get_peer_cert_chain (oc->ssl);
+	    if (chain && sk_X509_num (chain) > 0)
+	      {
+		attr->tls_peer_cert.chain = chain;
+		attr->tls_peer_cert.flags |= TLS_CERT_F_CHAIN;
+	      }
+	  }
+
+	if (!attr->tls_peer_cert.flags)
+	  rv = -1;
+      }
+      break;
+    case TRANSPORT_ENDPT_ATTR_TLS_SERVER_NAME:
+      {
+	const char *server_name;
+
+	attr->tls_server_name = 0;
+	if (!oc->ssl)
+	  {
+	    rv = -1;
+	    break;
+	  }
+
+	server_name = SSL_get_servername (oc->ssl, TLSEXT_NAMETYPE_host_name);
+	if (server_name)
+	  attr->tls_server_name = format (0, "%s", server_name);
       }
       break;
     case TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO:
@@ -1814,7 +2072,12 @@ openssl_tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get,
 	attr->tls_profile_info.tls_version = (u16) version;
 
 	/* Get negotiated group (key agreement algorithm) */
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+	const char *group_name = SSL_get0_group_name (oc->ssl);
+	if (group_name)
+	  attr->tls_profile_info.key_agreement = format (0, "%s", group_name);
+	else
+#elif OPENSSL_VERSION_NUMBER >= 0x30000000L
 	const char *group_name;
 	int group_id = SSL_get_negotiated_group (oc->ssl);
 	if (group_id != NID_undef)

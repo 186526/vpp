@@ -152,12 +152,8 @@ format_session_transport (u8 *s, session_t *ss, u32 tp, session_fmt_req_t fmt,
 
   if (wants_state)
     {
-      if (use_cols)
-	s = format (s, "%-" SESSION_CLI_STATE_LEN "U", transport_formatter, tp,
-		    ss->connection_index, ss->thread_index, TRANSPORT_FMT_REQ_F_STATE);
-      else
-	s = format (s, "%U", transport_formatter, tp, ss->connection_index, ss->thread_index,
-		    TRANSPORT_FMT_REQ_F_STATE);
+      s = format (s, "%-" SESSION_CLI_STATE_LEN "U", transport_formatter, tp, ss->connection_index,
+		  ss->thread_index, TRANSPORT_FMT_REQ_F_STATE);
     }
 
   if (wants_io)
@@ -227,6 +223,50 @@ format_session (u8 *s, va_list *args)
     s = format (s, " session: state: %U opaque: 0x%x flags: %U\n", format_session_state, ss,
 		ss->opaque, format_session_flags, ss);
 
+  return s;
+}
+
+/*
+ * Format one listener row: the session description, the owning application,
+ * and, for verbose levels that request transport detail, the detail lines the
+ * transport formatter appended to the description.
+ *
+ * The description is not printed through a width limited field because a field
+ * is truncated at its width, which would drop the state column and every
+ * detail line.
+ */
+static u8 *
+format_session_listener_row (u8 *s, va_list *args)
+{
+  session_t *ss = va_arg (*args, session_t *);
+  const u8 *app_name = va_arg (*args, u8 *);
+  int verbose = va_arg (*args, int);
+  u8 *str = format (0, "%U", format_session, ss, verbose);
+  u8 *detail = 0;
+  u32 descr_len;
+
+  descr_len = 0;
+  while (descr_len < vec_len (str) && str[descr_len] != '\n')
+    descr_len++;
+
+  if (descr_len < vec_len (str))
+    {
+      vec_add (detail, str + descr_len, vec_len (str) - descr_len);
+      vec_set_len (str, descr_len);
+    }
+
+  s = format (s, "%v", str);
+  if (descr_len <= SESSION_CLI_ID_WIDTH)
+    s = format (s, "%U", format_white_space, SESSION_CLI_ID_WIDTH - descr_len);
+  else
+    s = format (s, " ");
+  if (vec_len (detail))
+    s = format (s, "%v%v", app_name, detail);
+  else
+    s = format (s, "%-25v", app_name);
+
+  vec_free (str);
+  vec_free (detail);
   return s;
 }
 
@@ -1004,7 +1044,7 @@ show_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	    continue;
 	  app_wrk = app_worker_get (s->app_wrk_index);
 	  app_name = application_name_from_index (app_wrk->app_index);
-	  vlib_cli_output (vm, "%U%-25v%", format_session, s, 0, app_name);
+	  vlib_cli_output (vm, "%U", format_session_listener_row, s, app_name, verbose);
 	}
       goto done;
     }
@@ -1061,7 +1101,7 @@ clear_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
   session_main_t *smm = &session_main;
   clib_thread_index_t thread_index = 0, clear_all = 0;
   session_worker_t *wrk;
-  u32 session_index = ~0;
+  u32 session_index = ~0, thread = 0;
   session_t *session;
 
   if (!smm->is_enabled)
@@ -1071,8 +1111,10 @@ clear_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (input, "thread %d", &thread_index))
-	;
+      if (unformat (input, "thread %d", &thread))
+	{
+	  thread_index = thread;
+	}
       else if (unformat (input, "session %d", &session_index))
 	;
       else if (unformat (input, "all"))

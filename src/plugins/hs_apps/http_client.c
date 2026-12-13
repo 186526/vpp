@@ -11,6 +11,14 @@
 #include <http/http_status_codes.h>
 #include <vppinfra/unix.h>
 
+#define HC_DEBUG 0
+
+#if HC_DEBUG
+#define HC_DBG(_fmt, _args...) clib_warning (_fmt, ##_args)
+#else
+#define HC_DBG(_fmt, _args...)
+#endif
+
 #define foreach_hc_s_flag                                                     \
   _ (1, IS_CLOSED)                                                            \
   _ (2, PRINTABLE_BODY)                                                       \
@@ -30,6 +38,7 @@ typedef struct
   u64 request_count;
   f64 start, end;
   f64 elapsed_time;
+  f64 max_run_time;
 } hc_stats_t;
 
 typedef struct
@@ -146,6 +155,29 @@ const char mime_printable[][mime_printable_max_len] = {
 static hc_main_t hc_main;
 static hc_stats_t hc_stats;
 
+static inline bool
+hc_req_method_has_body (http_req_method_t method)
+{
+  return (method == HTTP_REQ_POST || method == HTTP_REQ_PUT);
+}
+
+static inline http_msg_data_type_t
+hc_msg_data_type (hc_main_t *hcm)
+{
+  if (hcm->req_method == HTTP_REQ_PUT)
+    return HTTP_MSG_DATA_STREAMING;
+
+  return hcm->use_ptr ? HTTP_MSG_DATA_PTR : HTTP_MSG_DATA_INLINE;
+}
+
+static inline void
+hc_msg_set_offsets (http_msg_t *msg)
+{
+  msg->data.target_path_offset = 0;
+  msg->data.headers_offset = msg->data.target_path_len;
+  msg->data.body_offset = msg->data.headers_offset + msg->data.headers_len;
+}
+
 static inline hc_worker_t *
 hc_worker_get (clib_thread_index_t thread_index)
 {
@@ -167,7 +199,7 @@ hc_session_alloc (hc_worker_t *wrk)
   pool_get_zero (wrk->sessions, s);
   s->session_index = s - wrk->sessions;
   s->thread_index = wrk->thread_index;
-  HTTP_DBG (1, "[%u]%u", s->thread_index, s->session_index);
+  HC_DBG ("[%u]%u", s->thread_index, s->session_index);
 
   return s;
 }
@@ -192,16 +224,14 @@ hc_request (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session)
 	{ (u8 *) &headers, sizeof (headers) },
 	{ (u8 *) &body, sizeof (body) },
       };
+      u32 expected = sizeof (wrk->msg) + sizeof (target) + sizeof (headers);
 
-      n_segs = (hcm->req_method == HTTP_REQ_GET) ? 3 : 4;
+      n_segs = hc_req_method_has_body (hcm->req_method) ? 4 : 3;
       rv = svm_fifo_enqueue_segments (s->tx_fifo, segs, n_segs,
 				      0 /* allow partial */);
-      if (hcm->req_method == HTTP_REQ_POST)
-	ASSERT (rv == (sizeof (wrk->msg) + sizeof (target) + sizeof (headers) +
-		       sizeof (body)));
-      else
-	ASSERT (rv ==
-		(sizeof (wrk->msg) + sizeof (target) + sizeof (headers)));
+      if (hc_req_method_has_body (hcm->req_method))
+	expected += sizeof (body);
+      ASSERT (rv == expected);
       goto done;
     }
 
@@ -215,7 +245,7 @@ hc_request (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session)
   rv = svm_fifo_enqueue (s->tx_fifo, wrk->req_headers.tail_offset,
 			 wrk->headers_buf);
   ASSERT (rv == wrk->req_headers.tail_offset);
-  if (hcm->req_method == HTTP_REQ_POST)
+  if (hc_req_method_has_body (hcm->req_method))
     {
       to_send = vec_len (hcm->data);
       n_enq = clib_min (svm_fifo_size (s->tx_fifo), to_send);
@@ -275,6 +305,7 @@ hc_connect_streams (u64 parent_handle, u32 parent_index)
       s = session_get_from_handle (a->sh);
       hs->http_session_index = s->session_index;
       hs->stats.max_req = hcm->reqs_per_session;
+      hs->stats.max_run_time = hcm->duration;
       hs->stats.start = vlib_time_now (wrk->vlib_main);
       if (hc_request (s, wrk, hs))
 	return -1;
@@ -377,10 +408,12 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
       return -1;
     }
 
-  ho_session = hc_session_get (ho_index, transport_cl_thread ());
   wrk = hc_worker_get (s->thread_index);
   hc_session = hc_session_alloc (wrk);
   s_index = hc_session->session_index;
+  /* Refetch ho_session after the alloc: hc_session_alloc() may have grown and
+   * reallocated the same pool that ho_session points into, invalidating it. */
+  ho_session = hc_session_get (ho_index, transport_cl_thread ());
   clib_memcpy_fast (hc_session, ho_session, sizeof (*hc_session));
   hc_session->session_index = s_index;
   hc_session->thread_index = s->thread_index;
@@ -394,6 +427,7 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
   s->opaque = hc_session->session_index;
   wrk->session_index = hc_session->session_index;
 
+  hc_session->stats.max_run_time = hcm->duration;
   if (hcm->multi_session)
     {
       hc_session->stats.max_req = hcm->reqs_per_session;
@@ -429,7 +463,7 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
   if (!wrk->has_common_headers)
     {
       wrk->has_common_headers = true;
-      if (hcm->req_method == HTTP_REQ_POST)
+      if (hc_req_method_has_body (hcm->req_method))
 	{
 	  if (hcm->is_file)
 	    http_add_header (
@@ -450,7 +484,7 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
 				vec_len (header->value));
 
       wrk->msg.method_type = hcm->req_method;
-      if (hcm->req_method == HTTP_REQ_POST)
+      if (hc_req_method_has_body (hcm->req_method))
 	wrk->msg.data.body_len = vec_len (hcm->data);
       else
 	wrk->msg.data.body_len = 0;
@@ -464,18 +498,9 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
       wrk->msg.data.len = wrk->msg.data.target_path_len +
 			  wrk->msg.data.headers_len + wrk->msg.data.body_len;
 
-      if (hcm->use_ptr)
-	{
-	  wrk->msg.data.type = HTTP_MSG_DATA_PTR;
-	}
-      else
-	{
-	  wrk->msg.data.type = HTTP_MSG_DATA_INLINE;
-	  wrk->msg.data.target_path_offset = 0;
-	  wrk->msg.data.headers_offset = wrk->msg.data.target_path_len;
-	  wrk->msg.data.body_offset =
-	    wrk->msg.data.headers_offset + wrk->msg.data.headers_len;
-	}
+      wrk->msg.data.type = hc_msg_data_type (hcm);
+      if (wrk->msg.data.type != HTTP_MSG_DATA_PTR)
+	hc_msg_set_offsets (&wrk->msg);
     }
 
   hc_session->stats.start = vlib_time_now (wrk->vlib_main);
@@ -487,8 +512,7 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
   if (http_version >= HTTP_VERSION_2 && hcm->max_streams > 1)
     {
       ASSERT (hc_session->session_flags & HC_S_FLAG_IS_PARENT);
-      HTTP_DBG (1, "parent connected, going to open %u streams",
-		hcm->max_streams - 1);
+      HC_DBG ("parent connected, going to open %u streams", hcm->max_streams - 1);
       hc_session->child_count = hcm->max_streams - 1;
       if (hc_connect_streams (session_handle (s), hc_session->session_index))
 	return -1;
@@ -498,10 +522,9 @@ hc_session_connected_callback (u32 app_index, u32 ho_index, session_t *s,
 }
 
 static void
-hc_session_disconnect_callback (session_t *s)
+hc_session_disconnect (session_t *s)
 {
   hc_main_t *hcm = &hc_main;
-  HTTP_DBG (1, "disconnecting");
   vnet_disconnect_args_t _a = { 0 }, *a = &_a;
   int rv;
   a->handle = session_handle (s);
@@ -515,12 +538,31 @@ hc_session_disconnect_callback (session_t *s)
 }
 
 static void
+hc_session_disconnect_callback (session_t *s)
+{
+  hc_session_t *hc_session;
+
+  HC_DBG ("transport closing [%u]%u", s->thread_index, s->opaque);
+  hc_session = hc_session_get (s->opaque, s->thread_index);
+  /* stop doing new requests */
+  hc_session->stats.max_req = 0;
+  hc_session->stats.max_run_time = 0;
+  if (hc_session->session_flags & HC_S_FLAG_IS_PARENT)
+    {
+      /* parent must be closed last */
+      if (hc_session->child_count)
+	return;
+    }
+  hc_session_disconnect (s);
+}
+
+static void
 hc_session_transport_closed_callback (session_t *s)
 {
   hc_main_t *hcm = &hc_main;
   hc_worker_t *wrk = hc_worker_get (s->thread_index);
 
-  HTTP_DBG (1, "transport closed");
+  HC_DBG ("transport closed [%u]%u", s->thread_index, s->opaque);
   clib_spinlock_lock_if_init (&hcm->lock);
   if (s->session_state == SESSION_STATE_TRANSPORT_CLOSED)
     {
@@ -553,7 +595,7 @@ hc_session_reset_callback (session_t *s)
   hc_worker_t *wrk = hc_worker_get (s->thread_index);
   int rv;
 
-  HTTP_DBG (1, "transport reset");
+  HC_DBG ("transport reset [%u]%u", s->thread_index, s->opaque);
   vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 				HC_TRANSPORT_CLOSED, 0);
   hc_session = hc_session_get (s->opaque, s->thread_index);
@@ -582,16 +624,16 @@ hc_redirect (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session,
     {
       vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 				    HC_NO_LOCATION_HEADER, 0);
-      hc_session_disconnect_callback (s);
+      hc_session_disconnect (s);
       return -2;
     }
 
   if (hcm->redirect_count >= hcm->max_redirects)
     {
-      HTTP_DBG (1, "redirect limit hit (count: %d)", hcm->redirect_count);
+      HC_DBG ("redirect limit hit (count: %d)", hcm->redirect_count);
       vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 				    HC_MAX_REDIRECTS_HIT, 0);
-      hc_session_disconnect_callback (s);
+      hc_session_disconnect (s);
       goto cleanup;
     }
 
@@ -618,7 +660,7 @@ hc_redirect (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session,
 		    rv);
       vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 				    HC_LOC_PARSE_ERROR, 0);
-      hc_session_disconnect_callback (s);
+      hc_session_disconnect (s);
       send_err = rv;
       goto cleanup;
     }
@@ -637,14 +679,14 @@ hc_redirect (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session,
       vec_add1 (hcm->target, '\0');
     }
 
-  HTTP_DBG (2, "parsed target: %s", hcm->target);
+  HC_DBG ("parsed target: %s", hcm->target);
 
   if ((http_location.uri_type == HTTP_URI_TYPE_RELATIVE) ||
       (ip46_address_is_equal (&hcm->connect_sep.ip,
 			      &http_location.http_authority.ip) &&
        hcm->connect_sep.port == http_location.http_authority.port))
     {
-      HTTP_DBG (2, "relative location header or IPs and ports are identical");
+      HC_DBG ("relative location header or IPs and ports are identical");
 
       wrk->msg.method_type = hcm->req_method;
       wrk->msg.type = HTTP_MSG_REQUEST;
@@ -656,16 +698,9 @@ hc_redirect (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session,
       wrk->msg.data.len = wrk->msg.data.target_path_len +
 			  wrk->msg.data.headers_len + wrk->msg.data.body_len;
 
-      if (hcm->use_ptr)
-	wrk->msg.data.type = HTTP_MSG_DATA_PTR;
-      else
-	{
-	  wrk->msg.data.type = HTTP_MSG_DATA_INLINE;
-	  wrk->msg.data.target_path_offset = 0;
-	  wrk->msg.data.headers_offset = wrk->msg.data.target_path_len;
-	  wrk->msg.data.body_offset =
-	    wrk->msg.data.headers_offset + wrk->msg.data.headers_len;
-	}
+      wrk->msg.data.type = hc_msg_data_type (hcm);
+      if (wrk->msg.data.type != HTTP_MSG_DATA_PTR)
+	hc_msg_set_offsets (&wrk->msg);
 
       send_err = hc_request (s, wrk, hc_session);
       if (send_err)
@@ -677,7 +712,7 @@ hc_redirect (session_t *s, hc_worker_t *wrk, hc_session_t *hc_session,
     }
   else
     {
-      HTTP_DBG (2, "connecting to new server");
+      HC_DBG ("connecting to new server");
       hcm->connect_sep.ip = http_location.http_authority.ip;
       hcm->connect_sep.port = http_location.http_authority.port;
       if (http_location.scheme == HTTP_URL_SCHEME_HTTP)
@@ -722,7 +757,7 @@ hc_rx_callback (session_t *s)
   max_deq = svm_fifo_max_dequeue_cons (s->rx_fifo);
   if (PREDICT_FALSE (max_deq == 0))
     {
-      HTTP_DBG (1, "no data to deq");
+      HC_DBG ("no data to deq");
       return 0;
     }
 
@@ -740,9 +775,8 @@ hc_rx_callback (session_t *s)
 	  return -1;
 	}
 
-      HTTP_DBG (1, "hc_session_index[%u]%u %U content-length: %lu",
-		s->thread_index, s->opaque, format_http_status_code, msg.code,
-		msg.data.body_len);
+      HC_DBG ("hc_session_index[%u]%u %U content-length: %lu", s->thread_index, s->opaque,
+	      format_http_status_code, msg.code, msg.data.body_len);
 
       hc_session->sc = msg.code;
 
@@ -768,8 +802,7 @@ hc_rx_callback (session_t *s)
 	    msg.data.headers_len + msg.data.headers_offset;
 
 	  http_build_header_table (&hc_session->resp_headers, msg);
-	  HTTP_DBG (2, "%U", format_hash,
-		    hc_session->resp_headers.value_by_name);
+	  HC_DBG ("%U", format_hash, hc_session->resp_headers.value_by_name);
 	  const http_token_t *content_type = http_get_header (
 	    &hc_session->resp_headers,
 	    http_header_name_token (HTTP_HEADER_CONTENT_TYPE));
@@ -781,9 +814,11 @@ hc_rx_callback (session_t *s)
 		{
 		  u8 mime_len =
 		    clib_strnlen (mime_printable[i], mime_printable_max_len);
+		  /* content_type->base points into the raw, non-NULL-terminated
+		   * header buffer; use a fixed-count compare so we never read
+		   * past content_type->len into the ASAN redzone */
 		  if (content_type->len >= mime_len &&
-		      clib_strncmp (content_type->base, mime_printable[i],
-				    mime_len) == 0)
+		      clib_memcmp (content_type->base, mime_printable[i], mime_len) == 0)
 		    {
 		      hc_session->session_flags |= HC_S_FLAG_PRINTABLE_BODY;
 		      break;
@@ -822,12 +857,16 @@ hc_rx_callback (session_t *s)
 	       svm_fifo_max_dequeue (s->rx_fifo));
   if (!max_deq)
     {
-      HTTP_DBG (1, "body not yet received");
+      HC_DBG ("body not yet received");
       goto done;
     }
   u32 n_deq = clib_min (hc_session->to_recv, max_deq);
   u32 curr = vec_len (hc_session->http_response);
-  rv = svm_fifo_dequeue (s->rx_fifo, n_deq, hc_session->http_response + curr);
+  u8 *data = hc_session->http_response + curr;
+  /* vec_reset_length poisons the reserved capacity under ASAN; unpoison
+   * the destination bytes before dequeuing through the raw pointer */
+  clib_mem_unpoison (data, n_deq);
+  rv = svm_fifo_dequeue (s->rx_fifo, n_deq, data);
   if (rv < 0)
     {
       clib_warning ("app dequeue(n=%d) failed; rv = %d", n_deq, rv);
@@ -847,14 +886,14 @@ hc_rx_callback (session_t *s)
   ASSERT (hc_session->to_recv >= rv);
   hc_session->to_recv -= rv;
   hc_session->body_recv += rv;
-  HTTP_DBG (1, "read %u, left to recv %u", n_deq, hc_session->to_recv);
+  HC_DBG ("read %u, left to recv %u", n_deq, hc_session->to_recv);
   if (hcm->filename)
     {
       if (hc_session->file_ptr == NULL)
 	{
 	  vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 					HC_FOPEN_FAILED, 0);
-	  goto done;
+	  return -1;
 	}
       fwrite (hc_session->http_response, sizeof (u8), rv,
 	      hc_session->file_ptr);
@@ -871,35 +910,35 @@ done:
 	{
 	  hc_session->stats.request_count++;
 
-	  if (hc_session->stats.elapsed_time >= hcm->duration &&
+	  if (hc_session->stats.elapsed_time >= hc_session->stats.max_run_time &&
 	      hc_session->stats.request_count >= hc_session->stats.max_req)
 	    {
-	      HTTP_DBG (1, "hc_session [%u]%u repeat done",
-			hc_session->thread_index, hc_session->session_index);
+	      HC_DBG ("hc_session [%u]%u repeat done", hc_session->thread_index,
+		      hc_session->session_index);
 	      if (hc_session->session_flags & HC_S_FLAG_IS_PARENT)
 		{
 		  /* parent must be closed last */
 		  if (hc_session->child_count != 0)
 		    hc_session->session_flags |= HC_S_FLAG_IS_CLOSED;
 		  else
-		    hc_session_disconnect_callback (s);
+		    hc_session_disconnect (s);
 		}
 	      else
 		{
-		  hc_session_disconnect_callback (s);
+		  hc_session_disconnect (s);
 		  hc_session_t *parent = hc_session_get (
 		    hc_session->parent_index, hc_session->thread_index);
 		  parent->child_count--;
 		  if (parent->child_count == 0 &&
 		      parent->session_flags & HC_S_FLAG_IS_CLOSED)
-		    hc_session_disconnect_callback (session_get (
-		      parent->http_session_index, parent->thread_index));
+		    hc_session_disconnect (
+		      session_get (parent->http_session_index, parent->thread_index));
 		}
 	    }
 	  else
 	    {
-	      HTTP_DBG (1, "hc_session [%u]%u doing another repeat",
-			hc_session->thread_index, hc_session->session_index);
+	      HC_DBG ("hc_session [%u]%u doing another repeat", hc_session->thread_index,
+		      hc_session->session_index);
 	      send_err = hc_request (s, wrk, hc_session);
 	      if (send_err)
 		clib_warning ("failed to send request, error %d", send_err);
@@ -921,7 +960,7 @@ done:
 	    default:
 	      vlib_process_signal_event_mt (
 		wrk->vlib_main, hcm->cli_node_index, HC_REPLY_RECEIVED, 0);
-	      hc_session_disconnect_callback (s);
+	      hc_session_disconnect (s);
 	      break;
 	    }
 	}
@@ -929,7 +968,7 @@ done:
 	{
 	  vlib_process_signal_event_mt (wrk->vlib_main, hcm->cli_node_index,
 					HC_REPLY_RECEIVED, 0);
-	  hc_session_disconnect_callback (s);
+	  hc_session_disconnect (s);
 	}
     }
   return 0;
@@ -968,7 +1007,7 @@ hc_tx_callback (session_t *s)
 static void
 hc_ho_cleanup_callback (session_t *s)
 {
-  HTTP_DBG (1, "ho index %u", s->opaque);
+  HC_DBG ("ho index %u", s->opaque);
   hc_worker_t *wrk = hc_worker_get (transport_cl_thread ());
   pool_put_index (wrk->sessions, s->opaque);
 }
@@ -1100,13 +1139,15 @@ hc_get_event (vlib_main_t *vm)
   hc_main_t *hcm = &hc_main;
   uword event_type, *event_data = 0;
   clib_error_t *err = NULL;
-  u64 event_timeout;
+  f64 event_timeout;
   hc_worker_t *wrk;
   hc_session_t *hc_session;
 
-  event_timeout = hcm->timeout ? hcm->timeout : 10;
+  /* set event timeout 1 second longer than http timeout to prevent race and get more accurate error
+   * (failed connect or transport closed) */
+  event_timeout = hcm->timeout + 1.;
   if (event_timeout == hcm->duration)
-    event_timeout += 5;
+    event_timeout += 5.;
   vlib_process_wait_for_event_or_clock (vm, event_timeout);
   event_type = vlib_process_get_events (vm, &event_data);
   hc_get_req_stats (vm);
@@ -1232,6 +1273,7 @@ hc_detach ()
   rv = vnet_application_detach (da);
   hcm->attached = 0;
   hcm->app_index = APP_INVALID_INDEX;
+  vnet_app_del_cert_key_pair (hcm->ckpair_index);
 
   return rv;
 }
@@ -1240,7 +1282,7 @@ static void
 hc_worker_cleanup (hc_worker_t *wrk)
 {
   hc_session_t *hc_session;
-  HTTP_DBG (1, "worker and worker sessions cleanup");
+  HC_DBG ("worker and worker sessions cleanup");
 
   vec_free (wrk->headers_buf);
   pool_foreach (hc_session, wrk->sessions)
@@ -1255,7 +1297,7 @@ hc_worker_cleanup (hc_worker_t *wrk)
 static void
 hc_cleanup ()
 {
-  HTTP_DBG (1, "cleanup");
+  HC_DBG ("cleanup");
   hc_main_t *hcm = &hc_main;
   hc_worker_t *wrk;
   hc_http_header_t *header;
@@ -1306,6 +1348,8 @@ hc_command_fn (vlib_main_t *vm, unformat_input_t *input,
   hcm->was_transport_closed = false;
   hcm->verbose = false;
   hcm->http_version = HTTP_VERSION_NA;
+  hcm->is_file = 0;
+  hcm->use_ptr = 0;
   hcm->allow_redirect = false;
   hcm->max_redirects = 10;
   hcm->redirect_count = 0;
@@ -1327,6 +1371,8 @@ hc_command_fn (vlib_main_t *vm, unformat_input_t *input,
     {
       if (unformat (line_input, "post"))
 	hcm->req_method = HTTP_REQ_POST;
+      else if (unformat (line_input, "put"))
+	hcm->req_method = HTTP_REQ_PUT;
       else if (unformat (line_input, "uri %s", &hcm->uri))
 	;
       else if (unformat (line_input, "data %v", &hcm->data))
@@ -1418,7 +1464,23 @@ hc_command_fn (vlib_main_t *vm, unformat_input_t *input,
       goto done;
     }
 
-  if (!hcm->data && hcm->req_method == HTTP_REQ_POST)
+  if (hcm->req_method == HTTP_REQ_PUT)
+    {
+      if (hcm->http_version != HTTP_VERSION_NA && hcm->http_version != HTTP_VERSION_1)
+	{
+	  err = clib_error_return (0, "put is only supported with http1");
+	  goto done;
+	}
+      hcm->http_version = HTTP_VERSION_1;
+
+      if (hcm->use_ptr)
+	{
+	  err = clib_error_return (0, "use-ptr is not supported with put");
+	  goto done;
+	}
+    }
+
+  if (!hcm->data && hc_req_method_has_body (hcm->req_method))
     {
       if (path)
 	{
@@ -1526,15 +1588,14 @@ done:
 
 VLIB_CLI_COMMAND (hc_command, static) = {
   .path = "http client",
-  .short_help =
-    "[post] uri http://<ip-addr>/<origin-form> "
-    "[data <form-urlencoded> | file <file-path>] [use-ptr] "
-    "[save-to <filename>] [header <Key:Value>] [verbose] "
-    "[timeout <seconds> (default = 10)] [repeat <count> | duration <seconds>] "
-    "[sessions <# of sessions>] [appns <app-ns> secret <appns-secret>] "
-    "[fifo-size <nM|G>] [private-segment-size <nM|G>] [prealloc-fifos <n>] "
-    "[max-body-size <nM|G>] [http1|http2|http3] [redirect] [max-redirects <n> "
-    "(default 10)]",
+  .short_help = "[post|put] uri http://<ip-addr>/<origin-form> "
+		"[data <form-urlencoded> | file <file-path>] [use-ptr] "
+		"[save-to <filename>] [header <Key:Value>] [verbose] "
+		"[timeout <seconds> (default = 10)] [repeat <count> | duration <seconds>] "
+		"[sessions <# of sessions>] [appns <app-ns> secret <appns-secret>] "
+		"[fifo-size <nM|G>] [private-segment-size <nM|G>] [prealloc-fifos <n>] "
+		"[max-body-size <nM|G>] [http1|http2|http3] [redirect] [max-redirects <n> "
+		"(default 10)]",
   .function = hc_command_fn,
   .is_mp_safe = 1,
 };

@@ -3,11 +3,11 @@
 import unittest
 from framework import VppTestCase
 from asfframework import VppTestRunner
+from vpp_papi import VppEnum
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 from scapy.layers.inet import IP, UDP
 from random import randint
-import re  # for finding counters in "sh errors" output
 
 
 class SFlowDropTestCase(VppTestCase):
@@ -29,6 +29,9 @@ class SFlowDropTestCase(VppTestCase):
             i.resolve_arp()  # resolve ARP, so that we know VPP MAC
 
     def tearDown(self):
+        self.vapi.sflow_enable_disable(hw_if_index=1, enable_disable=False)
+        self.vapi.sflow_enable_disable(hw_if_index=2, enable_disable=False)
+        self.vapi.sflow_drop_monitoring_set(drop_M=0)
         for i in self.pg_interfaces:
             i.admin_down()
             i.unconfig()
@@ -74,13 +77,12 @@ class SFlowDropTestCase(VppTestCase):
         return packets
 
     def get_sflow_counter(self, counter):
-        counters = self.vapi.cli("sh errors").split("\n")
-        for i in range(1, len(counters) - 1):
-            results = counters[i].split()
-            if results[1] == "sflow":
-                if re.search(counter, counters[i]) is not None:
-                    return int(results[0])
-        return None
+        # the plugin increments these counters on the "sflow" node even when a
+        # sample is dropped or egress-sampled, so read them all from there
+        try:
+            return self.get_node_counter("sflow", counter)
+        except KeyError:
+            return None
 
     def verify_sflow(self, count):
         ctr_pk_proc = "sflow packets processed"
@@ -112,9 +114,9 @@ class SFlowDropTestCase(VppTestCase):
         self.logger.info(ctr_dm_fail + "=" + str(dm_fail))
         self.assert_equal(pk_proc, count, ctr_pk_proc)
         self.assert_equal(pk_samp, count, ctr_pk_samp)
-        self.assert_equal(pk_drop, None, ctr_pk_drop)
+        self.assert_equal(pk_drop, 0, ctr_pk_drop)
         self.assert_equal(di_proc, 1, ctr_di_proc)
-        self.assert_equal(di_drop, None, ctr_di_drop)
+        self.assert_equal(di_drop, 0, ctr_di_drop)
         # sending to PSAMPLE or DROPMON will fail if not
         # running with root privileges. So do not insist
         # on these numbers:
@@ -147,3 +149,27 @@ class SFlowDropTestCase(VppTestCase):
         self.sleep(1.0)
         # verify sflow counters
         self.verify_sflow(count)
+
+    def test_punt(self):
+        self.enable_sflow_via_api()
+        punt = {
+            "type": VppEnum.vl_api_punt_type_t.PUNT_API_TYPE_L4,
+            "punt": {
+                "l4": {
+                    "af": VppEnum.vl_api_address_family_t.ADDRESS_IP4,
+                    "protocol": VppEnum.vl_api_ip_proto_t.IP_API_PROTO_UDP,
+                    "port": 1234,
+                }
+            },
+        }
+        self.vapi.set_punt(is_add=1, punt=punt)
+        pkt = (
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4)
+            / UDP(dport=1234)
+            / Raw(b"\xa5" * 100)
+        )
+        self.pg0.add_stream([pkt])
+        self.pg_start()
+        self.vapi.cli("show errors")
+        self.vapi.set_punt(is_add=0, punt=punt)

@@ -119,6 +119,21 @@ tcp_bytes_out (const tcp_connection_t * tc)
 		     tc->snd_nxt - tc->snd_una);
 }
 
+static_always_inline u32
+tcp_old_ack_wnd (const tcp_connection_t *tc)
+{
+  u64 data_sent, data_acked;
+  u32 outstanding;
+
+  /* bytes_out includes retransmissions. Subtract those and the currently outstanding sequence
+   * space to avoid accepting ACKs for data that has never been cumulatively acknowledged */
+  data_sent = tc->bytes_out >= tc->bytes_retrans ? tc->bytes_out - tc->bytes_retrans : 0;
+  outstanding = tc->snd_nxt - tc->snd_una;
+  data_acked = data_sent > outstanding ? data_sent - outstanding : 0;
+
+  return (u32) clib_min (data_acked, (u64) tc->snd_wnd_max);
+}
+
 /**
  * Our estimate of the number of bytes in flight (pipe size)
  */
@@ -136,20 +151,15 @@ tcp_flight_size (const tcp_connection_t * tc)
 }
 
 /**
- * Initial cwnd as per RFC5681
+ * Initial cwnd as per RFC 6928, min (10 * MSS, max (2 * MSS, 14600))
  */
 always_inline u32
-tcp_initial_cwnd (const tcp_connection_t * tc)
+tcp_initial_cwnd (const tcp_connection_t *tc)
 {
   if (tcp_cfg.initial_cwnd_multiplier > 0)
     return tcp_cfg.initial_cwnd_multiplier * tc->snd_mss;
 
-  if (tc->snd_mss > 2190)
-    return 2 * tc->snd_mss;
-  else if (tc->snd_mss > 1095)
-    return 3 * tc->snd_mss;
-  else
-    return 4 * tc->snd_mss;
+  return clib_min (TCP_IW_N_SEGMENTS * tc->snd_mss, clib_max (2 * tc->snd_mss, 14600));
 }
 
 /*
@@ -268,7 +278,7 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 			 u8 is_ip4, u8 is_nolookup)
 {
   u32 fib_index = vnet_buffer (b)->ip.fib_index;
-  int n_advance_bytes, n_data_bytes;
+  int n_advance_bytes, n_data_bytes, tcp_hdr_bytes;
   transport_connection_t *tc;
   tcp_header_t *tcp;
   u8 result = 0;
@@ -284,11 +294,12 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 	}
       tcp = ip4_next_header (ip4);
       vnet_buffer (b)->tcp.hdr_offset = (u8 *) tcp - (u8 *) ip4;
-      n_advance_bytes = (ip_hdr_bytes + tcp_header_bytes (tcp));
+      tcp_hdr_bytes = tcp_header_bytes (tcp);
+      n_advance_bytes = ip_hdr_bytes + tcp_hdr_bytes;
       n_data_bytes = clib_net_to_host_u16 (ip4->length) - n_advance_bytes;
 
       /* Length check. Checksum computed by ipx_local no need to compute again */
-      if (PREDICT_FALSE (n_data_bytes < 0))
+      if (PREDICT_FALSE ((tcp_hdr_bytes < (int) sizeof (*tcp)) | (n_data_bytes < 0)))
 	{
 	  *error = TCP_ERROR_LENGTH;
 	  return 0;
@@ -311,12 +322,11 @@ tcp_input_lookup_buffer (vlib_buffer_t * b, u8 thread_index, u32 * error,
 	}
       tcp = ip6_next_header (ip6);
       vnet_buffer (b)->tcp.hdr_offset = (u8 *) tcp - (u8 *) ip6;
-      n_advance_bytes = tcp_header_bytes (tcp);
-      n_data_bytes = clib_net_to_host_u16 (ip6->payload_length)
-	- n_advance_bytes;
-      n_advance_bytes += sizeof (ip6[0]);
+      tcp_hdr_bytes = tcp_header_bytes (tcp);
+      n_data_bytes = clib_net_to_host_u16 (ip6->payload_length) - tcp_hdr_bytes;
+      n_advance_bytes = tcp_hdr_bytes + sizeof (ip6[0]);
 
-      if (PREDICT_FALSE (n_data_bytes < 0))
+      if (PREDICT_FALSE ((tcp_hdr_bytes < (int) sizeof (*tcp)) | (n_data_bytes < 0)))
 	{
 	  *error = TCP_ERROR_LENGTH;
 	  return 0;
@@ -410,6 +420,8 @@ tcp_init_w_buffer (tcp_connection_t * tc, vlib_buffer_t * b, u8 is_ip4)
     tc->snd_wscale = tc->rcv_opts.wscale;
 
   tc->snd_wnd = clib_net_to_host_u16 (th->window) << tc->snd_wscale;
+  /* RFC 7323: SYN windows are never scaled. */
+  tc->snd_wnd_max = clib_net_to_host_u16 (th->window);
 }
 
 always_inline void

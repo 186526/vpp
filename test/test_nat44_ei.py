@@ -2,14 +2,16 @@
 
 import ipaddress
 import random
+import re
 import socket
 import struct
+import sys
 import unittest
 from io import BytesIO
 
 import scapy.compat
 from framework import VppTestCase, VppLoInterface
-from asfframework import VppTestRunner, tag_fixme_debian12, is_distro_debian12
+from asfframework import VppTestRunner
 from ipfix import IPFIX, Set, Template, Data, IPFIXDecoder
 from scapy.all import (
     bind_layers,
@@ -33,9 +35,10 @@ from scapy.packet import Raw
 from syslog_rfc5424_parser import SyslogMessage, ParseError
 from syslog_rfc5424_parser.constants import SyslogSeverity
 from util import ppp
-from vpp_ip_route import VppIpRoute, VppRoutePath
+from vpp_ip_route import VppIpRoute, VppIpTable, VppRoutePath
 from vpp_neighbor import VppNeighbor
 from vpp_papi import VppEnum
+from vpp_papi_exceptions import UnexpectedApiReturnValueError
 from config import config
 
 
@@ -78,6 +81,15 @@ class HANATStateSync(Packet):
 
 class MethodHolder(VppTestCase):
     """NAT create capture and verify method holder"""
+
+    # src/vnet/error.h: the retvals a cleanup step treats as already done
+    VNET_API_ERROR_NO_SUCH_ENTRY = -6
+    VNET_API_ERROR_FEATURE_ALREADY_DISABLED = -169
+    VNET_API_ERROR_FEATURE_ALREADY_ENABLED = -170
+    NAT44_EI_GONE_RETVALS = (
+        VNET_API_ERROR_NO_SUCH_ENTRY,
+        VNET_API_ERROR_FEATURE_ALREADY_DISABLED,
+    )
 
     @property
     def config_flags(self):
@@ -913,7 +925,6 @@ def get_nat44_ei_in2out_worker_index(ip, vpp_worker_count):
     return 1 + h % vpp_worker_count
 
 
-@tag_fixme_debian12
 @unittest.skipIf("nat" in config.excluded_plugins, "Exclude NAT plugin tests")
 class TestNAT44EI(MethodHolder):
     """NAT44EI Test Cases"""
@@ -924,8 +935,6 @@ class TestNAT44EI(MethodHolder):
     @classmethod
     def setUpClass(cls):
         super(TestNAT44EI, cls).setUpClass()
-        if is_distro_debian12 == True and not hasattr(cls, "vpp"):
-            return
         cls.vapi.cli("set log class nat44-ei level debug")
 
         cls.tcp_port_in = 6303
@@ -1978,7 +1987,7 @@ class TestNAT44EI(MethodHolder):
         if_idx = self.pg0.sw_if_index
         self.assertEqual(
             after[:, if_idx].sum() - cnt[:, if_idx].sum(),
-            2 + (1 if self.vpp_worker_count > 0 else 0),
+            2 + (1 if self.get_vpp_worker_count() > 0 else 0),
         )
 
     def test_hairpinning2(self):
@@ -2273,7 +2282,7 @@ class TestNAT44EI(MethodHolder):
         if_idx = self.pg0.sw_if_index
         self.assertEqual(
             after[:, if_idx].sum() - cnt[:, if_idx].sum(),
-            2 + (1 if self.vpp_worker_count > 0 else 0),
+            2 + (1 if self.get_vpp_worker_count() > 0 else 0),
         )
 
     def test_interface_addr(self):
@@ -2505,7 +2514,7 @@ class TestNAT44EI(MethodHolder):
         )
 
         max_sessions_per_thread = self.max_translations
-        max_sessions = max(1, self.vpp_worker_count) * max_sessions_per_thread
+        max_sessions = max(1, self.get_vpp_worker_count()) * max_sessions_per_thread
 
         pkts = []
         for i in range(0, max_sessions):
@@ -2620,7 +2629,7 @@ class TestNAT44EI(MethodHolder):
         self.pg_start()
         capture = self.pg1.get_capture(1)
         self.assertTrue(capture[0].haslayer(ARP))
-        self.assertTrue(capture[0][ARP].op, ARP.is_at)
+        self.assertEqual(capture[0][ARP].op, ARP.is_at)
 
         # 1:1 NAT address
         p = Ether(src=self.pg1.remote_mac, dst="ff:ff:ff:ff:ff:ff") / ARP(
@@ -2634,7 +2643,7 @@ class TestNAT44EI(MethodHolder):
         self.pg_start()
         capture = self.pg1.get_capture(1)
         self.assertTrue(capture[0].haslayer(ARP))
-        self.assertTrue(capture[0][ARP].op, ARP.is_at)
+        self.assertEqual(capture[0][ARP].op, ARP.is_at)
 
         # send ARP to non-NAT44EI interface
         p = Ether(src=self.pg2.remote_mac, dst="ff:ff:ff:ff:ff:ff") / ARP(
@@ -3226,7 +3235,7 @@ class TestNAT44EI(MethodHolder):
             self.logger.error(ppp("Unexpected or invalid packet:", p))
             raise
 
-        if self.vpp_worker_count > 1:
+        if self.get_vpp_worker_count() > 1:
             node = "nat44-ei-handoff-classify"
         else:
             node = "nat44-ei-classify"
@@ -3293,9 +3302,11 @@ class TestNAT44EI(MethodHolder):
             sw_if_index=self.pg1.sw_if_index, is_add=1
         )
 
-        self.frag_in_order(proto=IP_PROTOS.tcp)
-        self.frag_in_order(proto=IP_PROTOS.udp)
-        self.frag_in_order(proto=IP_PROTOS.icmp)
+        # The random external port may legitimately equal the internal port.
+        # Address translation and the reverse path prove the mapping works.
+        self.frag_in_order(proto=IP_PROTOS.tcp, ignore_port=True)
+        self.frag_in_order(proto=IP_PROTOS.udp, ignore_port=True)
+        self.frag_in_order(proto=IP_PROTOS.icmp, ignore_port=True)
 
     def test_frag_forwarding(self):
         """NAT44EI forwarding fragment test"""
@@ -3327,7 +3338,8 @@ class TestNAT44EI(MethodHolder):
     def test_reass_hairpinning(self):
         """NAT44EI fragments hairpinning"""
 
-        server_addr = self.pg0.remote_hosts[1].ip4
+        server = self.pg0.remote_hosts[1]
+        server_addr = server.ip4
         host_in_port = random.randint(1025, 65535)
         server_in_port = random.randint(1025, 65535)
         server_out_port = random.randint(1025, 65535)
@@ -3340,6 +3352,12 @@ class TestNAT44EI(MethodHolder):
         self.vapi.nat44_ei_interface_add_del_feature(
             sw_if_index=self.pg1.sw_if_index, is_add=1
         )
+        # nat44-ei-hairpinning names the translated address inside the IP
+        # header only for a fragment that does not carry the L4 header, then
+        # sends it to ip4-lookup like every other translated packet. pg0
+        # holds a neighbour only for its first remote host, so the translated
+        # fragments reach ip4-glean without this.
+        self.vapi.ip_neighbor_add_del(self.pg0.sw_if_index, server.mac, server_addr)
         # add static mapping for server
         self.nat44_add_static_mapping(
             server_addr,
@@ -3391,9 +3409,11 @@ class TestNAT44EI(MethodHolder):
             sw_if_index=self.pg1.sw_if_index, is_add=1
         )
 
-        self.frag_out_of_order(proto=IP_PROTOS.tcp)
-        self.frag_out_of_order(proto=IP_PROTOS.udp)
-        self.frag_out_of_order(proto=IP_PROTOS.icmp)
+        # The random external port may legitimately equal the internal port.
+        # Address translation and the reverse path prove the mapping works.
+        self.frag_out_of_order(proto=IP_PROTOS.tcp, ignore_port=True)
+        self.frag_out_of_order(proto=IP_PROTOS.udp, ignore_port=True)
+        self.frag_out_of_order(proto=IP_PROTOS.icmp, ignore_port=True)
 
     def test_port_restricted(self):
         """NAT44EI Port restricted NAT44EI (MAP-E CE)"""
@@ -3755,14 +3775,14 @@ class TestNAT44EI(MethodHolder):
 
         # first choose a thread index which is correct for IP
         thread_index = get_nat44_ei_in2out_worker_index(
-            self.pg0.remote_ip4, self.vpp_worker_count
+            self.pg0.remote_ip4, self.get_vpp_worker_count()
         )
 
         # now pick a port which is correct for given thread
-        port_per_thread = int((0xFFFF - 1024) / max(1, self.vpp_worker_count))
+        port_per_thread = int((0xFFFF - 1024) / max(1, self.get_vpp_worker_count()))
         self.tcp_port_out = 1024 + random.randint(1, port_per_thread)
         self.udp_port_out = 1024 + random.randint(1, port_per_thread)
-        if self.vpp_worker_count > 0:
+        if self.get_vpp_worker_count() > 0:
             self.tcp_port_out += port_per_thread * (thread_index - 1)
             self.udp_port_out += port_per_thread * (thread_index - 1)
 
@@ -4069,6 +4089,419 @@ class TestNAT44EI(MethodHolder):
         nat44_ei_config = self.vapi.nat44_ei_show_running_config()
         # a nonzero default should be reported for user_sessions
         self.assertNotEqual(nat44_ei_config.user_sessions, 0)
+
+    def nat44_ei_hi_fib_locks(self, table_id):
+        """Return the nat44-ei-hi FIB lock count of the given IP4 table"""
+        # The count is parsed from the "locks:[...]" field that
+        # format_ip4_fib_table in src/vnet/fib/ip4_fib.c prints for every
+        # nonzero lock source of the table, so the field names printed there
+        # are part of this helper's contract. Only the nat44-ei-hi source is
+        # matched, so the FIB_SOURCE_API lock VppIpTable takes when it creates
+        # the table is not part of the returned count. nat44-ei-hi is a plugin
+        # source, so fib_table_lock_inc moves it by one. A plugin source the
+        # table holds no reference to is left out of the field, so an absent
+        # name is a count of zero.
+        table = self.vapi.cli("show ip fib table %d" % table_id)
+        locks = re.search(r"locks:\[(.*)\]", table)
+        if not locks:
+            raise AssertionError(
+                "no nat44-ei-hi lock count in show ip fib table %d output:\n%s"
+                % (table_id, table)
+            )
+        match = re.search(r"(?:^|, )nat44-ei-hi:(\d+)", locks.group(1))
+        return int(match.group(1)) if match else 0
+
+    def nat44_ei_api_tolerating(self, api_function, ignored_retvals, **kwargs):
+        """Call an API whose refused retval means the cleanup has nothing to do"""
+        # inside a cleanup the state is whatever the failed test left, so a
+        # retval saying the feature is already gone must not abort the rest
+        reply = api_function(**kwargs)
+        retval = getattr(reply, "retval", 0)
+        if retval not in ignored_retvals:
+            self.assertEqual(
+                retval, 0, "%s returned %d" % (api_function.__name__, retval)
+            )
+
+    def nat44_ei_plugin_disable_if_enabled(self):
+        """Disable the plugin, treating an already disabled plugin as done"""
+        self.nat44_ei_api_tolerating(
+            self.vapi.nat44_ei_plugin_enable_disable,
+            (self.VNET_API_ERROR_FEATURE_ALREADY_DISABLED,),
+            sessions=self.max_translations,
+            users=self.max_users,
+            enable=0,
+        )
+
+    def nat44_ei_plugin_enable_if_disabled(
+        self, inside_vrf=0, outside_vrf=0, plugin_state_retvals=None
+    ):
+        """Enable the plugin on the given tables, treating an enabled one as done"""
+        # the tables handed to the enable are the ones its later disable
+        # releases, so an enable that finds the plugin running is the one
+        # whose tables are already locked and needs no new pair
+        if plugin_state_retvals is None:
+            plugin_state_retvals = (
+                self.VNET_API_ERROR_FEATURE_ALREADY_DISABLED,
+                self.VNET_API_ERROR_FEATURE_ALREADY_ENABLED,
+            )
+        self.nat44_ei_api_tolerating(
+            self.vapi.nat44_ei_plugin_enable_disable,
+            plugin_state_retvals,
+            sessions=self.max_translations,
+            users=self.max_users,
+            inside_vrf=inside_vrf,
+            outside_vrf=outside_vrf,
+            enable=1,
+        )
+
+    def nat44_ei_pool_addresses(self):
+        """Return the (address, table id) pairs the plugin holds as pool addresses"""
+        # show nat44 ei addresses prints each address followed by its table
+        # id, or "tenant VRF independent" for one bound to no table, so the
+        # output names the table nat44_ei_add_address bound the address to
+        output = self.vapi.cli("show nat44 ei addresses")
+        return re.findall(
+            r"^(\d+\.\d+\.\d+\.\d+)\n"
+            r"(?:  tenant VRF: (\d+)|  tenant VRF independent)",
+            output,
+            re.MULTILINE,
+        )
+
+    def nat44_ei_require_unlocked(self, table_id):
+        """Log the nat44-ei-hi lock count of the table, then require it zero"""
+        # the count is read before it is asserted so the CI log names the
+        # table and how many references the plugin left behind
+        locks = self.nat44_ei_hi_fib_locks(table_id)
+        if locks:
+            self.logger.info(
+                "table %d retains %d nat44-ei-hi FIB lock(s)" % (table_id, locks)
+            )
+        self.assertEqual(
+            locks, 0, "table %d retains %d nat44-ei-hi FIB lock(s)" % (table_id, locks)
+        )
+
+    def nat44_ei_leave_nat_tables(self):
+        """Move the two test interfaces back to the default IP4 table"""
+        # ip_table_bind refuses the move while an interface still carries an
+        # address, so this runs after the addresses are detached; ip4_table_id
+        # is cleared only on a successful move, so an interface that stayed in
+        # its table keeps that table from being released below
+        for pg_interface in (self.pg0, self.pg1):
+            reply = self.vapi.sw_interface_set_table(
+                sw_if_index=pg_interface.sw_if_index, vrf_id=0
+            )
+            # anything but a clean move leaves the interface where it is, so a
+            # table that still carries its address is not released below
+            if getattr(reply, "retval", 0):
+                self.logger.info(
+                    "%s stays in table %d: move returned %d"
+                    % (
+                        pg_interface.name,
+                        pg_interface.ip4_table_id,
+                        getattr(reply, "retval", 0),
+                    )
+                )
+            else:
+                pg_interface.ip4_table_id = 0
+
+    def nat44_ei_record_table(self, pg_interface):
+        """Record the IP4 table VPP reports for the interface, requiring table 0"""
+        # ip4_table_id is the test's copy of the table the interface is in, and
+        # a move made without set_table_ip4, such as one a table delete makes
+        # for an interface still bound to it, leaves the copy naming the table
+        # the interface has left; reading the table back keeps the copy true
+        # and the assertion makes the caller's expectation part of the check
+        table_id = self.vapi.sw_interface_get_table(
+            sw_if_index=pg_interface.sw_if_index
+        ).vrf_id
+        self.assertEqual(
+            table_id,
+            0,
+            "%s did not leave its table: VPP reports table %d"
+            % (pg_interface.name, table_id),
+        )
+        pg_interface.ip4_table_id = table_id
+
+    def nat44_ei_remove_interface_features(self):
+        """Remove every interface feature the plugin still carries"""
+        features = {i.sw_if_index: i.flags for i in self.vapi.nat44_ei_interface_dump()}
+        for details in self.vapi.vpp.details_iter(
+            self.vapi.nat44_ei_output_interface_get
+        ):
+            self.nat44_ei_api_tolerating(
+                self.vapi.nat44_ei_add_del_output_interface,
+                self.NAT44_EI_GONE_RETVALS,
+                sw_if_index=details.sw_if_index,
+                is_add=0,
+            )
+        for sw_if_index, flags in features.items():
+            self.nat44_ei_api_tolerating(
+                self.vapi.nat44_ei_interface_add_del_feature,
+                self.NAT44_EI_GONE_RETVALS,
+                sw_if_index=sw_if_index,
+                flags=flags,
+                is_add=0,
+            )
+
+    def test_plugin_enable_disable_fib_locks(self):
+        """NAT44EI enable and disable release the inside and outside FIB locks"""
+
+        inside_vrf = 100
+        outside_vrf = 200
+        inside_flags = self.config_flags.NAT44_EI_IF_INSIDE
+        outside_flags = self.config_flags.NAT44_EI_IF_OUTSIDE
+        table_ids = (inside_vrf, outside_vrf)
+        nat_interfaces = (
+            (self.pg0, inside_vrf, inside_flags),
+            (self.pg1, outside_vrf, outside_flags),
+        )
+        # the plugin reports its state rather than refusing a repeat request
+        plugin_state_retvals = (
+            self.VNET_API_ERROR_FEATURE_ALREADY_DISABLED,
+            self.VNET_API_ERROR_FEATURE_ALREADY_ENABLED,
+        )
+
+        def plugin_set(enable):
+            # the VRFs are explicit because defaultmapping in
+            # vpp_papi_provider.py has no entry for this message, so a call
+            # without them would enable the plugin on table 0 for both sides
+            self.nat44_ei_api_tolerating(
+                self.vapi.nat44_ei_plugin_enable_disable,
+                plugin_state_retvals,
+                sessions=self.max_translations,
+                users=self.max_users,
+                inside_vrf=inside_vrf,
+                outside_vrf=outside_vrf,
+                enable=enable,
+            )
+
+        try:
+            # setUp enables the plugin on VRFs 0 and 0, which would answer the
+            # first enable below with FEATURE_ALREADY_ENABLED and leave tables
+            # 100 and 200 never locked by the plugin
+            plugin_set(enable=0)
+            for table_id in table_ids:
+                VppIpTable(self, table_id, register=False).add_vpp_config()
+
+            # the enable resolves its inside and outside VRFs, and translation
+            # needs the interfaces configured before it, so move them once
+            for pg_interface, table_id, _ in nat_interfaces:
+                pg_interface.unconfig_ip4()
+                pg_interface.set_table_ip4(table_id)
+                # set_table_ip4 records the table whether the move succeeded;
+                # the table read back from VPP decides what ip4_table_id holds
+                pg_interface.ip4_table_id = self.vapi.sw_interface_get_table(
+                    sw_if_index=pg_interface.sw_if_index
+                ).vrf_id
+                self.assertEqual(
+                    pg_interface.ip4_table_id,
+                    table_id,
+                    "%s not in table %d" % (pg_interface.name, table_id),
+                )
+                pg_interface.config_ip4()
+                pg_interface.resolve_arp()
+
+            # the plugin is disabled here and nat44_ei_add_address refuses that
+            # state, so the address is added after each cycle's enable and is
+            # gone after each cycle's disable, which deletes it along with
+            # everything else the plugin holds
+            for cycle in range(2):
+                plugin_set(enable=1)
+                # nat44_ei_plugin_enable takes exactly one fib_src_hi lock per
+                # table (nat44_ei.c:524-529), and the helper reads only that
+                # source, so one is the only count an enable can leave
+                for table_id in table_ids:
+                    self.assertEqual(
+                        self.nat44_ei_hi_fib_locks(table_id),
+                        1,
+                        "cycle %d: table %d not locked once" % (cycle, table_id),
+                    )
+
+                # nat44_ei_plugin_disable deletes every pool address through
+                # nat44_ei_del_addresses, so each cycle adds its own. The
+                # inside table is the tenant one: nat44_ei_alloc_default_cb
+                # hands an address out only when its fib_index is the ingress
+                # interface's table (nat44_ei.c:1859), and the ingress lookup
+                # reads the inside interface's table (nat44_ei_in2out.c:1350),
+                # so an address bound to the outside table is never allocated
+                # and the packet leaves slow_path at out of ports. The
+                # helper's default, ~0, leaves the address tenant VRF
+                # independent, which every tenant matches (nat44_ei.c:1877)
+                self.nat44_add_address(self.nat_addr, vrf_id=inside_vrf)
+                self.assertEqual(
+                    self.nat44_ei_pool_addresses(),
+                    [(self.nat_addr, str(inside_vrf))],
+                    "cycle %d: pool address missing or not in table %d"
+                    % (cycle, inside_vrf),
+                )
+                # nat44_ei_add_address answers a second add of the same address
+                # with VALUE_EXIST, and the caller of this helper expects zero.
+                # This add names no tenant, so it takes no nat44-ei-low lock,
+                # and the duplicate check runs before anything is added, so the
+                # refusal leaves no second address and no lock the disable
+                # below would be read for
+                self.assertRaises(
+                    UnexpectedApiReturnValueError,
+                    self.nat44_add_address,
+                    self.nat_addr,
+                )
+
+                for pg_interface, _, flags in nat_interfaces:
+                    self.vapi.nat44_ei_interface_add_del_feature(
+                        sw_if_index=pg_interface.sw_if_index, flags=flags, is_add=1
+                    )
+                # translated while both tables are locked, not after
+                pkts = self.create_stream_in(self.pg0, self.pg1)
+                self.pg0.add_stream(pkts)
+                self.pg_enable_capture([self.pg1])
+                self.pg_start()
+                capture = self.pg1.get_capture(len(pkts))
+                self.verify_capture_out(capture, nat_ip=self.nat_addr)
+
+                # nat44_ei_del_interface rejects a disabled plugin, so the
+                # features go first; each cycle's disable then deletes the
+                # address this cycle added and unlocks the two tables
+                self.nat44_ei_remove_interface_features()
+                plugin_set(enable=0)
+                # nat44_ei_plugin_disable releases exactly the fib_src_hi lock
+                # the enable took (nat44_ei.c:1309-1310), so the table carries
+                # none of that source once the disable returns
+                for table_id in table_ids:
+                    self.assertEqual(
+                        self.nat44_ei_hi_fib_locks(table_id),
+                        0,
+                        "cycle %d: table %d still locked" % (cycle, table_id),
+                    )
+
+            # TestNAT44EI.tearDown disables the plugin and expects it enabled,
+            # and an enable names no VRFs here, so it locks table 0 like the
+            # setUp enable; naming tables 100 and 200 would take the very
+            # references this test has just proved released
+            self.plugin_enable()
+
+        finally:
+            # the cleanup runs after an arbitrary failure, so each step runs
+            # even when an earlier one raises, and the first problem is only
+            # raised when the test body itself passed, so it cannot mask it
+            problem = []
+            # sys.exc_info() still holds the propagating exception while
+            # finally runs after the test body raised, and is empty when the
+            # body returned normally
+            body_failed = sys.exc_info()[0] is not None
+
+            def attempt(step, action):
+                try:
+                    action()
+                except Exception as e:  # noqa: BLE001 - reported at the end
+                    problem.append("%s: %r" % (step, e))
+
+            # a disable deletes every pool address and every interface feature
+            # and releases the two table locks, so it runs whenever the plugin
+            # is on; nat44_ei_plugin_disable rejects a disabled plugin with
+            # -169, which is what this tolerates when a cycle already disabled it
+            attempt("disable plugin", self.nat44_ei_plugin_disable_if_enabled)
+            # every pool address and every interface feature is gone, and the
+            # plugin holds one lock fewer on each table than it held while it
+            # was on
+            attempt(
+                "require no pool address",
+                lambda: self.assertEqual(self.nat44_ei_pool_addresses(), []),
+            )
+            attempt(
+                "require no interface feature",
+                lambda: self.assertEqual(list(self.vapi.nat44_ei_interface_dump()), []),
+            )
+            # the plugin is off and holds nothing, so the steps below reach no
+            # API that the disabled plugin would answer with -169
+
+            # an interface address is deleted in the table the interface is in
+            # at that moment, and the move back to table 0 is refused while one
+            # is present, so every address is detached first and every
+            # interface moves only after that; both are no-ops for an interface
+            # whose address the body already took away, which is why the state
+            # below is read back rather than assumed
+            for pg_interface, _, _ in nat_interfaces:
+                attempt("detach %s" % pg_interface.name, pg_interface.unconfig_ip4)
+            attempt("leave nat table", self.nat44_ei_leave_nat_tables)
+            # the body recorded the table it moved each interface into, and
+            # the moves above are the only thing that changes it, so both are
+            # set to the table 0 a successful move leaves; the restore below
+            # then puts the addresses back in the table it names rather than
+            # in one the interface has left
+            for pg_interface, _, _ in nat_interfaces:
+                attempt(
+                    "record the table %s left" % pg_interface.name,
+                    lambda pg_interface=pg_interface: self.nat44_ei_record_table(
+                        pg_interface
+                    ),
+                )
+            # the delete reaches fib_table_unlock with FIB_SOURCE_API, which
+            # destroys the table once no source holds a lock, and a source that
+            # still held one would keep the table alive; the count is read
+            # here, while the table is there, because the helper raises rather
+            # than reading zero when the show prints no locks field
+            for table_id in table_ids:
+                attempt(
+                    "require table %d without a plugin lock" % table_id,
+                    lambda table_id=table_id: self.nat44_ei_require_unlocked(table_id),
+                )
+            for table_id in table_ids:
+                attempt(
+                    "delete table %d" % table_id,
+                    lambda table_id=table_id: VppIpTable(
+                        self, table_id, register=False
+                    ).remove_vpp_config(),
+                )
+                # ip4_show_fib skips every table whose id differs from the one
+                # asked for and returns 0 without printing anything
+                # (src/vnet/fib/ip4_fib.c:318-460), so a deleted table answers
+                # the show with an empty reply instead of a CLI error; every
+                # interface left the table before the delete, so the delete
+                # meets none to move off it
+                attempt(
+                    "require table %d gone" % table_id,
+                    lambda table_id=table_id: self.assertEqual(
+                        self.vapi.cli("show ip fib table %d" % table_id),
+                        "",
+                        "table %d still listed after its delete" % table_id,
+                    ),
+                )
+            # the interfaces are in table 0 and their records above say so, so
+            # the addresses go back where setUp had them
+            for pg_interface, _, _ in nat_interfaces:
+                attempt("restore %s" % pg_interface.name, pg_interface.config_ip4)
+                attempt("resolve arp %s" % pg_interface.name, pg_interface.resolve_arp)
+            # TestNAT44EI.tearDown disables the plugin and expects it enabled,
+            # and an enable names no VRFs here, so it locks table 0 like the
+            # setUp enable; naming tables 100 and 200 would take the very
+            # references this test has just proved released
+            attempt(
+                "enable plugin",
+                lambda: self.nat44_ei_plugin_enable_if_disabled(
+                    plugin_state_retvals=(self.VNET_API_ERROR_FEATURE_ALREADY_ENABLED,)
+                ),
+            )
+            # nat44_ei_show_running_config reports no field that says whether
+            # the plugin is on: its flags carry only the static-mapping-only,
+            # connection-tracking and out2in-dpo bits
+            # (src/plugins/nat/nat44-ei/nat44_ei_api.c:23-58), so the session
+            # limit the enable recorded is read instead; the disable zeroes
+            # that copy of the config (nat44_ei.c:1304), so the limit is
+            # reported only while the plugin is on
+            attempt(
+                "require plugin enabled",
+                lambda: self.assertEqual(
+                    self.vapi.nat44_ei_show_running_config().sessions,
+                    self.max_translations,
+                    "running config reports no session limit after the enable",
+                ),
+            )
+            if problem:
+                message = "cleanup failed: %s" % "; ".join(problem)
+                if body_failed:
+                    self.logger.error(message)
+                else:
+                    raise AssertionError(message)
 
     def test_delete_interface(self):
         """NAT44EI delete nat interface"""

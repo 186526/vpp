@@ -40,24 +40,58 @@ node_set_elog_name (vlib_main_t * vm, uword node_index)
     elog_string (vlib_get_elog_main (), "%v%c", n->name, 0);
 }
 
+/* A reader may hold the node name without the worker barrier, as
+ * vlib_error_counts_get does while it copies it, so the name is exchanged
+ * rather than freed in place. The copy runs under vlib_error_desc_lock, which
+ * this holds while it exchanges the name, and the previous name is retired
+ * into a list that the next section of the name lock frees, after every
+ * reader that could still hold it has copied it. */
 void
 vlib_node_rename (vlib_main_t * vm, u32 node_index, char *fmt, ...)
 {
   va_list va;
   vlib_node_main_t *nm = &vm->node_main;
   vlib_node_t *n = vlib_get_node (vm, node_index);
+  u8 *old_name, *name;
+  u8 names_locked;
 
   va_start (va, fmt);
-  hash_unset (nm->node_by_name, n->name);
-  vec_free (n->name);
-  n->name = va_format (0, fmt, &va);
+  name = va_format (0, fmt, &va);
   va_end (va);
+
+  vlib_error_desc_lock_get ();
+
+  names_locked = vlib_node_name_lock_get ();
+
+  /* Names retired by earlier renames go first, unless a section this call
+   * reached retired them itself. Whichever they are, their section has
+   * ended, and no reader of a name retired outside this call's own section
+   * can still be copying it. */
+  if (names_locked && !vlib_node_name_waiting_in_section ())
+    vlib_node_name_reap ();
+
+  old_name = n->name;
+  n->name = name;
+  hash_unset (nm->node_by_name, old_name);
   hash_set (nm->node_by_name, n->name, n->index);
 
   node_set_elog_name (vm, node_index);
 
-  /* Propagate the change to all worker threads */
+  /* Propagate the change to all worker threads. A core registered between
+   * this and the update sees the new name. */
   vlib_worker_thread_node_runtime_update ();
+
+  /* Read by a barrier-free reader until it has copied the new name. */
+  vlib_node_name_retire (node_index, old_name);
+
+  vlib_error_desc_lock_put ();
+
+  if (!names_locked || !vlib_node_name_lock_put ())
+    return;
+
+  /* A name retired here is freed by the next rename outside the section this
+   * call reached, never by one inside it. */
+  vlib_node_name_section_ended ();
 }
 
 static void
@@ -110,6 +144,10 @@ vlib_node_runtime_update (vlib_main_t * vm, u32 node_index, u32 next_index)
   next_node = vlib_get_node (vm, node->next_nodes[next_index]);
   nf = nm->next_frames + r->next_frame_index + next_index;
   nf->node_runtime_index = next_node->runtime_index;
+  if (next_node->flags & VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH)
+    nf->flags |= VLIB_FRAME_NO_FREE_AFTER_DISPATCH;
+  else
+    nf->flags &= ~VLIB_FRAME_NO_FREE_AFTER_DISPATCH;
 
   vlib_worker_thread_node_runtime_update ();
 }
@@ -499,6 +537,7 @@ vlib_register_node (vlib_main_t *vm, vlib_node_registration_t *r, char *fmt,
 	p = clib_mem_alloc_aligned (sizeof (p[0]), CLIB_CACHE_LINE_BYTES);
 	clib_memset (p, 0, sizeof (p[0]));
 	p->log2_n_stack_bytes = log2_n_stack_bytes;
+	p->stop_timer_handle = ~0;
 
 	p->stack = clib_mem_vm_map_stack (1ULL << log2_n_stack_bytes,
 					  CLIB_MEM_PAGE_SZ_DEFAULT,
@@ -646,6 +685,7 @@ vlib_register_all_static_nodes (vlib_main_t * vm)
 
   static vlib_node_registration_t null_node_reg = {
     .function = null_node_fn,
+    .flags = VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH,
     .vector_size = sizeof (u32),
     .n_errors = 1,
     .error_strings = null_node_error_strings,
@@ -688,6 +728,19 @@ vlib_node_get_nodes (vlib_main_t * vm, u32 max_threads, int include_stats,
     }
 
   threads_to_serialize = clib_min (max_threads, vec_len (stat_vms));
+
+  /*
+   * max_threads is a thread count, so 0 means "serialize no threads".
+   * Decrementing a zero count would wrap to ~0 and size the vector for
+   * 2^32 pointers (tens of GB), failing the allocation.
+   */
+  if (threads_to_serialize == 0)
+    {
+      vec_reset_length (node_dups);
+      *node_dupsp = node_dups;
+      *stat_vmsp = stat_vms;
+      return;
+    }
 
   vec_validate (node_dups, threads_to_serialize - 1);
 

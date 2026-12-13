@@ -113,12 +113,39 @@ def filelist_from_git_grep(filename):
     return filelist
 
 
+def filelist_from_renames(pattern):
+    """Returns the old paths of api files renamed to a path matching
+    pattern. --no-renames lists both sides of a rename, but the pattern
+    filter then drops an old path outside the src tree, and no CRCs are
+    compared across the rename."""
+    git_cmd = "git diff -M --name-status --diff-filter=R HEAD~1.."
+    try:
+        res = check_output(git_cmd, shell=True)
+    except CalledProcessError:
+        return []
+
+    old_paths = []
+    for line in res.decode("ascii").split("\n"):
+        fields = line.split("\t")
+        if len(fields) < 3:
+            continue
+        old_path, new_path = fields[1], fields[2]
+        if not old_path.endswith(".api") or not new_path.endswith(".api"):
+            continue
+        if not re.search(pattern, new_path):
+            continue
+        old_paths.append(old_path)
+    return old_paths
+
+
 def filelist_from_patchset(pattern):
     """Returns list of api files in changeset and the list of api
     files they import."""
     filelist = []
+    # --no-renames: rename detection reports only the new path, which leaves the
+    # old path out of the list and its old CRCs out of the comparison
     git_cmd = (
-        "((git diff HEAD~1.. --name-only;git ls-files -m) | "
+        "((git diff --no-renames HEAD~1.. --name-only;git ls-files -m) | "
         'sort -u | grep "\\.api$")'
     )
     try:
@@ -136,6 +163,9 @@ def filelist_from_patchset(pattern):
         filelist.append(line)
         imported_files.extend(filelist_from_git_grep(os.path.basename(line)))
 
+    # A rename into the src tree keeps only its new path in the list above,
+    # so add the old path to compare the CRCs on both sides of the rename
+    filelist.extend(filelist_from_renames(pattern))
     filelist.extend(imported_files)
     return set(filelist)
 
@@ -230,13 +260,16 @@ def check_patchset():
     oldcrcs = {}
     newcrcs = {}
     for filename in files:
-        # Ignore files that have version < 1.0.0
-        _ = crc_from_apigen(None, filename)
-        # Ignore removed files
-        if isinstance(_, set) == 0:
-            if isinstance(_, set) == 0 and _["_version"]["major"] == "0":
+        new_file_crcs = crc_from_apigen(None, filename)
+        # A set means the file no longer exists on disk, so only its CRCs at
+        # the revision are collected, below, and the removal is reported
+        if not isinstance(new_file_crcs, set):
+            # Ignore files that have version < 1.0.0. A file without a version
+            # directive reports the int 0 rather than "0", and is still checked
+            version = new_file_crcs.get("_version", {}).get("major")
+            if version == "0":
                 continue
-            newcrcs.update(_)
+            newcrcs.update(new_file_crcs)
 
         oldcrcs.update(crc_from_apigen(revision, filename))
 

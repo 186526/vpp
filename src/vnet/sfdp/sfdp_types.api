@@ -2,7 +2,7 @@
  * Copyright (c) 2025 Cisco Systems, Inc.
  */
 
-option version = "0.0.1";
+option version = "1.0.0";
 import "vnet/ip/ip_types.api";
 
 enum sfdp_session_direction : u8
@@ -34,6 +34,7 @@ enum sfdp_session_type : u8
   SFDP_API_SESSION_TYPE_IP6 = 1,
   SFDP_API_SESSION_TYPE_USER = 2,
 };
+
 
 typedef sfdp_service_name
 {

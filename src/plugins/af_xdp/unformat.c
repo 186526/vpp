@@ -31,6 +31,10 @@ unformat_af_xdp_create_if_args (unformat_input_t * input, va_list * vargs)
 	args->rxq_num = AF_XDP_NUM_RX_QUEUES_ALL;
       else if (unformat (line_input, "num-rx-queues %u", &args->rxq_num))
 	;
+      else if (unformat (line_input, "busy-poll-usecs %u", &args->busy_poll_usecs))
+	;
+      else if (unformat (line_input, "busy-poll-budget %U", unformat_u16, &args->busy_poll_budget))
+	;
       else if (unformat (line_input, "prog %s", &args->prog))
 	;
       else if (unformat (line_input, "netns %s", &args->netns))
@@ -39,6 +43,12 @@ unformat_af_xdp_create_if_args (unformat_input_t * input, va_list * vargs)
 	args->mode = AF_XDP_MODE_COPY;
       else if (unformat (line_input, "zero-copy"))
 	args->mode = AF_XDP_MODE_ZERO_COPY;
+      else if (unformat (line_input, "mac-reuse"))
+	args->flags |= AF_XDP_CREATE_FLAGS_MAC_REUSE;
+      else if (unformat (line_input, "multi-buffer"))
+	args->flags |= AF_XDP_CREATE_FLAGS_MULTI_BUFFER;
+      else if (unformat (line_input, "no-multi-buffer"))
+	args->flags &= ~AF_XDP_CREATE_FLAGS_MULTI_BUFFER;
       else if (unformat (line_input, "no-syscall-lock"))
 	args->flags |= AF_XDP_CREATE_FLAGS_NO_SYSCALL_LOCK;
       else

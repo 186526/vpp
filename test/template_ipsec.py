@@ -5,7 +5,7 @@ import re
 import os
 
 from scapy.layers.inet import IP, ICMP, TCP, UDP
-from scapy.layers.ipsec import SecurityAssociation, ESP
+from scapy.layers.ipsec import SecurityAssociation, ESP, _ESPPlain
 from scapy.layers.l2 import Ether
 from scapy.packet import raw, Raw, Padding
 from scapy.layers.inet6 import (
@@ -193,7 +193,32 @@ def config_tra_params(p, encryption_type):
     )
 
 
-class TemplateIpsec(VppTestCase):
+class IpsecCounterWindowMixin(object):
+    """The node counter window of an IPsec check.
+
+    A mixin rather than a method of the classes that run a check, because
+    these checks run on VppTestCase through IpsecTra4, IpsecTra6, IpsecTun4
+    and IpsecTun6, and on TemplateIpsec through TemplateIpsecAh, and both
+    groups need it. The windows belong here rather than on IpsecTun4 and
+    IpsecTun6 for the same reason: a check class that lists TemplateIpsec
+    before IpsecTun6 resolves nothing from IpsecTun6.
+    """
+
+    def open_node_counter_window(self, *nodes):
+        counters = NodeCounterWindow(self)
+        for node in nodes:
+            counters.open(node, "rx_pkts")
+        return counters
+
+    def open_tunnel_counters(self, ip_version):
+        """The encrypt and decrypt node counters of a tunnel check."""
+        return self.open_node_counter_window(
+            getattr(self, "tun%d_encrypt_node_name" % ip_version),
+            getattr(self, "tun%d_decrypt_node_name" % ip_version)[0],
+        )
+
+
+class TemplateIpsec(IpsecCounterWindowMixin, VppTestCase):
     """
     TRANSPORT MODE::
 
@@ -308,7 +333,7 @@ class TemplateIpsec(VppTestCase):
         ]
 
 
-class IpsecTcp(object):
+class IpsecTcp(VppTestCase):
     def verify_tcp_checksum(self):
         # start http cli server listener on http://0.0.0.0:80
         self.vapi.cli("http cli server")
@@ -335,7 +360,41 @@ class IpsecTcpTests(IpsecTcp):
         self.verify_tcp_checksum()
 
 
-class IpsecTra4(object):
+class NodeCounterWindow(object):
+    """The packets a node counter counted between two readings.
+
+    The stats segment holds the whole-process total of a counter, and
+    `clear errors` leaves that total as it is: it only records, per thread,
+    the count the text report subtracts. The SA packet counters a check reads
+    alongside are cleared per SA instead, so a node counter read as a total
+    counts the packets of every test that ran before in the same process,
+    while its SA counters count only its own. A check therefore reads the
+    node counters over the same window as the SA counters: it takes their
+    totals when the SA is cleared and again when the check reads its
+    counters, and asserts on the difference.
+    """
+
+    def __init__(self, test):
+        self.test = test
+        self.opened = {}
+
+    def path(self, node, counter):
+        return self.test.get_node_counter_path(node, counter)
+
+    def total(self, node, counter):
+        return self.test.statistics.get_err_counter(self.path(node, counter))
+
+    def open(self, node, counter):
+        self.opened[self.path(node, counter)] = self.total(node, counter)
+
+    def assert_equal(self, node, counter, expected):
+        """Fail unless the counter counted expected packets since it opened."""
+        path = self.path(node, counter)
+        counted = self.total(node, counter) - self.opened[path]
+        self.test.assert_equal(counted, expected, path)
+
+
+class IpsecTra4(IpsecCounterWindowMixin, VppTestCase):
     """verify methods for Transport v4"""
 
     def get_replay_counts(self, p):
@@ -1030,6 +1089,9 @@ class IpsecTra4(object):
         """ipsec v4 transport basic test"""
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_node_counter_window(
+            self.tra4_encrypt_node_name, self.tra4_decrypt_node_name[0]
+        )
         try:
             p = self.params[socket.AF_INET]
             send_pkts = self.gen_encrypt_pkts(
@@ -1066,8 +1128,8 @@ class IpsecTra4(object):
         self.assertEqual(p.tra_sa_out.get_err("lost"), 0)
         self.assertEqual(p.tra_sa_in.get_err("lost"), 0)
 
-        self.assert_packet_counter_equal(self.tra4_encrypt_node_name, count)
-        self.assert_packet_counter_equal(self.tra4_decrypt_node_name[0], count)
+        counters.assert_equal(self.tra4_encrypt_node_name, "rx_pkts", count)
+        counters.assert_equal(self.tra4_decrypt_node_name[0], "rx_pkts", count)
 
     def _verify_tra_anti_replay_algorithm_esn(self):
         def seq_num(seqh, seql):
@@ -1831,6 +1893,56 @@ class IpsecTra4(object):
         else:
             self._verify_tra_anti_replay_algorithm_no_esn()
 
+    def verify_tra_corrupted_esp_footer(self):
+        """
+        Verify that an ESP packet whose decrypted pad_length exceeds the buffer
+        is dropped with ESP_DECRYPT_ERROR_NO_TAIL_SPACE.
+
+        The packet is built by invoking the Scapy crypto/auth primitives
+        directly so that pad_length=0xFF is encrypted and MACed with the real
+        SA keys.  VPP therefore passes both the integrity check and decryption,
+        and only fails at the post-crypto footer bound check.
+        """
+        if self.encryption_type != ESP:
+            self.skipTest("test requires ESP")
+
+        p = self.params[socket.AF_INET]
+
+        corrupted_node_name = "/err/%s/no_tail_space" % self.tra4_decrypt_node_name[0]
+        corrupted_count = self.statistics.get_err_counter(corrupted_node_name)
+
+        # Build an ESP packet whose plaintext footer has pad_length=0xFF.
+        # Use the real SA keys so auth and decryption pass; only the post-crypto
+        # bound check (pad_length + tail_base > buffer_length) will fire.
+        sa = p.scapy_tra_sa
+        crypt_key = mk_scapy_crypt_key(p)
+        inner = IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4) / ICMP()
+        # Build 5 packets with distinct sequence numbers so anti-replay does not
+        # drop duplicates before the footer bound check fires.
+        # For each: pad() for block alignment, overwrite padlen=0xFF, encrypt,
+        # sign. VPP passes auth and decryption then fails the post-crypto check.
+        pkts = []
+        for seq in range(1, 6):
+            esp = _ESPPlain(
+                spi=p.scapy_tra_spi, seq=seq, iv=sa.crypt_algo.generate_iv()
+            )
+            esp.data = raw(inner)
+            esp.nh = socket.IPPROTO_IP
+            esp = sa.crypt_algo.pad(esp)
+            esp.padlen = 0xFF
+            esp = sa.crypt_algo.encrypt(sa, esp, crypt_key)
+            sa.auth_algo.sign(esp, p.auth_key)
+            pkts.append(
+                Ether(src=self.tra_if.remote_mac, dst=self.tra_if.local_mac)
+                / IP(src=self.tra_if.remote_ip4, dst=self.tra_if.local_ip4)
+                / esp
+            )
+
+        self.send_and_assert_no_replies(self.tra_if, pkts, timeout=0.2)
+
+        corrupted_count += 5
+        self.assert_error_counter_equal(corrupted_node_name, corrupted_count)
+
 
 @unittest.skipIf(
     "ping" in config.excluded_plugins, "Exclude tests requiring Ping plugin"
@@ -1854,17 +1966,24 @@ class IpsecTra4Tests(IpsecTra4):
         """ipsec v4 transport basic test"""
         self.verify_tra_basic4(count=1)
 
+    def test_tra_corrupted_esp_footer(self):
+        """ipsec v4 transport corrupted ESP footer pad length test"""
+        self.verify_tra_corrupted_esp_footer()
+
     def test_tra_burst(self):
         """ipsec v4 transport burst test"""
         self.verify_tra_basic4(count=257)
 
 
-class IpsecTra6(object):
+class IpsecTra6(IpsecCounterWindowMixin, VppTestCase):
     """verify methods for Transport v6"""
 
     def verify_tra_basic6(self, count=1, payload_size=54):
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_node_counter_window(
+            self.tra6_encrypt_node_name, self.tra6_decrypt_node_name[0]
+        )
         try:
             p = self.params[socket.AF_INET6]
             send_pkts = self.gen_encrypt_pkts6(
@@ -1897,8 +2016,8 @@ class IpsecTra6(object):
         self.assertEqual(
             pkts, count, "incorrect SA out counts: expected %d != %d" % (count, pkts)
         )
-        self.assert_packet_counter_equal(self.tra6_encrypt_node_name, count)
-        self.assert_packet_counter_equal(self.tra6_decrypt_node_name[0], count)
+        counters.assert_equal(self.tra6_encrypt_node_name, "rx_pkts", count)
+        counters.assert_equal(self.tra6_decrypt_node_name[0], "rx_pkts", count)
 
     def gen_encrypt_pkts_ext_hdrs6(
         self, sa, sw_intf, src, dst, count=1, payload_size=54
@@ -2036,16 +2155,16 @@ class IpsecTra6ExtTests(IpsecTra6):
         self.verify_tra_66_ext_hdrs(self.params[socket.AF_INET6])
 
 
-class IpsecTra46Tests(IpsecTra4Tests, IpsecTra6Tests):
+class IpsecTra46Tests(TemplateIpsec, IpsecTra4Tests, IpsecTra6Tests):
     """UT test methods for Transport v6 and v4"""
 
     pass
 
 
-class IpsecTun4(object):
+class IpsecTun4(IpsecCounterWindowMixin, VppTestCase):
     """verify methods for Tunnel v4"""
 
-    def verify_counters4(self, p, count, n_frags=None, worker=None):
+    def verify_counters4(self, p, count, counters, n_frags=None, worker=None):
         if not n_frags:
             n_frags = count
         if hasattr(p, "spd_policy_in_any"):
@@ -2068,8 +2187,8 @@ class IpsecTun4(object):
                 "incorrect SA out counts: expected %d != %d" % (count, pkts),
             )
 
-        self.assert_packet_counter_equal(self.tun4_encrypt_node_name, n_frags)
-        self.assert_packet_counter_equal(self.tun4_decrypt_node_name[0], count)
+        counters.assert_equal(self.tun4_encrypt_node_name, "rx_pkts", n_frags)
+        counters.assert_equal(self.tun4_decrypt_node_name[0], "rx_pkts", count)
 
     def verify_decrypted(self, p, rxs):
         for rx in rxs:
@@ -2118,6 +2237,7 @@ class IpsecTun4(object):
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec counters")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_tunnel_counters(4)
         if not n_rx:
             n_rx = count
         try:
@@ -2153,7 +2273,7 @@ class IpsecTun4(object):
 
         self.logger.info(self.vapi.ppcli("show ipsec sa 0"))
         self.logger.info(self.vapi.ppcli("show ipsec sa 4"))
-        self.verify_counters4(p, count, n_rx)
+        self.verify_counters4(p, count, counters, n_frags=n_rx)
 
     def verify_tun_dropped_44(self, p, count=1, payload_size=64, n_rx=None):
         self.vapi.cli("clear errors")
@@ -2185,6 +2305,7 @@ class IpsecTun4(object):
 
     def verify_tun_reass_44(self, p):
         self.vapi.cli("clear errors")
+        counters = self.open_tunnel_counters(4)
         self.vapi.ip_reassembly_enable_disable(
             sw_if_index=self.tun_if.sw_if_index, enable_ip4=True
         )
@@ -2213,7 +2334,7 @@ class IpsecTun4(object):
             self.logger.info(self.vapi.ppcli("show error"))
             self.logger.info(self.vapi.ppcli("show ipsec all"))
 
-        self.verify_counters4(p, 1, 1)
+        self.verify_counters4(p, 1, counters, n_frags=1)
         self.vapi.ip_reassembly_enable_disable(
             sw_if_index=self.tun_if.sw_if_index, enable_ip4=False
         )
@@ -2221,6 +2342,7 @@ class IpsecTun4(object):
     def verify_tun_64(self, p, count=1):
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_tunnel_counters(4)
         try:
             send_pkts = self.gen_encrypt_pkts6(
                 p,
@@ -2262,7 +2384,7 @@ class IpsecTun4(object):
             self.logger.info(self.vapi.ppcli("show error"))
             self.logger.info(self.vapi.ppcli("show ipsec all"))
 
-        self.verify_counters4(p, count)
+        self.verify_counters4(p, count, counters)
 
     def verify_keepalive(self, p):
         # the sizeof Raw is calculated to pad to the minimum ehternet
@@ -2319,10 +2441,10 @@ class IpsecTun4Tests(IpsecTun4):
         self.verify_tun_44(self.params[socket.AF_INET], count=127)
 
 
-class IpsecTun6(object):
+class IpsecTun6(IpsecCounterWindowMixin, VppTestCase):
     """verify methods for Tunnel v6"""
 
-    def verify_counters6(self, p_in, p_out, count, worker=None):
+    def verify_counters6(self, p_in, p_out, count, counters, worker=None):
         if hasattr(p_in, "tun_sa_in"):
             pkts = p_in.tun_sa_in.get_stats(worker)["packets"]
             self.assertEqual(
@@ -2335,8 +2457,8 @@ class IpsecTun6(object):
                 count,
                 "incorrect SA out counts: expected %d != %d" % (count, pkts),
             )
-        self.assert_packet_counter_equal(self.tun6_encrypt_node_name, count)
-        self.assert_packet_counter_equal(self.tun6_decrypt_node_name[0], count)
+        counters.assert_equal(self.tun6_encrypt_node_name, "rx_pkts", count)
+        counters.assert_equal(self.tun6_decrypt_node_name[0], "rx_pkts", count)
 
     def verify_decrypted6(self, p, rxs):
         for rx in rxs:
@@ -2404,6 +2526,7 @@ class IpsecTun6(object):
     def verify_tun_66(self, p_in, p_out=None, count=1, payload_size=64):
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_tunnel_counters(6)
         if not p_out:
             p_out = p_in
         try:
@@ -2437,10 +2560,12 @@ class IpsecTun6(object):
         finally:
             self.logger.info(self.vapi.ppcli("show error"))
             self.logger.info(self.vapi.ppcli("show ipsec all"))
-        self.verify_counters6(p_in, p_out, count)
+        self.verify_counters6(p_in, p_out, count, counters)
 
     def verify_tun_reass_66(self, p):
         self.vapi.cli("clear errors")
+        self.vapi.cli("clear ipsec sa")
+        counters = self.open_tunnel_counters(6)
         self.vapi.ip_reassembly_enable_disable(
             sw_if_index=self.tun_if.sw_if_index, enable_ip6=True
         )
@@ -2472,7 +2597,7 @@ class IpsecTun6(object):
         finally:
             self.logger.info(self.vapi.ppcli("show error"))
             self.logger.info(self.vapi.ppcli("show ipsec all"))
-        self.verify_counters6(p, p, 1)
+        self.verify_counters6(p, p, 1, counters)
         self.vapi.ip_reassembly_enable_disable(
             sw_if_index=self.tun_if.sw_if_index, enable_ip6=False
         )
@@ -2481,6 +2606,7 @@ class IpsecTun6(object):
         """ipsec 4o6 tunnel basic test"""
         self.vapi.cli("clear errors")
         self.vapi.cli("clear ipsec sa")
+        counters = self.open_tunnel_counters(6)
         try:
             send_pkts = self.gen_encrypt_pkts(
                 p,
@@ -2520,7 +2646,7 @@ class IpsecTun6(object):
         finally:
             self.logger.info(self.vapi.ppcli("show error"))
             self.logger.info(self.vapi.ppcli("show ipsec all"))
-        self.verify_counters6(p, p, count)
+        self.verify_counters6(p, p, count, counters)
 
     def verify_keepalive(self, p):
         # the sizeof Raw is calculated to pad to the minimum ehternet
@@ -2585,6 +2711,7 @@ class IpsecTun6HandoffTests(IpsecTun6):
 
         N_PKTS = 15
         p = self.params[socket.AF_INET6]
+        counters = self.open_tunnel_counters(6)
 
         # inject alternately on worker 0 and 1. all counts on the SA
         # should be against worker 0
@@ -2615,7 +2742,7 @@ class IpsecTun6HandoffTests(IpsecTun6):
             self.verify_encrypted6(p, p.vpp_tun_sa, recv_pkts)
 
         # all counts against the first worker that was used
-        self.verify_counters6(p, p, 4 * N_PKTS, worker=0)
+        self.verify_counters6(p, p, 4 * N_PKTS, counters, worker=0)
 
 
 class IpsecTun4HandoffTests(IpsecTun4):
@@ -2630,6 +2757,7 @@ class IpsecTun4HandoffTests(IpsecTun4):
 
         N_PKTS = 15
         p = self.params[socket.AF_INET]
+        counters = self.open_tunnel_counters(4)
 
         # inject alternately on worker 0 and 1. all counts on the SA
         # should be against worker 0
@@ -2659,10 +2787,10 @@ class IpsecTun4HandoffTests(IpsecTun4):
             self.verify_encrypted(p, p.vpp_tun_sa, recv_pkts)
 
         # all counts against the first worker that was used
-        self.verify_counters4(p, 4 * N_PKTS, worker=0)
+        self.verify_counters4(p, 4 * N_PKTS, counters, worker=0)
 
 
-class IpsecTun46Tests(IpsecTun4Tests, IpsecTun6Tests):
+class IpsecTun46Tests(TemplateIpsec, IpsecTun4Tests, IpsecTun6Tests):
     """UT test methods for Tunnel v6 & v4"""
 
     pass

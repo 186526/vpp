@@ -75,6 +75,7 @@ do {						\
   return error;
 }
 
+__clib_export extern vlib_init_function_t *VLIB_INIT_FUNCTION_SYMBOL (ip_main_init);
 VLIB_INIT_FUNCTION (ip_main_init) = {
   .init_order = VLIB_INITS ("vnet_main_init", "ip4_init", "ip6_init", "icmp4_init", "icmp6_init",
 			    "ip6_hop_by_hop_init", "udp_local_init", "udp_init", "ip_classify_init",
@@ -88,14 +89,11 @@ ip_config_init (vlib_main_t *vm, unformat_input_t *input)
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
-      if (unformat (input, "load-balance-pool-size %U", unformat_memory_size,
-		    &lbsz))
+      if (unformat (input, "load-balance-pool-size %U", unformat_base10, &lbsz))
 	;
-      else if (unformat (input, "fib-entry-pool-size %U", unformat_memory_size,
-			 &fibentrysz))
+      else if (unformat (input, "fib-entry-pool-size %U", unformat_base10, &fibentrysz))
 	;
-      else if (unformat (input, "ip4-mtrie-pool-size %U", unformat_memory_size,
-			 &mtriesz))
+      else if (unformat (input, "ip4-mtrie-pool-size %U", unformat_base10, &mtriesz))
 	;
       else
 	return clib_error_return (0, "unknown input `%U'",

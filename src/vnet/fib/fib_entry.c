@@ -605,7 +605,16 @@ fib_entry_post_flag_update_actions (fib_entry_t *fib_entry,
                 fib_entry_get_proto(fib_entry),
                 sw_if_index);
         }
-        fib_attached_export_import(fib_entry, new_fib_index);
+
+        /*
+         * The resolving interface may be unbound, or bound to a table that
+         * has since been removed.  fib_table_get_index_for_sw_if_index()
+         * reports that as ~0.  There is no exporter table to import from, so
+         * leave the entry alone; it will be revisited when the interface is
+         * bound to a table again.
+         */
+        if (~0 != new_fib_index)
+            fib_attached_export_import(fib_entry, new_fib_index);
     }
     else if (was_import && !is_import)
     {
@@ -764,7 +773,7 @@ fib_entry_recalculate_forwarding (fib_node_index_t fib_entry_index)
     bsrc = fib_entry_get_best_src_i(fib_entry);
     best_source = fib_entry_src_get_source(bsrc);
 
-    fib_entry_src_action_reactivate(fib_entry, best_source);
+    fib_entry = fib_entry_src_action_reactivate(fib_entry, best_source);
 }
 
 static void
@@ -789,7 +798,7 @@ fib_entry_source_change_w_flags (fib_entry_t *fib_entry,
          * in case it is an interposer and hence relied on the losing
          * source's path-list.
          */
-        fib_entry_src_action_reactivate(fib_entry, old_source);
+        fib_entry = fib_entry_src_action_reactivate(fib_entry, old_source);
         return;
 
     case FIB_SOURCE_CMP_EQUAL:
@@ -798,7 +807,7 @@ fib_entry_source_change_w_flags (fib_entry_t *fib_entry,
 	 * But the path-list was updated, which will contribute new forwarding,
 	 * so install it.
 	 */
-        fib_entry_src_action_reactivate(fib_entry, new_source);
+        fib_entry = fib_entry_src_action_reactivate(fib_entry, new_source);
         break;
     }
 
@@ -826,13 +835,16 @@ fib_entry_special_add (fib_node_index_t fib_entry_index,
 		       const dpo_id_t *dpo)
 {
     fib_source_t best_source;
+    fib_entry_flag_t bflags;
     fib_entry_t *fib_entry;
 
     fib_entry = fib_entry_get(fib_entry_index);
     best_source = fib_entry_get_best_source(fib_entry_index);
+    bflags = fib_entry_get_flags_i(fib_entry);
 
     fib_entry = fib_entry_src_action_add(fib_entry, source, flags, dpo);
-    fib_entry_source_change(fib_entry, best_source, source);
+    fib_entry_source_change_w_flags(fib_entry, best_source, bflags, source);
+    fib_entry = fib_entry_get(fib_entry_index);
     FIB_ENTRY_DBG(fib_entry, "special-add:%U", format_fib_source, source);
 }
 
@@ -843,13 +855,16 @@ fib_entry_special_update (fib_node_index_t fib_entry_index,
 			  const dpo_id_t *dpo)
 {
     fib_source_t best_source;
+    fib_entry_flag_t bflags;
     fib_entry_t *fib_entry;
 
     fib_entry = fib_entry_get(fib_entry_index);
     best_source = fib_entry_get_best_source(fib_entry_index);
+    bflags = fib_entry_get_flags_i(fib_entry);
 
     fib_entry = fib_entry_src_action_update(fib_entry, source, flags, dpo);
-    fib_entry_source_change(fib_entry, best_source, source);
+    fib_entry_source_change_w_flags(fib_entry, best_source, bflags, source);
+    fib_entry = fib_entry_get(fib_entry_index);
 
     FIB_ENTRY_DBG(fib_entry, "special-updated:%U", format_fib_source, source);
 }
@@ -862,6 +877,7 @@ fib_entry_path_add (fib_node_index_t fib_entry_index,
 		    const fib_route_path_t *rpaths)
 {
     fib_source_t best_source;
+    fib_entry_flag_t bflags;
     fib_entry_t *fib_entry;
     fib_entry_src_t *bsrc;
 
@@ -870,10 +886,12 @@ fib_entry_path_add (fib_node_index_t fib_entry_index,
 
     bsrc = fib_entry_get_best_src_i(fib_entry);
     best_source = fib_entry_src_get_source(bsrc);
-    
+    bflags = fib_entry_get_flags_i(fib_entry);
+
     fib_entry = fib_entry_src_action_path_add(fib_entry, source, flags, rpaths);
 
-    fib_entry_source_change(fib_entry, best_source, source);
+    fib_entry_source_change_w_flags(fib_entry, best_source, bflags, source);
+    fib_entry = fib_entry_get(fib_entry_index);
 
     FIB_ENTRY_DBG(fib_entry, "path add:%U", format_fib_source, source);
 }
@@ -1024,7 +1042,7 @@ fib_entry_path_remove (fib_node_index_t fib_entry_index,
 	    /*
 	     * re-install the new forwarding information
 	     */
-	    fib_entry_src_action_reactivate(fib_entry, source);
+	    fib_entry = fib_entry_src_action_reactivate(fib_entry, source);
 	}
         break;
     }
@@ -1109,7 +1127,7 @@ fib_entry_special_remove (fib_node_index_t fib_entry_index,
             /*
              * reactivate the best source so the interposer gets restacked
              */
-            fib_entry_src_action_reactivate(fib_entry, best_source);
+            fib_entry = fib_entry_src_action_reactivate(fib_entry, best_source);
 
             return (FIB_ENTRY_SRC_FLAG_ADDED);
         }
@@ -1128,7 +1146,7 @@ fib_entry_special_remove (fib_node_index_t fib_entry_index,
 	    /*
 	     * re-install the new forwarding information
 	     */
-	    fib_entry_src_action_reactivate(fib_entry, source);
+	    fib_entry = fib_entry_src_action_reactivate(fib_entry, source);
 	}
         break;
     }
@@ -1196,6 +1214,7 @@ fib_entry_update (fib_node_index_t fib_entry_index,
                                                paths);
 
     fib_entry_source_change_w_flags(fib_entry, best_source, bflags, source);
+    fib_entry = fib_entry_get(fib_entry_index);
     FIB_ENTRY_DBG(fib_entry, "update");
 }
 
@@ -1249,7 +1268,7 @@ fib_entry_cover_changed (fib_node_index_t fib_entry_index)
 
     if (res.install)
     {
-	fib_entry_src_action_reactivate(fib_entry,
+	fib_entry = fib_entry_src_action_reactivate(fib_entry,
 					fib_entry_src_get_source(
 					    fib_entry_get_best_src_i(fib_entry)));
         fib_entry = fib_entry_post_install_actions(fib_entry,
@@ -1341,7 +1360,7 @@ fib_entry_cover_updated (fib_node_index_t fib_entry_index)
 
     if (res.install)
     {
-	fib_entry_src_action_reactivate(fib_entry,
+	fib_entry = fib_entry_src_action_reactivate(fib_entry,
 					fib_entry_src_get_source(
 					    fib_entry_get_best_src_i(fib_entry)));
         fib_entry = fib_entry_post_install_actions(fib_entry,
@@ -1472,7 +1491,8 @@ fib_entry_back_walk_notify (fib_node_t *node,
 
         bflags = fib_entry_src_get_flags(bsrc);
 
-	fib_entry_src_action_reactivate(fib_entry, best_source);
+	fib_entry = fib_entry_src_action_reactivate(fib_entry, best_source);
+        bsrc = fib_entry_get_best_src_i(fib_entry);
 
         /* re-evaluate whether the prefix is cross table */
         if (fib_entry_attached_cross_table(
@@ -1498,7 +1518,7 @@ fib_entry_back_walk_notify (fib_node_t *node,
              FIB_NODE_BW_REASON_FLAG_INTERFACE_BIND & ctx->fnbw_reason  ||
              FIB_NODE_BW_REASON_FLAG_INTERFACE_DELETE & ctx->fnbw_reason)
     {
-	fib_entry_src_action_reactivate(fib_entry, best_source);
+	fib_entry = fib_entry_src_action_reactivate(fib_entry, best_source);
     }
 
     /*

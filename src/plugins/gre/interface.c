@@ -77,55 +77,78 @@ gre_tunnel_db_find (const vnet_gre_tunnel_add_del_args_t *a,
 		    u32 outer_fib_index, gre_tunnel_key_t *key)
 {
   gre_main_t *gm = &gre_main;
-  uword *p;
+  gre_tunnel_t *t;
+  gre_tunnel_key_t configured;
+  fib_protocol_t proto = a->is_ipv6 ? FIB_PROTOCOL_IP6 : FIB_PROTOCOL_IP4;
 
   if (!a->is_ipv6)
-    {
-      gre_mk_key4 (a->src.ip4, a->dst.ip4, outer_fib_index, a->type, a->mode,
-		   a->session_id, a->gre_key, &key->gtk_v4);
-      p = hash_get_mem (gm->tunnel_by_key4, &key->gtk_v4);
-    }
+    gre_mk_key4 (a->src.ip4, a->dst.ip4, outer_fib_index, a->type, a->mode, a->session_id,
+		 a->gre_key, &key->gtk_v4);
   else
+    gre_mk_key6 (&a->src.ip6, &a->dst.ip6, outer_fib_index, a->type, a->mode, a->session_id,
+		 a->gre_key, &key->gtk_v6);
+
+  /* Ingress aliases do not identify configured tunnels. */
+  pool_foreach (t, gm->tunnels)
     {
-      gre_mk_key6 (&a->src.ip6, &a->dst.ip6, outer_fib_index, a->type, a->mode,
-		   a->session_id, a->gre_key, &key->gtk_v6);
-      p = hash_get_mem (gm->tunnel_by_key6, &key->gtk_v6);
+      if (t->tunnel_dst.fp_proto != proto)
+	continue;
+      if (!a->is_ipv6)
+	{
+	  gre_mk_key4 (t->tunnel_src.ip4, t->tunnel_dst.fp_addr.ip4, t->outer_fib_index, t->type,
+		       t->mode, t->session_id, t->gre_key, &configured.gtk_v4);
+	  if (gre_match_key4 (&key->gtk_v4, &configured.gtk_v4))
+	    return t;
+	}
+      else
+	{
+	  gre_mk_key6 (&t->tunnel_src.ip6, &t->tunnel_dst.fp_addr.ip6, t->outer_fib_index, t->type,
+		       t->mode, t->session_id, t->gre_key, &configured.gtk_v6);
+	  if (gre_match_key6 (&key->gtk_v6, &configured.gtk_v6))
+	    return t;
+	}
     }
 
-  if (NULL == p)
-    return (NULL);
-
-  return (pool_elt_at_index (gm->tunnels, p[0]));
+  return NULL;
 }
 
 static void
 gre_tunnel_db_add (gre_tunnel_t *t, gre_tunnel_key_t *key)
 {
   gre_main_t *gm = &gre_main;
+  uword *p;
+
+  p = t->tunnel_dst.fp_proto == FIB_PROTOCOL_IP6 ? hash_get_mem (gm->tunnel_by_key6, &key->gtk_v6) :
+						   hash_get_mem (gm->tunnel_by_key4, &key->gtk_v4);
+
+  /* P2P configuration takes precedence over indistinguishable MP aliases. */
+  if (p)
+    {
+      if (t->mode == TUNNEL_MODE_P2P)
+	p[0] = t->dev_instance;
+      return;
+    }
 
   if (t->tunnel_dst.fp_proto == FIB_PROTOCOL_IP6)
-    {
-      hash_set_mem_alloc (&gm->tunnel_by_key6, &key->gtk_v6, t->dev_instance);
-    }
+    hash_set_mem_alloc (&gm->tunnel_by_key6, &key->gtk_v6, t->dev_instance);
   else
-    {
-      hash_set_mem_alloc (&gm->tunnel_by_key4, &key->gtk_v4, t->dev_instance);
-    }
+    hash_set_mem_alloc (&gm->tunnel_by_key4, &key->gtk_v4, t->dev_instance);
 }
 
-static void
-gre_tunnel_db_remove (gre_tunnel_t *t, gre_tunnel_key_t *key)
+/**
+ * gre_adj_rewrite_rejected
+ *
+ * A midchain adjacency of a tunnel carries the tunnel's outer header in its
+ * rewrite. `gre_build_midchain_rewrite` installs none when the rewrite does
+ * not belong to the tunnel, and such an adjacency is stacked on the drop.
+ * Stacking it on the tunnel path instead would forward packets with no outer
+ * header at all.
+ */
+static u8
+gre_adj_rewrite_rejected (const ip_adjacency_t *adj)
 {
-  gre_main_t *gm = &gre_main;
-
-  if (t->tunnel_dst.fp_proto == FIB_PROTOCOL_IP6)
-    {
-      hash_unset_mem_free (&gm->tunnel_by_key6, &key->gtk_v6);
-    }
-  else
-    {
-      hash_unset_mem_free (&gm->tunnel_by_key4, &key->gtk_v4);
-    }
+  return ((IP_LOOKUP_NEXT_MIDCHAIN == adj->lookup_next_index) &&
+	  (0 == adj->rewrite_header.data_bytes));
 }
 
 /**
@@ -150,6 +173,12 @@ gre_tunnel_stack (adj_index_t ai)
 
   gt = pool_elt_at_index (gm->tunnels,
 			  gm->tunnel_index_by_sw_if_index[sw_if_index]);
+
+  if (gre_adj_rewrite_rejected (adj))
+    {
+      adj_midchain_delegate_unstack (ai);
+      return;
+    }
 
   if ((vnet_hw_interface_get_flags (vnet_get_main (), gt->hw_if_index) &
        VNET_HW_INTERFACE_FLAG_LINK_UP) == 0)
@@ -184,6 +213,12 @@ mgre_tunnel_stack (adj_index_t ai)
 
   gt = pool_elt_at_index (gm->tunnels,
 			  gm->tunnel_index_by_sw_if_index[sw_if_index]);
+
+  if (gre_adj_rewrite_rejected (adj))
+    {
+      adj_midchain_delegate_unstack (ai);
+      return;
+    }
 
   if ((vnet_hw_interface_get_flags (vnet_get_main (), gt->hw_if_index) &
        VNET_HW_INTERFACE_FLAG_LINK_UP) == 0)
@@ -260,6 +295,73 @@ gre_teib_mk_key (const gre_tunnel_t *t, const teib_entry_t *ne,
 		 t->gre_key, &key->gtk_v6);
 }
 
+typedef struct
+{
+  const gre_tunnel_t *tunnel;
+  const gre_tunnel_key_t *key;
+  const teib_entry_t *excluded;
+  bool matched;
+} gre_teib_match_ctx_t;
+
+static walk_rc_t
+gre_teib_match_walk (index_t nei, void *arg)
+{
+  gre_teib_match_ctx_t *ctx = arg;
+  const teib_entry_t *ne = teib_entry_get (nei);
+  gre_tunnel_key_t key;
+
+  if (ne == ctx->excluded || teib_entry_get_nh (ne)->fp_proto != ctx->tunnel->tunnel_dst.fp_proto)
+    return WALK_CONTINUE;
+
+  gre_teib_mk_key (ctx->tunnel, ne, &key);
+  if (ctx->tunnel->tunnel_dst.fp_proto == FIB_PROTOCOL_IP6)
+    ctx->matched |= gre_match_key6 (&key.gtk_v6, &ctx->key->gtk_v6);
+  else
+    ctx->matched |= gre_match_key4 (&key.gtk_v4, &ctx->key->gtk_v4);
+
+  return WALK_CONTINUE;
+}
+
+static void
+gre_tunnel_db_remove (gre_tunnel_t *t, gre_tunnel_key_t *key, const teib_entry_t *excluded)
+{
+  gre_main_t *gm = &gre_main;
+  gre_tunnel_t *candidate, *replacement = NULL;
+  bool is_ip6 = t->tunnel_dst.fp_proto == FIB_PROTOCOL_IP6;
+  uword *p = is_ip6 ? hash_get_mem (gm->tunnel_by_key6, &key->gtk_v6) :
+		      hash_get_mem (gm->tunnel_by_key4, &key->gtk_v4);
+
+  if (!p || p[0] != t->dev_instance)
+    return;
+
+  pool_foreach (candidate, gm->tunnels)
+    {
+      if (candidate->mode != TUNNEL_MODE_MP ||
+	  candidate->tunnel_dst.fp_proto != t->tunnel_dst.fp_proto ||
+	  (candidate == t && excluded == NULL))
+	continue;
+
+      gre_teib_match_ctx_t ctx = { .tunnel = candidate, .key = key, .excluded = excluded };
+      teib_walk_itf (candidate->sw_if_index, gre_teib_match_walk, &ctx);
+      if (!ctx.matched)
+	continue;
+
+      /* Keep a shared alias on its current owner while any peer needs it. */
+      if (candidate == t)
+	return;
+      if (replacement == NULL || candidate->dev_instance < replacement->dev_instance)
+	replacement = candidate;
+    }
+
+  if (is_ip6)
+    hash_unset_mem_free (&gm->tunnel_by_key6, &key->gtk_v6);
+  else
+    hash_unset_mem_free (&gm->tunnel_by_key4, &key->gtk_v4);
+
+  if (replacement)
+    gre_tunnel_db_add (replacement, key);
+}
+
 /**
  * An TEIB entry has been added
  */
@@ -274,7 +376,7 @@ gre_teib_entry_added (const teib_entry_t *ne)
   u32 t_idx;
 
   sw_if_index = teib_entry_get_sw_if_index (ne);
-  if (vec_len (gm->tunnel_index_by_sw_if_index) < sw_if_index)
+  if (vec_len (gm->tunnel_index_by_sw_if_index) <= sw_if_index)
     return;
 
   t_idx = gm->tunnel_index_by_sw_if_index[sw_if_index];
@@ -285,7 +387,7 @@ gre_teib_entry_added (const teib_entry_t *ne)
   /* entry has been added on an interface for which there is a GRE tunnel */
   t = pool_elt_at_index (gm->tunnels, t_idx);
 
-  if (t->mode != TUNNEL_MODE_MP)
+  if (t->mode != TUNNEL_MODE_MP || teib_entry_get_nh (ne)->fp_proto != t->tunnel_dst.fp_proto)
     return;
 
   /* the next-hop (underlay) of the NHRP entry will form part of the key for
@@ -314,7 +416,7 @@ gre_teib_entry_deleted (const teib_entry_t *ne)
   u32 t_idx;
 
   sw_if_index = teib_entry_get_sw_if_index (ne);
-  if (vec_len (gm->tunnel_index_by_sw_if_index) < sw_if_index)
+  if (vec_len (gm->tunnel_index_by_sw_if_index) <= sw_if_index)
     return;
 
   t_idx = gm->tunnel_index_by_sw_if_index[sw_if_index];
@@ -324,9 +426,12 @@ gre_teib_entry_deleted (const teib_entry_t *ne)
 
   t = pool_elt_at_index (gm->tunnels, t_idx);
 
+  if (t->mode != TUNNEL_MODE_MP || teib_entry_get_nh (ne)->fp_proto != t->tunnel_dst.fp_proto)
+    return;
+
   /* remove the next-hop as an ingress lookup key */
   gre_teib_mk_key (t, ne, &key);
-  gre_tunnel_db_remove (t, &key);
+  gre_tunnel_db_remove (t, &key, ne);
 
   nh = teib_entry_get_peer (ne);
 
@@ -343,8 +448,11 @@ gre_tunnel_delete_teib_walk (index_t nei, void *ctx)
   gre_tunnel_t *t = ctx;
   gre_tunnel_key_t key;
 
+  if (teib_entry_get_nh (teib_entry_get (nei))->fp_proto != t->tunnel_dst.fp_proto)
+    return WALK_CONTINUE;
+
   gre_teib_mk_key (t, teib_entry_get (nei), &key);
-  gre_tunnel_db_remove (t, &key);
+  gre_tunnel_db_remove (t, &key, NULL);
 
   return (WALK_CONTINUE);
 }
@@ -354,6 +462,9 @@ gre_tunnel_add_teib_walk (index_t nei, void *ctx)
 {
   gre_tunnel_t *t = ctx;
   gre_tunnel_key_t key = {};
+
+  if (teib_entry_get_nh (teib_entry_get (nei))->fp_proto != t->tunnel_dst.fp_proto)
+    return WALK_CONTINUE;
 
   gre_teib_mk_key (t, teib_entry_get (nei), &key);
   gre_tunnel_db_add (t, &key);
@@ -429,11 +540,14 @@ vnet_gre_tunnel_add (vnet_gre_tunnel_add_del_args_t *a, u32 outer_fib_index,
       hw_if_index = vnet_eth_register_interface (vnm, &eir);
     }
 
-  /* Set GRE tunnel interface output node (not used for L3 payload) */
+  /*
+   * Set GRE tunnel interface output node for the L2 payload. L3 tunnels
+   * have no L2 adjacency for it to use, so they get none.
+   */
   if (GRE_TUNNEL_TYPE_ERSPAN == t->type)
     vnet_set_interface_output_node (vnm, hw_if_index,
 				    gre_erspan_encap_node.index);
-  else
+  else if (GRE_TUNNEL_TYPE_TEB == t->type)
     vnet_set_interface_output_node (vnm, hw_if_index,
 				    gre_teb_encap_node.index);
 
@@ -483,11 +597,13 @@ vnet_gre_tunnel_add (vnet_gre_tunnel_add_del_args_t *a, u32 outer_fib_index,
     {
       gre_sn_key_t skey;
       gre_sn_t *gre_sn;
+      uword *p;
 
       gre_mk_sn_key (t, &skey);
-      gre_sn = (gre_sn_t *) hash_get_mem (gm->seq_num_by_key, &skey);
-      if (gre_sn != NULL)
+      p = hash_get_mem (gm->seq_num_by_key, &skey);
+      if (p != NULL)
 	{
+	  gre_sn = (gre_sn_t *) p[0];
 	  gre_sn->ref_count++;
 	  t->gre_sn = gre_sn;
 	}
@@ -571,7 +687,7 @@ vnet_gre_tunnel_delete (vnet_gre_tunnel_add_del_args_t *a, u32 outer_fib_index,
 
   vnet_reset_interface_l3_output_node (gm->vlib_main, sw_if_index);
   hash_unset (gm->instance_used, t->user_instance);
-  gre_tunnel_db_remove (t, &key);
+  gre_tunnel_db_remove (t, &key, NULL);
   pool_put (gm->tunnels, t);
 
   if (sw_if_indexp)
@@ -592,6 +708,9 @@ vnet_gre_tunnel_add_del (vnet_gre_tunnel_add_del_args_t *a, u32 *sw_if_indexp)
     return VNET_API_ERROR_NO_SUCH_FIB;
 
   if (a->session_id > GTK_SESSION_ID_MAX)
+    return VNET_API_ERROR_INVALID_SESSION_ID;
+
+  if (a->is_add && a->session_id != 0 && a->type != GRE_TUNNEL_TYPE_ERSPAN)
     return VNET_API_ERROR_INVALID_SESSION_ID;
 
   if (a->mode == TUNNEL_MODE_MP && !ip46_address_is_zero (&a->dst))
@@ -800,6 +919,9 @@ show_gre_tunnel_command_fn (vlib_main_t *vm, unformat_input_t *input,
     }
   else
     {
+      if (pool_is_free_index (gm->tunnels, ti))
+	return clib_error_return (0, "GRE tunnel index %d out of range", ti);
+
       t = pool_elt_at_index (gm->tunnels, ti);
 
       vlib_cli_output (vm, "%U", format_gre_tunnel, t);

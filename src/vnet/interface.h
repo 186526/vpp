@@ -12,6 +12,7 @@
 #include <vppinfra/pcap.h>
 #include <vnet/l3_types.h>
 #include <vppinfra/lock.h>
+#include <vnet/tm/tm.h>
 #include <vnet/hash/hash.h>
 
 struct vnet_main_t;
@@ -95,6 +96,62 @@ typedef clib_error_t *(
 				 struct vnet_hw_interface_t *hi,
 				 vnet_interface_eeprom_t **eeprom);
 
+/* Speed bitmap enum for interface link speeds */
+#define foreach_vnet_hw_if_speed                                                                   \
+  _ (UNKNOWN, 0x0000, 0)                                                                           \
+  _ (10M, 0x0001, 10)                                                                              \
+  _ (100M, 0x0002, 100)                                                                            \
+  _ (1G, 0x0004, 1000)                                                                             \
+  _ (2_5G, 0x0008, 2500)                                                                           \
+  _ (5G, 0x0010, 5000)                                                                             \
+  _ (10G, 0x0020, 10000)                                                                           \
+  _ (20G, 0x0040, 20000)                                                                           \
+  _ (25G, 0x0080, 25000)                                                                           \
+  _ (40G, 0x0100, 40000)                                                                           \
+  _ (50G, 0x0200, 50000)                                                                           \
+  _ (56G, 0x0400, 56000)                                                                           \
+  _ (100G, 0x0800, 100000)                                                                         \
+  _ (200G, 0x1000, 200000)                                                                         \
+  _ (400G, 0x2000, 400000)                                                                         \
+  _ (800G, 0x4000, 800000)
+
+typedef enum
+{
+#define _(name, bit, mbps) VNET_HW_IF_SPEED_##name = bit,
+  foreach_vnet_hw_if_speed
+#undef _
+} vnet_hw_if_speed_t;
+
+/* Interface set link speed callback. */
+typedef clib_error_t *(vnet_interface_set_link_speed_function_t) (struct vnet_main_t *vnm,
+								  u32 hw_if_index,
+								  vnet_hw_if_speed_t speed);
+
+/* Kbps -> single speed enum bit (returns UNKNOWN if no match) */
+always_inline vnet_hw_if_speed_t
+vnet_hw_if_speed_from_kbps (u32 speed_kbps)
+{
+  u32 speed_mbps = speed_kbps / 1000;
+#define _(name, bit, mbps)                                                                         \
+  if (speed_mbps == mbps)                                                                          \
+    return bit;
+  foreach_vnet_hw_if_speed
+#undef _
+    return VNET_HW_IF_SPEED_UNKNOWN;
+}
+
+/* Single speed enum bit -> Kbps */
+always_inline u32
+vnet_hw_if_speed_to_kbps (vnet_hw_if_speed_t speed)
+{
+#define _(name, bit, mbps)                                                                         \
+  if (speed == bit)                                                                                \
+    return mbps * 1000;
+  foreach_vnet_hw_if_speed
+#undef _
+    return 0;
+}
+
 typedef enum
 {
   VNET_FLOW_DEV_OP_ADD_FLOW,
@@ -103,11 +160,22 @@ typedef enum
   VNET_FLOW_DEV_OP_RESET_COUNTER,
 } vnet_flow_dev_op_t;
 
-/* Interface flow operations callback. */
-typedef int (vnet_flow_dev_ops_function_t) (struct vnet_main_t * vnm,
-					    vnet_flow_dev_op_t op,
-					    u32 hw_if_index, u32 index,
-					    uword * private_data);
+/* Interface flow operations callback.
+ * Caller must serialize operations on the same flow as vnet flow ops are not atomic.
+ */
+typedef int (vnet_flow_dev_ops_function_t) (struct vnet_main_t *vnm, vnet_flow_dev_op_t op,
+					    u32 dev_instance, u32 index);
+
+/* Caller contract:
+ *   - flow index uniqueness
+ *   - operations serialization on the same flow as vnet flow ops are not atomic
+ *   - check flows installation state post async ops
+ *
+ * Callee returns the number of flows for which the operation has succeeded.
+ */
+typedef int (vnet_flow_async_dev_ops_function_t) (struct vnet_main_t *vnm, vnet_flow_dev_op_t op,
+						  u32 dev_instance, u32 *flow_indices,
+						  u32 template_index);
 
 typedef enum vnet_interface_function_priority_t_
 {
@@ -258,6 +326,8 @@ typedef struct _vnet_device_class
 
   /* Interface flow offload operations */
   vnet_flow_dev_ops_function_t *flow_ops_function;
+  vnet_flow_dev_ops_function_t *flow_template_ops_function;
+  vnet_flow_async_dev_ops_function_t *flow_async_ops_function;
 
   /* Format device instance as name. */
   format_function_t *format_device_name;
@@ -306,6 +376,13 @@ typedef struct _vnet_device_class
   /* Function to read EEPROM data from physical network device */
   vnet_interface_eeprom_read_t *eeprom_read_function;
 
+  /* Function to set link speed on the physical device.
+   * Receives the speed as a bitmap enum value.
+   * The driver is responsible for calling vnet_hw_interface_set_link_speed()
+   * when the PHY settles at the new speed. */
+  vnet_interface_set_link_speed_function_t *set_link_speed_function;
+
+  vnet_tm_system_t *vnet_tm_sys_impl;
 } vnet_device_class_t;
 
 u32 vnet_register_device_class (vlib_main_t *, vnet_device_class_t *);
@@ -501,10 +578,8 @@ typedef struct _vnet_hw_interface_class
 /**
  * @brief Return a complete, zero-length (aka placeholder) rewrite
  */
-extern u8 *default_build_rewrite (struct vnet_main_t *vnm,
-				  u32 sw_if_index,
-				  vnet_link_t link_type,
-				  const void *dst_hw_address);
+__clib_export extern u8 *default_build_rewrite (struct vnet_main_t *vnm, u32 sw_if_index,
+						vnet_link_t link_type, const void *dst_hw_address);
 
 /**
  * @brief Default adjacency update function
@@ -712,6 +787,9 @@ typedef struct vnet_hw_interface_t
   /* link speed in kbps */
   u32 link_speed;
 
+  /* bitmask of supported link speeds (vnet_hw_if_speed_t) */
+  u32 supported_link_speeds;
+
   /* Next index in interface-output node for this interface
      used by node function vnet_per_buffer_interface_output() */
   u32 output_node_next_index;
@@ -785,7 +863,7 @@ typedef struct
   void *rxq_interrupts;
 } vnet_hw_if_rx_node_runtime_t;
 
-extern vnet_device_class_t vnet_local_interface_device_class;
+__clib_export extern vnet_device_class_t vnet_local_interface_device_class;
 
 typedef enum
 {
@@ -1005,12 +1083,15 @@ typedef struct
 {
   u32 output_node_index;
   u32 tx_node_index;
+  u32 dev_class_index;
 } vnet_hw_interface_nodes_t;
 
 typedef struct
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u32 *split_buffers;
+  /* scratch buffer pointers for the indices in split_buffers */
+  vlib_buffer_t **split_bufs;
 } vnet_interface_per_thread_data_t;
 
 typedef u8 *(*vnet_buffer_opquae_formatter_t) (const vlib_buffer_t * b,
@@ -1096,7 +1177,7 @@ vnet_interface_counter_unlock (vnet_interface_main_t * im)
 
 void vnet_pcap_drop_trace_filter_add_del (u32 error_index, int is_add);
 
-int vnet_interface_name_renumber (u32 sw_if_index, u32 new_show_dev_instance);
+__clib_export int vnet_interface_name_renumber (u32 sw_if_index, u32 new_show_dev_instance);
 
 void vnet_register_format_buffer_opaque_helper
   (vnet_buffer_opquae_formatter_t fn);

@@ -21,6 +21,7 @@
 #include <lisp/lisp-gpe/lisp_gpe_adjacency.h>
 #include <vnet/adj/adj.h>
 #include <vnet/fib/fib_table.h>
+#include <vnet/ip-neighbor/ip_neighbor.h>
 #include <vnet/fib/ip4_fib.h>
 #include <vnet/fib/ip6_fib.h>
 #include <lisp/lisp-cp/lisp_cp_dpo.h>
@@ -480,6 +481,64 @@ lisp_gpe_remove_iface (lisp_gpe_main_t * lgm, u32 hi_index, u32 dp_table,
   hash_unset (tuns->vni_by_sw_if_index, hi->sw_if_index);
 }
 
+typedef struct
+{
+  ip_address_t *ipnis_ip;
+} lisp_gpe_neighbor_flush_ctx_t;
+
+static walk_rc_t
+lisp_gpe_neighbor_collect (index_t ipni, void *arg)
+{
+  lisp_gpe_neighbor_flush_ctx_t *ctx = arg;
+
+  vec_add1 (ctx->ipnis_ip, *ip_neighbor_get_ip (ip_neighbor_get (ipni)));
+
+  return (WALK_CONTINUE);
+}
+
+/*
+ * A LISP-GPE L3 interface is not an ethernet interface: no ARP or ND runs on
+ * it, and a neighbour's ethernet rewrite could not be built for it anyway.
+ * Neither ip_neighbor_add nor the ip_neighbor_add_del API checks the link
+ * type, though, so a static entry can still be configured on one. The
+ * admin-down in lisp_gpe_remove_iface flushes the dynamic ones and leaves
+ * the static ones, which are exactly the entries an operator programmed.
+ *
+ * Such a neighbour has to go before the unbind: fib_table_bind hands the
+ * table bind callbacks the new fib index, and ip_neighbor reads an index of 0
+ * as the always-present default table, so it would move the neighbour's host
+ * route into the default table pointing at this interface. The interface is
+ * not deleted on the delete-l3-iface path, it is parked on
+ * lgm->free_tunnel_hw_if_indices and reused for another VNI, so the route
+ * would outlive the binding that put it there. Removing the neighbours first
+ * leaves that walk nothing to carry over, the order ip_table_bind_orphans
+ * uses for the same reason.
+ */
+static void
+lisp_gpe_flush_neighbors (u32 sw_if_index)
+{
+  lisp_gpe_neighbor_flush_ctx_t ctx = {};
+  ip_address_t *ip;
+  ip_address_family_t af;
+
+  FOR_EACH_IP_ADDRESS_FAMILY (af)
+  {
+    ip_neighbor_walk (af, sw_if_index, lisp_gpe_neighbor_collect, &ctx);
+  }
+
+  vec_foreach (ip, ctx.ipnis_ip)
+    ip_neighbor_del (ip, sw_if_index);
+
+  vec_free (ctx.ipnis_ip);
+}
+
+/*
+ * The per-interface unicast FIB slot is owned by fib_table_bind: it pairs
+ * each write with the FIB_SOURCE_INTERFACE lock on the table it stores, and
+ * releases that lock when it overwrites the slot. Writing the slot here
+ * under FIB_SOURCE_LISP alone would leave a table locked in it that the
+ * next bind unlocks under FIB_SOURCE_INTERFACE.
+ */
 static void
 lisp_gpe_iface_set_table (u32 sw_if_index, u32 table_id)
 {
@@ -487,12 +546,12 @@ lisp_gpe_iface_set_table (u32 sw_if_index, u32 table_id)
 
   fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP4, table_id,
 						 FIB_SOURCE_LISP);
-  ip4_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  fib_table_bind (FIB_PROTOCOL_IP4, sw_if_index, fib_index);
   ip4_sw_interface_enable_disable (sw_if_index, 1);
 
   fib_index = fib_table_find_or_create_and_lock (FIB_PROTOCOL_IP6, table_id,
 						 FIB_SOURCE_LISP);
-  ip6_main.fib_index_by_sw_if_index[sw_if_index] = fib_index;
+  fib_table_bind (FIB_PROTOCOL_IP6, sw_if_index, fib_index);
   ip6_sw_interface_enable_disable (sw_if_index, 1);
 }
 
@@ -618,6 +677,14 @@ lisp_gpe_del_l3_iface (lisp_gpe_main_t * lgm, u32 vni, u32 table_id)
   ip4_sw_interface_enable_disable (hi->sw_if_index, 0);
   ip6_sw_interface_enable_disable (hi->sw_if_index, 0);
   lisp_gpe_tenant_del_default_routes (table_id);
+
+  /*
+   * Drop the binding last, while the table still exists: the bind took the
+   * interface's FIB_SOURCE_INTERFACE lock on it, and this releases it.
+   */
+  lisp_gpe_flush_neighbors (hi->sw_if_index);
+  fib_table_bind (FIB_PROTOCOL_IP4, hi->sw_if_index, 0);
+  fib_table_bind (FIB_PROTOCOL_IP6, hi->sw_if_index, 0);
 }
 
 /**

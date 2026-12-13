@@ -71,7 +71,7 @@ cnat_add_trace (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b,
   t->sw_if_index[VLIB_RX] = vnet_buffer (b)->sw_if_index[VLIB_RX];
   t->sw_if_index[VLIB_TX] = vnet_buffer (b)->sw_if_index[VLIB_TX];
 
-  t->generic_flow_id = vnet_buffer2 (b)->session.generic_flow_id;
+  t->generic_flow_id = b->flow_id;
   t->flow_state = vnet_buffer2 (b)->session.state;
 
   if (ts)
@@ -196,7 +196,7 @@ cnat_ip4_translate_l4 (ip4_header_t *ip4, udp_header_t *udp, u16 *pkt_csum,
       csum = ip_csum_update (csum, old_port[VLIB_TX], new_port[VLIB_TX], udp_header_t, dst_port);
       csum = ip_csum_update (csum, old_port[VLIB_RX], new_port[VLIB_RX], udp_header_t, src_port);
 
-      if (csum_diff)
+      if (csum_diff && cts_flags)
 	{
 	  *cts_flags |= CNAT_TS_RW_FLAG_CACHE_TS_L4;
 	  *csum_diff = ip_csum_fold (ip_csum_add_even (csum, *pkt_csum));
@@ -255,7 +255,7 @@ cnat_ip4_translate_l3 (ip4_header_t *ip4, ip4_address_t new_addr[VLIB_N_DIR], u3
 			     dst_address);
       csum = ip_csum_update (csum, old_addr[VLIB_RX].as_u32, new_addr[VLIB_RX].as_u32, ip4_header_t,
 			     src_address);
-      if (csum_diff)
+      if (csum_diff && cts_flags)
 	{
 	  *cts_flags |= CNAT_TS_RW_FLAG_CACHE_TS_L3;
 	  *csum_diff = ip_csum_fold (ip_csum_add_even (csum, ip4->checksum));
@@ -710,7 +710,6 @@ cnat_translation_ip6 (const cnat_5tuple_t *tuple, ip6_header_t *ip6, udp_header_
  * @param iph_offset
  * @param swap         swap (src,dst) addr & port in tup / hash
  * @return tup         the computed 5tuple
- * @return hash        optional pointer to a u64 hash of the 5tuple
  */
 static_always_inline void
 cnat_make_buffer_5tuple (vlib_buffer_t *b, ip_address_family_t af, cnat_5tuple_t *tup,
@@ -841,10 +840,11 @@ cnat_load_balance (const cnat_translation_t *ct, ip_address_family_t af, ip4_hea
   const load_balance_t *lb0;
   const dpo_id_t *dpo0;
   u32 hash_c0, bucket0;
+  index_t trk_index;
 
   lb0 = load_balance_get (ct->ct_lb.dpoi_index);
   if (PREDICT_FALSE (!lb0->lb_n_buckets))
-    return (NULL);
+    return (0);
 
   /* session table miss */
   hash_c0 = (AF_IP4 == af ? ip4_compute_flow_hash (ip4, lb0->lb_hash_config) :
@@ -858,8 +858,10 @@ cnat_load_balance (const cnat_translation_t *ct, ip_address_family_t af, ip4_hea
   dpo0 = load_balance_get_fwd_bucket (lb0, bucket0);
 
   *dpoi_index = dpo0->dpoi_index;
-
-  return &ct->ct_active_paths[bucket0];
+  trk_index = ct->ct_active_paths_indexes[bucket0];
+  if (PREDICT_FALSE (trk_index == CNAT_EP_TRK_INVALID_INDEX))
+    return NULL;
+  return &cnat_ep_trk_pool[trk_index];
 }
 
 /**
@@ -924,6 +926,7 @@ cnat_rsession_create (cnat_timestamp_rewrite_t *rw, u32 flow_id, u32 ret_fib_ind
 {
   cnat_bihash_kv_t rkey = { 0 };
   cnat_session_t *rsession = (cnat_session_t *) &rkey;
+  cnat_session_stale_cleanup_t cleanup = { 0 };
 
   /* For ICMP echo, the echo identifier is a single field mapped to both
    * ports in the 5-tuple. Sync port[VLIB_TX] with port[VLIB_RX] (which
@@ -991,9 +994,11 @@ cnat_rsession_create (cnat_timestamp_rewrite_t *rw, u32 flow_id, u32 ret_fib_ind
       (*sport_failures)++;
     }
 
-  cnat_bihash_add_with_overwrite_cb (&cnat_session_db, &rkey, cnat_session_free_stale_cb, NULL);
+  cnat_bihash_add_with_overwrite_cb (&cnat_session_db, &rkey, cnat_session_free_stale_cb,
+				     &cleanup);
 
 out:
+  cnat_session_cleanup_stale (&cleanup);
   cnat_log_session_create (rsession);
 }
 
@@ -1002,7 +1007,7 @@ cnat_set_rw_next_node (vlib_buffer_t *b, const cnat_timestamp_rewrite_t *rw, u16
 {
   if (rw)
     {
-      *next0 = rw->cts_dpoi_next_node == (u16) ~0 ? *next0 : rw->cts_dpoi_next_node;
+      *next0 = rw->cts_dpoi_next_node == CTS_DPOI_NEXT_UNSET ? *next0 : rw->cts_dpoi_next_node;
       vnet_buffer (b)->ip.adj_index[VLIB_TX] =
 	rw->cts_lbi == (u32) ~0 ? vnet_buffer (b)->ip.adj_index[VLIB_TX] : rw->cts_lbi;
     }
@@ -1120,8 +1125,7 @@ cnat_lookup_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *fr
       rv[0] = cnat_bihash_search_i2_hash (&cnat_session_db, hash[0], &bkey[0], &bvalue[0]);
       cnat_lookup_create_or_return (b[0], rv[0], &bkey[0], &bvalue[0], now, hash[0], is_v6,
 				    alloc_if_not_found);
-      rv[1] = cnat_bihash_search_i2_hash (&cnat_session_db, hash[1], &bkey[1],
-					  &bvalue[1]);
+      rv[1] = cnat_bihash_search_i2_hash (&cnat_session_db, hash[1], &bkey[1], &bvalue[1]);
       cnat_lookup_create_or_return (b[1], rv[1], &bkey[1], &bvalue[1], now, hash[1], is_v6,
 				    alloc_if_not_found);
       rv[2] = cnat_bihash_search_i2_hash (&cnat_session_db, hash[2], &bkey[2], &bvalue[2]);

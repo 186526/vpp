@@ -1,12 +1,53 @@
 package main
 
 import (
+	"time"
+
 	. "fd.io/hs-test/infra"
+	. "github.com/onsi/gomega"
+)
+
+type tlsTestEngine struct {
+	cliArg string
+}
+
+var (
+	tlsEnginePicotls = tlsTestEngine{cliArg: "tls-engine 2"}
 )
 
 func init() {
 	RegisterTlsTests(TlsAlpMatchTest, TlsAlpnOverlapMatchTest, TlsAlpnServerPriorityMatchTest, TlsAlpnMismatchTest,
-		TlsAlpnEmptyServerListTest, TlsAlpnEmptyClientListTest, TlsCrlRejectThenAllowTest)
+		TlsAlpnEmptyServerListTest, TlsAlpnEmptyClientListTest, TlsCrlRejectThenAllowTest,
+		TlsPicotlsAlpnEmptyServerListTest, TlsPicotlsAlpnEmptyClientListTest)
+	RegisterTlsTapTests(TlsFinDrainTest)
+}
+
+// The client waits until TLS dequeues its plaintext, then half-closes. The
+// server must account for every byte when the TCP FIN reaches its TLS session.
+func TlsFinDrainTest(s *TlsTapSuite) {
+	serverVpp := s.Containers.ServerVpp.VppInstance
+	clientVpp := s.Containers.ClientVpp.VppInstance
+	uri := "tls://" + s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
+
+	Log(serverVpp.Vppctl("test tls server uri " + uri + " rx-fifo-size 4m"))
+	o := clientVpp.Vppctl("test tls client uri " + uri + " send-bytes 1m nclients 16")
+	Log(o)
+	AssertNotContains(o, "timeout")
+	AssertNotContains(o, "connect error")
+	var stats string
+	Eventually(func() string {
+		stats = serverVpp.Vppctl("show test tls server")
+		return stats
+	}).WithTimeout(30 * time.Second).WithPolling(100 * time.Millisecond).
+		Should(ContainSubstring("received bytes 16777216"))
+	AssertContains(stats, "accepted connections 16")
+}
+
+func tlsCmd(cmd string, engine tlsTestEngine) string {
+	if engine.cliArg == "" {
+		return cmd
+	}
+	return cmd + " " + engine.cliArg
 }
 
 func TlsCrlRejectThenAllowTest(s *TlsSuite) {
@@ -90,11 +131,19 @@ func TlsAlpnMismatchTest(s *TlsSuite) {
 }
 
 func TlsAlpnEmptyServerListTest(s *TlsSuite) {
+	tlsAlpnEmptyServerListTest(s, tlsTestEngine{})
+}
+
+func TlsPicotlsAlpnEmptyServerListTest(s *TlsSuite) {
+	tlsAlpnEmptyServerListTest(s, tlsEnginePicotls)
+}
+
+func tlsAlpnEmptyServerListTest(s *TlsSuite, engine tlsTestEngine) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
-	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server uri tls://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl(tlsCmd("test tls server uri tls://"+serverAddress, engine)))
 
 	uri := "tls://" + serverAddress
-	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client alpn-proto1 1 alpn-proto2 2 uri " + uri)
+	o := s.Containers.ClientVpp.VppInstance.Vppctl(tlsCmd("test tls client alpn-proto1 1 alpn-proto2 2 uri "+uri, engine))
 	Log(o)
 	AssertNotContains(o, "connect failed")
 	AssertNotContains(o, "timeout")
@@ -103,11 +152,19 @@ func TlsAlpnEmptyServerListTest(s *TlsSuite) {
 }
 
 func TlsAlpnEmptyClientListTest(s *TlsSuite) {
+	tlsAlpnEmptyClientListTest(s, tlsTestEngine{})
+}
+
+func TlsPicotlsAlpnEmptyClientListTest(s *TlsSuite) {
+	tlsAlpnEmptyClientListTest(s, tlsEnginePicotls)
+}
+
+func tlsAlpnEmptyClientListTest(s *TlsSuite, engine tlsTestEngine) {
 	serverAddress := s.Interfaces.Server.Ip4AddressString() + ":" + s.Ports.Port1
-	Log(s.Containers.ServerVpp.VppInstance.Vppctl("test tls server alpn-proto1 2 alpn-proto2 1 uri tls://" + serverAddress))
+	Log(s.Containers.ServerVpp.VppInstance.Vppctl(tlsCmd("test tls server alpn-proto1 2 alpn-proto2 1 uri tls://"+serverAddress, engine)))
 
 	uri := "tls://" + serverAddress
-	o := s.Containers.ClientVpp.VppInstance.Vppctl("test tls client uri " + uri)
+	o := s.Containers.ClientVpp.VppInstance.Vppctl(tlsCmd("test tls client uri "+uri, engine))
 	Log(o)
 	AssertNotContains(o, "connect failed")
 	AssertNotContains(o, "timeout")

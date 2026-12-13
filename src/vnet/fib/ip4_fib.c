@@ -139,11 +139,27 @@ ip4_create_fib_with_table_id (u32 table_id,
 {
     fib_table_t *fib_table;
     ip4_fib_t *v4_fib;
+    u8 need_barrier_sync = pool_get_will_expand (ip4_main.fibs);
+    vlib_main_t *vm = vlib_get_main ();
+
+    ASSERT (vm->thread_index == 0);
+
+    /*
+     * The data plane dereferences both pool bases per packet via
+     * ip4_fib_get(), so stop the workers while either one grows.
+     */
+    need_barrier_sync += pool_get_will_expand (ip4_fibs);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_sync (vm);
 
     pool_get(ip4_main.fibs, fib_table);
     clib_memset(fib_table, 0, sizeof(*fib_table));
 
     pool_get_aligned(ip4_fibs, v4_fib, CLIB_CACHE_LINE_BYTES);
+
+    if (need_barrier_sync)
+        vlib_worker_thread_barrier_release (vm);
 
     fib_table->ft_proto = FIB_PROTOCOL_IP4;
     fib_table->ft_index = (v4_fib - ip4_fibs);
@@ -611,6 +627,7 @@ VLIB_CLI_COMMAND (ip4_show_fib_command, static) = {
     .path = "show ip fib",
     .short_help = "show ip fib [summary] [table <table-id>] [index <fib-id>] [<ip4-addr>[/<mask>]] [mtrie] [detail] [memory]",
     .function = ip4_show_fib,
+    .is_mp_safe = 1,
 };
 
 static clib_error_t *

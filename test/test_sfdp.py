@@ -11,47 +11,29 @@ from vpp_papi import VppEnum
 from scapy.packet import Raw
 from scapy.layers.l2 import Ether
 from scapy.layers.inet import IP, UDP, TCP, ICMP
-from scapy.layers.inet6 import IPv6
+from scapy.layers.inet6 import IPv6, ICMPv6EchoRequest
 
 
-@unittest.skipIf(
-    "sfdp_services" in config.excluded_plugins,
-    "SFDP_Services plugin is required to run SFDP tests",
-)
-class TestSfdp(VppTestCase):
-    """SFDP Infrastructure tests"""
-
-    @classmethod
-    def setUpClass(cls):
-        super(TestSfdp, cls).setUpClass()
-        try:
-            cls.create_pg_interfaces(range(4))
-            for i in cls.pg_interfaces:
-                i.config_ip4()
-                i.config_ip6()
-                i.resolve_arp()
-                i.resolve_ndp()
-                i.admin_up()
-        except Exception:
-            super(TestSfdp, cls).tearDownClass()
-            raise
-
-    @classmethod
-    def tearDownClass(cls):
-        for i in cls.pg_interfaces:
-            i.unconfig_ip4()
-            i.unconfig_ip6()
-            i.admin_down()
-        super(TestSfdp, cls).tearDownClass()
-
+class BaseSfdpTest(VppTestCase):
     def create_tcp_packet(
-        self, src_mac, dst_mac, src_ip, dst_ip, sport, dport, flags="S", ttl=64
+        self,
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        sport,
+        dport,
+        flags="S",
+        ttl=64,
+        seq=0,
+        ack=0,
+        payload=b"\xa5" * 100,
     ):
         return (
             Ether(src=src_mac, dst=dst_mac)
             / IP(src=src_ip, dst=dst_ip, ttl=ttl)
-            / TCP(sport=sport, dport=dport, flags=flags)
-            / Raw(b"\xa5" * 100)
+            / TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack)
+            / Raw(payload)
         )
 
     def create_udp_packet(self, src_mac, dst_mac, src_ip, dst_ip, sport, dport, ttl=64):
@@ -63,13 +45,24 @@ class TestSfdp(VppTestCase):
         )
 
     def create_tcp6_packet(
-        self, src_mac, dst_mac, src_ip, dst_ip, sport, dport, flags="S", hlim=64
+        self,
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        sport,
+        dport,
+        flags="S",
+        hlim=64,
+        seq=0,
+        ack=0,
+        payload=b"\xa5" * 100,
     ):
         return (
             Ether(src=src_mac, dst=dst_mac)
             / IPv6(src=src_ip, dst=dst_ip, hlim=hlim)
-            / TCP(sport=sport, dport=dport, flags=flags)
-            / Raw(b"\xa5" * 100)
+            / TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack)
+            / Raw(payload)
         )
 
     def create_udp6_packet(
@@ -82,7 +75,77 @@ class TestSfdp(VppTestCase):
             / Raw(b"\xa5" * 100)
         )
 
-    # SFDP is configured on IPv4 feat-arc by default
+    def get_timeout_index(self, timeout_name):
+
+        # Get timeout entries matching provided timeout_name
+        timeouts = [
+            timeout
+            for timeout in self.vapi.sfdp_timeout_dump()
+            if timeout.name == timeout_name
+        ]
+
+        # Verify there is only one entry matching this timeout_name
+        self.assertEqual(
+            1, len(timeouts), f"Expected exactly one timeout named {timeout_name}"
+        )
+        return timeouts[0].index
+
+    def set_timeout(self, timeout_name, value):
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index(timeout_name),
+            timeout_value=value,
+        )
+
+    def sessions(self):
+        return list(self.vapi.sfdp_session_dump())
+
+    def wait_no_sessions(self, timeout=5.0, tick=0.02):
+        steps = int(timeout / tick) + 1
+        for _ in range(steps):
+            if len(self.sessions()) == 0:
+                return
+            self.virtual_sleep(tick)
+        remaining = self.sessions()
+        self.assertEqual(
+            len(remaining),
+            0,
+            f"Sessions still present after {timeout}s: "
+            f"{[(s.session_idx, s.state) for s in remaining]}",
+        )
+
+    def verify_basic_session_state(
+        self,
+        sess,
+        expected_protocol,
+        expected_state,
+        expected_session_type,
+        expected_src_ip=None,
+        expected_dst_ip=None,
+    ):
+        self.assertEqual(
+            sess.protocol, expected_protocol, f"Protocol should be {expected_protocol}"
+        )
+        self.assertEqual(sess.state, expected_state, "Unexpected session state")
+        self.assertEqual(
+            sess.session_type, expected_session_type, "Unexpected session type"
+        )
+
+        if expected_src_ip and expected_dst_ip:
+            detail_output = self.vapi.cli(
+                f"show sfdp session-detail {hex(sess.session_id)}"
+            )
+            self.assertIn(
+                expected_src_ip,
+                detail_output,
+                "cli output does not show expected source IP",
+            )
+            self.assertIn(
+                expected_dst_ip,
+                detail_output,
+                "cli output does not show expected destination IP",
+            )
+
     def _configure_sfdp(self, enable_ip4=True, enable_ip6=False):
         """Base SFDP Configuration"""
         self.assertTrue(
@@ -181,16 +244,9 @@ class TestSfdp(VppTestCase):
         self.assertTrue(
             disable_ip4 or disable_ip6, "SFDP must be disabled for either ip4/ip6"
         )
-        # Expire active sessions
+        # Cleanup existing sessions
         self.vapi.sfdp_kill_session(is_all=True)
-        # Sleep one second to ensure expired sessions
-        # are removed by process node 'sfdp_expire_node'
-        self.virtual_sleep(1)
-
-        sessions = self.vapi.sfdp_session_dump()
-        self.assertEqual(
-            len(sessions), 0, "SFDP sessions are still present after cleanup"
-        )
+        self.wait_no_sessions()
 
         # Disable SFDP on interfaces
         if disable_ip4:
@@ -238,39 +294,36 @@ class TestSfdp(VppTestCase):
             is_del=True,
         )
 
-    def _verify_basic_session_state(
-        self,
-        sess,
-        expected_protocol,
-        expected_state,
-        expected_session_type,
-        expected_src_ip=None,
-        expected_dst_ip=None,
-    ):
-        """Verify basic session state"""
-        self.assertEqual(
-            sess.protocol, expected_protocol, f"Protocol should be {expected_protocol}"
-        )
-        self.assertEqual(sess.state, expected_state, "Unexpected session state")
-        self.assertEqual(
-            sess.session_type, expected_session_type, "Unexpected session type"
-        )
 
-        # Verify session detail via CLI if IPs are provided
-        if expected_src_ip and expected_dst_ip:
-            detail_output = self.vapi.cli(
-                f"show sfdp session-detail {hex(sess.session_id)}"
-            )
-            self.assertIn(
-                expected_src_ip,
-                detail_output,
-                "cli output does not show expected source IP",
-            )
-            self.assertIn(
-                expected_dst_ip,
-                detail_output,
-                "cli output does not show expected destination IP",
-            )
+@unittest.skipIf(
+    "sfdp_services" in config.excluded_plugins,
+    "SFDP_Services plugin is required to run SFDP tests",
+)
+class TestSfdp(BaseSfdpTest):
+    """SFDP Infrastructure tests"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestSfdp, cls).setUpClass()
+        try:
+            cls.create_pg_interfaces(range(4))
+            for i in cls.pg_interfaces:
+                i.config_ip4()
+                i.config_ip6()
+                i.resolve_arp()
+                i.resolve_ndp()
+                i.admin_up()
+        except Exception:
+            super(TestSfdp, cls).tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for i in cls.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.admin_down()
+        super(TestSfdp, cls).tearDownClass()
 
     def test_sfdp_api_configuration(self):
         """Test SFDP configuration"""
@@ -283,6 +336,18 @@ class TestSfdp(VppTestCase):
             self.assertEqual(
                 svc.scope, "default", "Service does not have 'default' scope"
             )
+
+        # Verify default timeouts are registered with their initial values
+        expected_timeouts = {
+            "embryonic": 5,
+            "established": 120,
+            "tcp-established": 3600,
+            "security": 30,
+        }
+        timeouts = {timeout.name: timeout for timeout in self.vapi.sfdp_timeout_dump()}
+        for name, timeout_value in expected_timeouts.items():
+            self.assertIn(name, timeouts)
+            self.assertEqual(timeouts[name].timeout_value, timeout_value)
 
         # Test tenant add
         reply = self.vapi.sfdp_tenant_add_del(
@@ -346,23 +411,48 @@ class TestSfdp(VppTestCase):
         # Test timeout configuration
         reply = self.vapi.sfdp_set_timeout(
             tenant_id=100,
-            timeout_id=0,  # Timeout ID 0 / embryonic
+            timeout_id=self.get_timeout_index("embryonic"),
             timeout_value=31,
         )
         self.assertEqual(reply.retval, 0)
 
         reply = self.vapi.sfdp_set_timeout(
             tenant_id=100,
-            timeout_id=1,  # Timeout ID 1 / established
+            timeout_id=self.get_timeout_index("established"),
             timeout_value=3601,
         )
         self.assertEqual(reply.retval, 0)
 
+        # Get timeouts values configured for this specific tenant
+        current_timeouts = {
+            timeout.name: timeout
+            for timeout in self.vapi.sfdp_timeout_dump(tenant_id=100)
+        }
+        self.assertEqual(current_timeouts["embryonic"].timeout_value, 31)
+        self.assertEqual(current_timeouts["established"].timeout_value, 3601)
+
         # Verify timeouts are set correctly via tenant dump
         tenants = self.vapi.sfdp_tenant_dump()
         tenant = tenants[0]
-        self.assertEqual(tenant.timeout[0], 31, "Timeout ID 0 should be 31 seconds")
-        self.assertEqual(tenant.timeout[1], 3601, "Timeout ID 1 should be 3601 seconds")
+        self.assertEqual(
+            tenant.timeout[self.get_timeout_index("embryonic")],
+            31,
+            "embryonic timeout should be 31 seconds",
+        )
+        self.assertEqual(
+            tenant.timeout[self.get_timeout_index("established")],
+            3601,
+            "established timeout should be 3601 seconds",
+        )
+
+        # Negative test - invalid timeout ID should return an API error
+        with self.vapi.assert_negative_api_retval():
+            rv = self.vapi.sfdp_set_timeout(
+                tenant_id=100,
+                timeout_id=0xFF,
+                timeout_value=30,
+            )
+        self.assertEqual(rv.retval, -1)
 
         # Test tenant delete
         reply = self.vapi.sfdp_tenant_add_del(
@@ -431,9 +521,10 @@ class TestSfdp(VppTestCase):
         # Verify timeouts are set correctly via tenant dump
         tenants = self.vapi.sfdp_tenant_dump()
         tenant = tenants[0]
-
         self.assertEqual(
-            tenant.timeout[0], 35, "Timeout ID 0 (embryonic) should be 35 seconds"
+            tenant.timeout[self.get_timeout_index("embryonic")],
+            35,
+            "embryonic timeout should be 35 seconds",
         )
 
         # Test tenant delete via CLI
@@ -467,7 +558,7 @@ class TestSfdp(VppTestCase):
         for sess in sessions:
             if sess.protocol == 6:  # TCP
                 found = True
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     6,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -507,7 +598,7 @@ class TestSfdp(VppTestCase):
         for sess in sessions:
             if sess.protocol == 17:  # UDP
                 found = True
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     17,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -546,7 +637,7 @@ class TestSfdp(VppTestCase):
         for sess in sessions:
             if sess.protocol == 6:  # TCP
                 found = True
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     6,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -582,7 +673,7 @@ class TestSfdp(VppTestCase):
         for sess in sessions:
             if sess.protocol == 17:  # UDP
                 found = True
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     17,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -637,7 +728,7 @@ class TestSfdp(VppTestCase):
             ):  # TCP V4
                 found_v4 = True
                 self.assertEqual(sess.tenant_id, self.tenant_id_ip4)
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     6,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -652,7 +743,7 @@ class TestSfdp(VppTestCase):
             ):  # TCP V6
                 found_v6 = True
                 self.assertEqual(sess.tenant_id, self.tenant_id_ip6)
-                self._verify_basic_session_state(
+                self.verify_basic_session_state(
                     sess,
                     6,
                     VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
@@ -696,12 +787,98 @@ class TestSfdp(VppTestCase):
         # Verify all sessions are in FSOL state and belong to tenant 1
         for sess in sessions:
             self.assertEqual(sess.tenant_id, 1, "Session should belong to tenant 1")
-            self._verify_basic_session_state(
+            self.verify_basic_session_state(
                 sess,
                 6,
                 VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
                 VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_IP4,
             )
+
+        self._cleanup_sfdp()
+
+    def test_sfdp_kill_session_batch(self):
+        """Test api to kill sfdp sessions in batches"""
+        self._configure_sfdp()
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=3600,
+        )
+
+        # Create 10 sessions
+        for sport in range(12346, 12356):
+            self.send_and_expect(
+                self.pg0,
+                self.create_tcp_packet(
+                    src_mac=self.pg0.remote_mac,
+                    dst_mac=self.pg0.local_mac,
+                    src_ip=self.pg0.remote_ip4,
+                    dst_ip=self.pg1.remote_ip4,
+                    sport=sport,
+                    dport=80,
+                ),
+                self.pg1,
+            )
+
+        # Verify 10 sessions are active
+        self.assertEqual(len(self.sessions()), 10)
+
+        # Expire two consecutive batches of 5 sessions
+        # can be killed, and verify state is as expected
+        self.vapi.sfdp_kill_session_batch(max=5)
+        self.virtual_sleep(2)
+        self.assertEqual(len(self.sessions()), 5)
+
+        self.vapi.sfdp_kill_session_batch(max=5)
+        self.virtual_sleep(2)
+        self.assertEqual(len(self.sessions()), 0)
+
+        self._cleanup_sfdp()
+
+    def test_sfdp_kill_session_batch_consecutive(self):
+        """Test api to kill sfdp sessions in consecutive batches"""
+        self._configure_sfdp()
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=3600,
+        )
+
+        # Create 10 sessions
+        for sport in range(12346, 12356):
+            self.send_and_expect(
+                self.pg0,
+                self.create_tcp_packet(
+                    src_mac=self.pg0.remote_mac,
+                    dst_mac=self.pg0.local_mac,
+                    src_ip=self.pg0.remote_ip4,
+                    dst_ip=self.pg1.remote_ip4,
+                    sport=sport,
+                    dport=80,
+                ),
+                self.pg1,
+            )
+
+        # Verify 10 sessions are active
+        self.assertEqual(len(self.sessions()), 10)
+
+        # Disable sfdp expiry node, then stack two requests. The second request
+        # spends three of its seven inspected-session budget on the first batch.
+        self.vapi.cli("test sfdp expiry disable")
+        self.vapi.sfdp_kill_session_batch(max=3)
+        self.vapi.sfdp_kill_session_batch(max=7)
+
+        # Sessions should remain present until we re-enable the expiry node
+        self.virtual_sleep(2)
+        self.assertEqual(len(self.sessions()), 10)
+
+        # Re-enable expiry; only seven sessions were marked across both requests.
+        self.vapi.cli("test sfdp expiry enable")
+        self.virtual_sleep(2)
+        self.assertEqual(len(self.sessions()), 3)
+
+        self.vapi.sfdp_kill_session_batch(max=3)
+        self.wait_no_sessions()
 
         self._cleanup_sfdp()
 
@@ -811,17 +988,16 @@ class TestSfdp(VppTestCase):
 
         # Verify both sessions are in FSOL state
         for sess in sessions:
-            self._verify_basic_session_state(
+            self.verify_basic_session_state(
                 sess,
                 6,
                 VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
                 VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_IP4,
             )
 
-        # Cleanup - expire sessions + wait until they
-        # are deleted by expiry node
+        # Cleanup existing sessions
         self.vapi.sfdp_kill_session(is_all=True)
-        self.virtual_sleep(1)
+        self.wait_no_sessions()
 
         # Disable SFDP on interfaces
         self.vapi.sfdp_interface_input_set(
@@ -841,10 +1017,411 @@ class TestSfdp(VppTestCase):
 
 
 @unittest.skipIf(
+    "sfdp_services" in config.excluded_plugins
+    or "sfdp_services_sample" in config.excluded_plugins,
+    "SFDP services and SFDP sample services plugins are required to run this test",
+)
+class TestSfdpSampleTimeout(BaseSfdpTest):
+    """Test SFDP custom timeout infrastructure"""
+
+    tenant_id = 100
+
+    # sfdp_services_sample plugin is disabled by default.
+    # Enabling it triggers registration of custom timeout "sample-timeout"
+    extra_vpp_plugin_config = [
+        "plugin sfdp_services_sample_plugin.so { enable }",
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            cls.create_pg_interfaces(range(2))
+            for interface in cls.pg_interfaces:
+                interface.config_ip4()
+                interface.resolve_arp()
+                interface.admin_up()
+        except Exception:
+            super().tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for interface in cls.pg_interfaces:
+            interface.unconfig_ip4()
+            interface.admin_down()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+
+        reply = self.vapi.sfdp_tenant_add_del(
+            tenant_id=100,
+            is_del=False,
+        )
+        self.assertEqual(reply.retval, 0)
+
+        # Set tenant service chain to go through sample service
+        # which sets 'sample-timeout' for each session
+        reply = self.vapi.sfdp_set_services(
+            tenant_id=self.tenant_id,
+            dir=VppEnum.vl_api_sfdp_session_direction_t.SFDP_API_FORWARD,
+            n_services=2,
+            services=[
+                {"data": "sample-non-terminal"},
+                {"data": "ip4-lookup"},
+            ],
+        )
+        self.assertEqual(reply.retval, 0)
+
+        reply = self.vapi.sfdp_set_services(
+            tenant_id=self.tenant_id,
+            dir=VppEnum.vl_api_sfdp_session_direction_t.SFDP_API_REVERSE,
+            n_services=2,
+            services=[
+                {"data": "sample-non-terminal"},
+                {"data": "ip4-lookup"},
+            ],
+        )
+        self.assertEqual(reply.retval, 0)
+
+        self.vapi.sfdp_interface_input_set(
+            sw_if_index=self.pg0.sw_if_index,
+            tenant_id=self.tenant_id,
+            is_disable=False,
+        )
+
+    def tearDown(self):
+        self.vapi.sfdp_kill_session(is_all=True)
+        self.wait_no_sessions()
+        self.vapi.sfdp_interface_input_set(
+            sw_if_index=self.pg0.sw_if_index,
+            tenant_id=self.tenant_id,
+            is_disable=True,
+        )
+        self.vapi.sfdp_tenant_add_del(tenant_id=self.tenant_id, is_del=True)
+        super().tearDown()
+
+    def test_sample_timeout_registration(self):
+        # Dump registered timeouts and verify that sample-timeout is registered.
+        timeouts = list(self.vapi.sfdp_timeout_dump())
+        self.assertEqual(len(timeouts), 5)
+
+        # Verify that there is only a single 'sample-timeout' entry
+        custom_timeouts = [
+            timeout for timeout in timeouts if timeout.name == "sample-timeout"
+        ]
+        self.assertEqual(len(custom_timeouts), 1)
+
+        # Verify that custom timeout has default value of 120 seconds
+        custom_timeout = custom_timeouts[0]
+        self.assertEqual(custom_timeout.timeout_value, 120)
+
+        # Verify that tenant has default custom timeout value configured
+        tenant_timeouts = {
+            timeout.name: timeout
+            for timeout in self.vapi.sfdp_timeout_dump(tenant_id=self.tenant_id)
+        }
+        self.assertEqual(tenant_timeouts["sample-timeout"].timeout_value, 120)
+
+        # Update custom timeout value for tenant & verify it was updated
+        reply = self.vapi.sfdp_set_timeout(
+            tenant_id=self.tenant_id,
+            timeout_id=custom_timeout.index,
+            timeout_value=10,
+        )
+        self.assertEqual(reply.retval, 0)
+
+        tenant_timeouts = {
+            timeout.name: timeout
+            for timeout in self.vapi.sfdp_timeout_dump(tenant_id=self.tenant_id)
+        }
+        self.assertEqual(tenant_timeouts["sample-timeout"].timeout_value, 10)
+
+        # Verify that modifying a tenant timeout does not affect global default
+        timeouts = {timeout.name: timeout for timeout in self.vapi.sfdp_timeout_dump()}
+        self.assertEqual(timeouts["sample-timeout"].timeout_value, 120)
+
+        # Send traffic & create SFDP session associated with tenant
+        self.send_and_expect(
+            self.pg0,
+            self.create_udp_packet(
+                self.pg0.remote_mac,
+                self.pg0.local_mac,
+                self.pg0.remote_ip4,
+                self.pg1.remote_ip4,
+                sport=12345,
+                dport=23456,
+            ),
+            self.pg1,
+        )
+
+        # Verify single session has been created
+        # Sample service should set it to "established" state
+        sessions = self.sessions()
+        self.assertEqual(len(sessions), 1)
+        self.verify_basic_session_state(
+            sessions[0],
+            17,
+            VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_ESTABLISHED,
+            VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_IP4,
+        )
+
+        # Verify that SFDP session only expires after the specified
+        # 'sample-timeout' timeout value
+        self.virtual_sleep(7)  # Session should still exist after 7 seconds
+        self.assertEqual(len(self.sessions()), 1)
+        self.virtual_sleep(6)  # Once 10 second threshold is reached, session is deleted
+        self.wait_no_sessions()
+
+
+@unittest.skipIf(
+    "sfdp_services" in config.excluded_plugins
+    or "sfdp_services_sample" in config.excluded_plugins,
+    "SFDP services and SFDP sample services plugins are required to run this test",
+)
+class TestSfdpSampleParser(BaseSfdpTest):
+    """Test SFDP custom parser registration"""
+
+    extra_vpp_plugin_config = [
+        "plugin sfdp_services_sample_plugin.so { enable }",
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            cls.create_pg_interfaces(range(2))
+            for interface in cls.pg_interfaces:
+                interface.config_ip4()
+                interface.resolve_arp()
+                interface.admin_up()
+        except Exception:
+            super().tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for interface in cls.pg_interfaces:
+            interface.unconfig_ip4()
+            interface.admin_down()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        self._configure_sfdp()
+
+        # Disable SFDP interface_input, and rather configure
+        # our custom parser_input
+        self.vapi.sfdp_interface_input_set(
+            sw_if_index=self.pg0.sw_if_index,
+            tenant_id=self.tenant_id_ip4,
+            is_disable=True,
+        )
+
+        self.vapi.cli(
+            f"set sfdp sample-parser {self.pg0.name} tenant {self.tenant_id_ip4}"
+        )
+        self.vapi.cli(
+            f"set sfdp sample-parser {self.pg1.name} tenant {self.tenant_id_ip4}"
+        )
+
+    def tearDown(self):
+        # Disable our custom parser_input and
+        # re-enable interface_input on interface
+        self.vapi.cli(
+            f"set sfdp sample-parser {self.pg0.name} "
+            f"tenant {self.tenant_id_ip4} disable"
+        )
+        self.vapi.cli(
+            f"set sfdp sample-parser {self.pg1.name} "
+            f"tenant {self.tenant_id_ip4} disable"
+        )
+        self.vapi.sfdp_interface_input_set(
+            sw_if_index=self.pg0.sw_if_index,
+            tenant_id=self.tenant_id_ip4,
+            is_disable=False,
+        )
+        self._cleanup_sfdp()
+        super().tearDown()
+
+    def test_sample_parser_lookup(self):
+        """Test SFDP lookup using custom parser"""
+        # Send forward and reverse traffic
+        # and expect the custom parser to match
+        # them against the appropriate session
+        sport = 10000
+        dport = 20000
+        forward = self.create_udp_packet(
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            self.pg0.remote_ip4,
+            self.pg1.remote_ip4,
+            sport=sport,
+            dport=dport,
+        )
+        reverse = self.create_udp_packet(
+            self.pg1.remote_mac,
+            self.pg1.local_mac,
+            self.pg1.remote_ip4,
+            self.pg0.remote_ip4,
+            sport=dport,
+            dport=sport,
+        )
+
+        self.send_and_expect(
+            self.pg0, [forward] * 5, self.pg1
+        )  # Send five forward packets to exercise vector and tail lookup paths
+        self.send_and_expect(self.pg1, reverse, self.pg0)  # Send one reverse packet
+
+        # Single session is expected to be created
+        sessions = self.sessions()
+        self.assertEqual(len(sessions), 1)
+        session = sessions[0]
+        self.assertEqual(
+            session.session_type,
+            VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_USER,  # Session type 'user' with custom parsers
+        )
+        self.assertEqual(session.protocol, 17)
+
+        # Check CLI output, and verify sessions created with custom parser are present
+        output = self.vapi.cli("show sfdp session-table")
+        self.assertIn("custom-parser: sample-ip4-parser", output)
+        self.assertIn(f"{self.pg0.remote_ip4}:{sport}", output)
+        self.assertIn(f"{self.pg1.remote_ip4}:{dport}", output)
+
+        # Verify custom parser's context/ingress/egress format function
+        details = self.vapi.cli(f"show sfdp session-detail {hex(session.session_id)}")
+        self.assertRegex(details, r"forward flow:\n\s+bytes: \d+\n\s+packets: 5")
+        self.assertRegex(details, r"reverse flow:\n\s+bytes: \d+\n\s+packets: 1")
+
+
+@unittest.skipIf(
     "sfdp_services" in config.excluded_plugins,
     "SFDP_Services plugin is required to run SFDP tests",
 )
-class TestSfdpTimer(VppTestCase):
+class TestSfdpLookupGuard(BaseSfdpTest):
+    """SFDP lookup guard: bit-shift bounds and slow-path normalization"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestSfdpLookupGuard, cls).setUpClass()
+        try:
+            cls.create_pg_interfaces(range(4))
+            for i in cls.pg_interfaces:
+                i.config_ip4()
+                i.config_ip6()
+                i.resolve_arp()
+                i.resolve_ndp()
+                i.admin_up()
+        except Exception:
+            super(TestSfdpLookupGuard, cls).tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        for i in cls.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.admin_down()
+        super(TestSfdpLookupGuard, cls).tearDownClass()
+
+    def test_icmpv6_out_of_range_type_no_session(self):
+        """ICMPv6 type>=192 (t128 shift >= 64) must not create a session"""
+        self._configure_sfdp(enable_ip4=False, enable_ip6=True)
+
+        pkt_icmp6_oor = (
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IPv6(src=self.pg0.remote_ip6, dst=self.pg1.remote_ip6)
+            / ICMPv6EchoRequest(type=200)
+        )
+        self.send_and_assert_no_replies(self.pg0, pkt_icmp6_oor)
+
+        self.assertEqual(
+            len(self.vapi.sfdp_session_dump()),
+            0,
+            "ICMPv6 type=200 must not create a session",
+        )
+
+        self._cleanup_sfdp(disable_ip4=False, disable_ip6=True)
+
+    def test_tcp4_slowpath_creates_session(self):
+        """TCP IPv4 in slow-path vector (batched with unknown-proto) creates a session
+
+        Sending a TCP packet after an unknown-protocol packet forces SFDP to
+        re-process the tail of the vector via the slow-path, exercising the
+        norm masking for non-ICMP protocols.
+        """
+        self._configure_sfdp(enable_ip4=True, enable_ip6=False)
+
+        pkt_unknown = (
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IP(src=self.pg0.remote_ip4, dst=self.pg1.remote_ip4, proto=253)
+            / Raw(b"\x00" * 4)
+        )
+        pkt_tcp4 = self.create_tcp_packet(
+            src_mac=self.pg0.remote_mac,
+            dst_mac=self.pg0.local_mac,
+            src_ip=self.pg0.remote_ip4,
+            dst_ip=self.pg1.remote_ip4,
+            sport=10001,
+            dport=80,
+            flags="S",
+        )
+        self.pg0.add_stream([pkt_unknown, pkt_tcp4])
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        sessions = self.vapi.sfdp_session_dump()
+        self.assertEqual(len(sessions), 1, "TCP IPv4 slow-path session must be created")
+        self.verify_basic_session_state(
+            sessions[0],
+            6,
+            VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
+            VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_IP4,
+        )
+
+        self._cleanup_sfdp(disable_ip4=True, disable_ip6=False)
+
+    def test_tcp6_slowpath_creates_session(self):
+        """TCP IPv6 in slow-path vector (batched with unknown-proto) creates a session"""
+        self._configure_sfdp(enable_ip4=False, enable_ip6=True)
+
+        pkt_unknown6 = (
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IPv6(src=self.pg0.remote_ip6, dst=self.pg1.remote_ip6, nh=253)
+            / Raw(b"\x00" * 4)
+        )
+        pkt_tcp6 = self.create_tcp6_packet(
+            src_mac=self.pg0.remote_mac,
+            dst_mac=self.pg0.local_mac,
+            src_ip=self.pg0.remote_ip6,
+            dst_ip=self.pg1.remote_ip6,
+            sport=10002,
+            dport=80,
+            flags="S",
+        )
+        self.pg0.add_stream([pkt_unknown6, pkt_tcp6])
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        sessions = self.vapi.sfdp_session_dump()
+        self.assertEqual(len(sessions), 1, "TCP IPv6 slow-path session must be created")
+        self.verify_basic_session_state(
+            sessions[0],
+            6,
+            VppEnum.vl_api_sfdp_session_state_t.SFDP_API_SESSION_STATE_FSOL,
+            VppEnum.vl_api_sfdp_session_type_t.SFDP_API_SESSION_TYPE_IP6,
+        )
+
+        self._cleanup_sfdp(disable_ip4=False, disable_ip6=True)
+
+
+@unittest.skipIf(
+    "sfdp_services" in config.excluded_plugins,
+    "SFDP_Services plugin is required to run SFDP tests",
+)
+class TestSfdpTimer(BaseSfdpTest):
     """SFDP timer wheel behavior"""
 
     # 20ms makes one wheel turn (2048 slots) in 40.96s.
@@ -897,12 +1474,15 @@ class TestSfdpTimer(VppTestCase):
         self.assertNotIn(session_id, self._session_ids())
 
     def _send_embryonic_tcp_syn(self, dst_ip, sport):
-        pkt = (
-            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
-            / IP(src=self.pg0.remote_ip4, dst=dst_ip)
-            / TCP(sport=sport, dport=80, flags="S")
+        pkt = self.create_tcp_packet(
+            src_mac=self.pg0.remote_mac,
+            dst_mac=self.pg0.local_mac,
+            src_ip=self.pg0.remote_ip4,
+            dst_ip=dst_ip,
+            sport=sport,
+            dport=80,
+            flags="S",
         )
-
         self.pg0.add_stream(pkt)
         self.pg_enable_capture(self.pg_interfaces)
         self.pg_start()
@@ -916,7 +1496,11 @@ class TestSfdpTimer(VppTestCase):
 
     def test_sfdp_timer_interval_rearm_after_wheel_turn(self):
         """Session still expires after a rearm beyond one wheel turn"""
-        self.vapi.cli("set sfdp timeout tenant 1 embryonic 50")
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=50,
+        )
 
         self._send_embryonic_tcp_syn("198.51.100.2", 12346)
         session_id = self._wait_for_session_appear()
@@ -925,7 +1509,11 @@ class TestSfdpTimer(VppTestCase):
     def test_sfdp_kill_is_faster_than_timeout(self):
         """Killing a session expires it within one tick, not after its timeout"""
         # Very long timeout so natural expiry won't interfere
-        self.vapi.cli("set sfdp timeout tenant 1 embryonic 3600")
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=3600,
+        )
 
         self._send_embryonic_tcp_syn("198.51.100.2", 12346)
         session_id = self._wait_for_session_appear()
@@ -941,7 +1529,11 @@ class TestSfdpTimer(VppTestCase):
 
     def test_sfdp_kill_all_is_faster_than_timeout(self):
         """kill_all expires all sessions within one tick"""
-        self.vapi.cli("set sfdp timeout tenant 1 embryonic 3600")
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=3600,
+        )
 
         for sport in [12346, 12347, 12348]:
             self._send_embryonic_tcp_syn("198.51.100.2", sport)
@@ -957,7 +1549,11 @@ class TestSfdpTimer(VppTestCase):
     def test_sfdp_kill_rearmed_session(self):
         """Killing a rearmed session (past first wheel revolution) works within one tick"""
         # Timeout > one wheel turn (2048 * 0.02 = 40.96s) to force a rearm
-        self.vapi.cli("set sfdp timeout tenant 1 embryonic 50")
+        self.vapi.sfdp_set_timeout(
+            tenant_id=1,
+            timeout_id=self.get_timeout_index("embryonic"),
+            timeout_value=50,
+        )
 
         self._send_embryonic_tcp_syn("198.51.100.2", 12346)
         session_id = self._wait_for_session_appear()
