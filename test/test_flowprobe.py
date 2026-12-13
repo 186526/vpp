@@ -734,6 +734,7 @@ class Flowprobe(MethodHolder):
         self.logger.info("FFP_TEST_FINISH_TX_WHICH")
 
 
+@tag_run_solo
 @unittest.skipIf(
     "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
 )
@@ -839,7 +840,9 @@ class StatelessAfterStateful(MethodHolder):
         sent = self.send_packets(src_if=self.pg3, dst_if=self.pg4)
 
         self.vapi.ipfix_flush()
-        p = self.wait_for_cflow_packet(self.collector, template_id, timeout=8)
+        # In the stateful mode the record is exported when the passive timer
+        # expires, not on the packet, so it needs the full passive interval.
+        p = self.wait_for_cflow_packet(self.collector, template_id, timeout=15)
         self.assertTrue(p.haslayer(Data))
         self.verify_cflow_data(decoder, sent, p)
 
