@@ -13,6 +13,7 @@
 #include <vppinfra/sparse_vec.h>
 #include <vnet/l2/l2_bvi.h>
 #include <vnet/classify/pcap_classify.h>
+#include <vnet/span/span.h>
 
 #define foreach_ethernet_input_next		\
   _ (PUNT, "error-punt")			\
@@ -610,8 +611,14 @@ eth_input_tag_lookup (vlib_main_t * vm, vnet_main_t * vnm,
 
   if (l->err == ETHERNET_ERROR_NONE)
     {
+      u32 old_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
+
       vnet_buffer (b)->sw_if_index[VLIB_RX] = l->sw_if_index;
       ethernet_buffer_set_vlan_count (b, l->n_tags);
+
+      /* A vlan subinterface source is only known here, after the lookup */
+      if (l->sw_if_index != old_sw_if_index && PREDICT_FALSE (span_device_rx_span (l->sw_if_index)))
+	span_mirror_rx_subif (vm, b);
     }
   else
     b->error = node->errors[l->err];
@@ -1480,6 +1487,17 @@ ethernet_input_inline (vlib_main_t * vm,
 	    error1 !=
 	    ETHERNET_ERROR_NONE ? old_sw_if_index1 : new_sw_if_index1;
 
+	  /* A vlan subinterface source is only known here */
+	  if (variant != ETHERNET_INPUT_VARIANT_ETHERNET_TYPE)
+	    {
+	      if (error0 == ETHERNET_ERROR_NONE && new_sw_if_index0 != old_sw_if_index0 &&
+		  PREDICT_FALSE (span_device_rx_span (new_sw_if_index0)))
+		span_mirror_rx_subif (vm, b0);
+	      if (error1 == ETHERNET_ERROR_NONE && new_sw_if_index1 != old_sw_if_index1 &&
+		  PREDICT_FALSE (span_device_rx_span (new_sw_if_index1)))
+		span_mirror_rx_subif (vm, b1);
+	    }
+
 	  // Check if there is a stat to take (valid and non-main sw_if_index for pkt 0 or pkt 1)
 	  if (((new_sw_if_index0 != ~0)
 	       && (new_sw_if_index0 != old_sw_if_index0))
@@ -1698,7 +1716,11 @@ ethernet_input_inline (vlib_main_t * vm,
 	    error0 !=
 	    ETHERNET_ERROR_NONE ? old_sw_if_index0 : new_sw_if_index0;
 
-	  // Increment subinterface stats
+	  /* A vlan subinterface source is only known here */
+	  if (variant != ETHERNET_INPUT_VARIANT_ETHERNET_TYPE && error0 == ETHERNET_ERROR_NONE &&
+	      new_sw_if_index0 != old_sw_if_index0 &&
+	      PREDICT_FALSE (span_device_rx_span (new_sw_if_index0)))
+	    span_mirror_rx_subif (vm, b0);
 	  // Note that interface-level counters have already been incremented
 	  // prior to calling this function. Thus only subinterface counters
 	  // are incremented here.
@@ -1791,6 +1813,8 @@ VLIB_NODE_FN (ethernet_input_node) (vlib_main_t * vm,
   else
     ethernet_input_inline (vm, node, from, n_packets,
 			   ETHERNET_INPUT_VARIANT_ETHERNET);
+
+  span_mirror_rx_flush ();
   return n_packets;
 }
 
@@ -1803,6 +1827,7 @@ VLIB_NODE_FN (ethernet_input_type_node) (vlib_main_t * vm,
   ethernet_input_trace (vm, node, from_frame);
   ethernet_input_inline (vm, node, from, n_packets,
 			 ETHERNET_INPUT_VARIANT_ETHERNET_TYPE);
+  span_mirror_rx_flush ();
   return n_packets;
 }
 
@@ -1815,6 +1840,7 @@ VLIB_NODE_FN (ethernet_input_not_l2_node) (vlib_main_t * vm,
   ethernet_input_trace (vm, node, from_frame);
   ethernet_input_inline (vm, node, from, n_packets,
 			 ETHERNET_INPUT_VARIANT_NOT_L2);
+  span_mirror_rx_flush ();
   return n_packets;
 }
 

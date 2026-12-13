@@ -3,7 +3,7 @@
 import unittest
 
 from scapy.packet import Raw
-from scapy.layers.l2 import Ether, GRE
+from scapy.layers.l2 import Dot1Q, Ether, GRE
 from scapy.contrib.erspan import ERSPAN
 from scapy.layers.inet import IP, UDP
 from scapy.layers.vxlan import VXLAN
@@ -12,13 +12,14 @@ from scapy.contrib.mpls import MPLS
 from framework import VppTestCase
 from asfframework import VppTestRunner
 from vpp_sub_interface import L2_VTR_OP, VppDot1QSubint, VppDot1ADSubint
+from vpp_bond_interface import VppBondInterface
 from vpp_gre_interface import VppGreInterface
 from vpp_vxlan_tunnel import VppVxlanTunnel
 from vpp_ipip_tun_interface import VppIpIpTunInterface
 from vpp_mpls_tunnel_interface import VppMPLSTunnelInterface
 from vpp_ip_route import VppRoutePath, VppMplsLabel
 from collections import namedtuple
-from vpp_papi import VppEnum
+from vpp_papi import MACAddress, VppEnum
 from vpp_papi_exceptions import UnexpectedApiReturnValueError
 from config import config
 
@@ -38,8 +39,8 @@ class TestSpan(VppTestCase):
         super(TestSpan, cls).setUpClass()
         # Test variables
         cls.pkts_per_burst = 257  # Number of packets per burst
-        # create 3 pg interfaces
-        cls.create_pg_interfaces(range(3))
+        # create 4 pg interfaces, the fourth receives vlan mirrors
+        cls.create_pg_interfaces(range(4))
 
         cls.bd_id = 55
         cls.sub_if = VppDot1QSubint(cls, cls.pg0, 100)
@@ -195,6 +196,205 @@ class TestSpan(VppTestCase):
         self.assertCountEqual(
             [packet_key(pkt) for pkt in cap1], [packet_key(pkt) for pkt in cap2]
         )
+
+    def vlan_stream(self, vlan, src_mac, dst_mac, src_ip, dst_ip, n_pkts, sport):
+        """n_pkts frames tagged vlan, from src to dst"""
+        pkts = []
+        sizes = self.pg_if_packet_sizes
+        for i in range(n_pkts):
+            pkt = (
+                Ether(src=src_mac, dst=dst_mac)
+                / Dot1Q(vlan=vlan)
+                / IP(src=src_ip, dst=dst_ip)
+                / UDP(sport=sport + i, dport=1234)
+                / Raw("span vlan test")
+            )
+            self.extend_packet(pkt, sizes[i % len(sizes)])
+            pkts.append(pkt)
+        return pkts
+
+    def verify_vlan_mirror(self, mirrored, sent, vlan):
+        """Every sent frame is mirrored whole, its vlan tag included"""
+        by_sport = {p[UDP].sport: p for p in mirrored}
+        self.assertEqual(len(by_sport), len(sent))
+        for original in sent:
+            mirror = by_sport[original[UDP].sport]
+            self.assertEqual(len(bytes(mirror)), len(bytes(original)))
+            self.assertEqual(mirror[Ether].src, original[Ether].src)
+            self.assertEqual(mirror[Ether].dst, original[Ether].dst)
+            self.assertEqual(mirror[Dot1Q].vlan, vlan)
+            self.assertEqual(mirror[IP].src, original[IP].src)
+            self.assertEqual(mirror[IP].dst, original[IP].dst)
+
+    def test_device_span_routed_vlan_subif(self):
+        """Device rx span of a routed vlan subinterface mirrors tagged frames"""
+
+        n_pkts = 6
+        # add_sub_if () replaces pg0.sub_if: other tests stream through the
+        # subinterface setUpClass created
+        self.addCleanup(setattr, self.pg0, "sub_if", type(self).sub_if)
+        subif = VppDot1QSubint(self, self.pg0, 2103)
+        self.addCleanup(subif.remove_vpp_config)
+        subif.admin_up()
+        subif.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            subif.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        # A routed subinterface takes the mac address of its parent, the one
+        # the L3 my-mac filter compares against.
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            20000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        forwarded = self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.assertEqual(len(forwarded), n_pkts)
+        # Routing pops the tag, the mirror keeps it
+        self.assertNotIn(Dot1Q, forwarded[0])
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
+
+        # Disabling the span source stops the mirroring, the traffic flows on
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index, state=0
+        )
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            21000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        self.pg3.assert_nothing_captured()
+
+    def test_device_span_vlan_subif_sibling_isolated(self):
+        """A device rx span mirrors its own vlan subinterface only"""
+
+        n_pkts = 6
+        self.addCleanup(setattr, self.pg0, "sub_if", type(self).sub_if)
+        span_source = VppDot1QSubint(self, self.pg0, 2103)
+        self.addCleanup(span_source.remove_vpp_config)
+        span_source.admin_up()
+        span_source.config_ip4()
+
+        sibling = VppDot1QSubint(self, self.pg0, 2104)
+        self.addCleanup(sibling.remove_vpp_config)
+        sibling.admin_up()
+        sibling.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            span_source.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            span_source.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            span_source.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            22000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
+
+        pkts = self.vlan_stream(
+            2104,
+            self.pg0.remote_mac,
+            self.pg0.local_mac,
+            sibling.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            23000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.get_capture(n_pkts)
+        self.pg3.assert_nothing_captured()
+
+    def test_device_span_bond_vlan_subif(self):
+        """Device rx span of a routed vlan subinterface on a bond"""
+
+        n_pkts = 6
+        bond = VppBondInterface(
+            self,
+            mode=VppEnum.vl_api_bond_mode_t.BOND_API_MODE_XOR,
+            use_custom_mac=1,
+            mac_address=MACAddress("02:fe:38:30:59:3c").packed,
+        )
+        self.addCleanup(bond.remove_vpp_config)
+        bond.add_vpp_config()
+        bond.admin_up()
+        bond.add_member_vpp_bond_interface(sw_if_index=self.pg0.sw_if_index)
+
+        subif = VppDot1QSubint(self, bond, 2103)
+        self.addCleanup(subif.remove_vpp_config)
+        subif.admin_up()
+        subif.config_ip4()
+
+        self.vapi.sw_interface_span_enable_disable(
+            subif.sw_if_index, self.pg3.sw_if_index
+        )
+        self.addCleanup(
+            self.vapi.sw_interface_span_enable_disable,
+            subif.sw_if_index,
+            self.pg3.sw_if_index,
+            state=0,
+        )
+
+        pkts = self.vlan_stream(
+            2103,
+            self.pg0.remote_mac,
+            bond.local_mac,
+            subif.remote_ip4,
+            self.pg1.remote_ip4,
+            n_pkts,
+            24000,
+        )
+        self.pg0.add_stream(pkts)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        forwarded = self.pg1.get_capture(n_pkts)
+        mirrored = self.pg3.get_capture(n_pkts)
+        self.assertEqual(len(forwarded), n_pkts)
+        self.verify_vlan_mirror(mirrored, pkts, 2103)
 
     def test_device_span(self):
         """SPAN device rx mirror"""
