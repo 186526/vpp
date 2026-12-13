@@ -19,7 +19,14 @@ virtio_pre_input_inline (vlib_main_t *vm, vnet_virtio_vring_t *txq_vring,
     .buffering = txq_vring->buffering,
   };
 
-  virtio_txq_dispatch_inline (vm, &poll, txq, packet_buffering);
+  if (!txq->shared_queue)
+    {
+      if (packet_buffering)
+	virtio_vring_buffering_schedule_node_on_dispatcher (vm, txq, txq_vring->buffering);
+      return 0;
+    }
+
+  virtio_txq_poll_shared_queue (vm, &poll, txq, packet_buffering);
   return 0;
 }
 

@@ -1572,7 +1572,14 @@ class TestGSO(VppTestCase):
     "TAP backend needs /dev/net/tun and /dev/vhost-net",
 )
 class TestTapSharedQueueCoalesce(VppTestCase):
-    """TAP shared TX queue flush of coalesced tail"""
+    """TAP shared TX queue flush of coalesced tail
+
+    Covers the fixed tree end to end: the coalesced tail must leave the flow
+    table and reach the shared TAP TX queue without further TX traffic. The
+    pre-fix failure mode - the scheduled flag set by a poll that queued nothing
+    - is not observable from the CLI, so the discriminating assertions live in
+    the C dispatch tests driven by ``test gso-dispatch``.
+    """
 
     vpp_worker_count = 1
     bd_id = 790
@@ -1714,6 +1721,9 @@ class TestTapSharedQueueCoalesce(VppTestCase):
         )
 
 
+@unittest.skipIf(
+    "unittest" in config.excluded_plugins, "Exclude tests needing unittest plugin"
+)
 class TestGsoDispatch(VppTestCase):
     """Coalesce and buffering dispatch contract"""
 

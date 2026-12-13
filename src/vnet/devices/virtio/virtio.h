@@ -194,21 +194,6 @@ virtio_kick (vlib_main_t *vm, vnet_virtio_vring_t *vring, virtio_if_t *vif)
 			   vring->queue_notify_offset);
 }
 
-static_always_inline u8
-virtio_txq_is_scheduled (vnet_virtio_vring_t *vring)
-{
-  if (vring)
-    return (vring->flags & VRING_TX_SCHEDULED);
-  return 1;
-}
-
-static_always_inline void
-virtio_txq_set_scheduled (vnet_virtio_vring_t *vring)
-{
-  if (vring)
-    vring->flags |= VRING_TX_SCHEDULED;
-}
-
 static_always_inline void
 virtio_txq_clear_scheduled (vnet_virtio_vring_t *vring)
 {

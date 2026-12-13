@@ -4,8 +4,46 @@
  */
 
 #include <vlib/vlib.h>
+#include <vnet/gso/gro_func.h>
 #include <vnet/interface/tx_queue_funcs.h>
 #include <tap/internal.h>
+
+static_always_inline u8
+tap_txq_is_scheduled (tap_txq_t *txq)
+{
+  if (txq)
+    return (txq->tx_is_scheduled);
+  return 1;
+}
+
+static_always_inline void
+tap_txq_set_scheduled (tap_txq_t *txq)
+{
+  if (txq)
+    txq->tx_is_scheduled = 1;
+}
+
+static_always_inline uword
+tap_pre_input_inline (vlib_main_t *vm, tap_txq_t *txq_vring, vnet_hw_if_tx_queue_t *txq)
+{
+  if (!txq->shared_queue)
+    {
+      vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, txq_vring->flow_table);
+      return 0;
+    }
+
+  if (CLIB_SPINLOCK_TRYLOCK (txq_vring->lock))
+    {
+      if (tap_txq_is_scheduled (txq_vring))
+	goto unlock;
+      if (vnet_gro_flow_table_schedule_node_on_dispatcher (vm, txq, txq_vring->flow_table))
+	tap_txq_set_scheduled (txq_vring);
+    unlock:
+      CLIB_SPINLOCK_UNLOCK (txq_vring->lock);
+    }
+
+  return 0;
+}
 
 static uword
 tap_pre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
@@ -24,7 +62,7 @@ tap_pre_input (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 	      vnet_hw_if_tx_queue_t *txq =
 		vnet_hw_if_get_tx_queue (vnm, txq_vring->queue_index);
 	      if (clib_bitmap_get (txq->threads, vm->thread_index) == 1)
-		tap_txq_dispatch_inline (vm, txq_vring, txq);
+		tap_pre_input_inline (vm, txq_vring, txq);
 	    }
 	}
     }
