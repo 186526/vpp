@@ -77,7 +77,6 @@ typedef struct
     };
   };
 #define VRING_TX_OUT_OF_ORDER 1
-#define VRING_TX_SCHEDULED    2
   u16 flags;
   u8 buffer_pool_index;
   vnet_hw_if_rx_mode mode;
@@ -193,21 +192,6 @@ virtio_kick (vlib_main_t *vm, vnet_virtio_vring_t *vring, virtio_if_t *vif)
 {
   virtio_pci_notify_queue (vm, vif, vring->queue_id,
 			   vring->queue_notify_offset);
-}
-
-static_always_inline u8
-virtio_txq_is_scheduled (vnet_virtio_vring_t *vring)
-{
-  if (vring)
-    return (vring->flags & VRING_TX_SCHEDULED);
-  return 1;
-}
-
-static_always_inline void
-virtio_txq_set_scheduled (vnet_virtio_vring_t *vring)
-{
-  if (vring)
-    vring->flags |= VRING_TX_SCHEDULED;
 }
 
 static_always_inline void
