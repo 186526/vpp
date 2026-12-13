@@ -466,7 +466,10 @@ hash_eth_run_checks (vlib_main_t *vm, vnet_hash_fn_t fn, const char *hash_name)
 {
   static const u8 src6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
   static const u8 dst6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
-  u32 lengths[] = { 8, 24, 64, 132 };
+  static const u32 lengths[] = { 8, 24, 64, 132 };
+  /* Every tag stack the length loop compares against the reference. */
+  static const hash_eth_tagging_t taggings[] = { HASH_ETH_UNTAGGED, HASH_ETH_VLAN, HASH_ETH_QINQ };
+  static const char *tagging_names[] = { "untagged", "single VLAN", "QinQ" };
   hash_eth_flow_t base, variant, other;
   u32 failures = 0;
   u32 i;
@@ -497,18 +500,29 @@ hash_eth_run_checks (vlib_main_t *vm, vnet_hash_fn_t fn, const char *hash_name)
   variant.tagging = HASH_ETH_QINQ;
   hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "QinQ hop-by-hop IPv6");
 
-  /* The same flow with different payload lengths must hash the same, tagged or
-   * not: both functions cover the addresses, MACs and ports only, so the
-   * payload length cannot reach the result of either. */
+  /* The same flow with different payload lengths must hash like the untagged
+   * reference at payload 24, tagged or not: both functions cover the addresses,
+   * MACs and ports only, so the payload length cannot reach the result of
+   * either. Every variant is compared against that one reference rather than
+   * against the untagged frame of its own length, so each length is checked on
+   * its own; the untagged variant at 24 is the reference compared with itself,
+   * which cannot fail. */
   for (i = 0; i < ARRAY_LEN (lengths); i++)
     {
-      base.payload = lengths[i];
-      variant = base;
-      variant.tagging = HASH_ETH_VLAN;
-      hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name,
-			    "payload length, single VLAN");
-      variant.tagging = HASH_ETH_QINQ;
-      hash_eth_expect_same (vm, &failures, fn, &base, &variant, hash_name, "payload length, QinQ");
+      u32 j;
+
+      for (j = 0; j < ARRAY_LEN (taggings); j++)
+	{
+	  hash_eth_flow_t length_variant;
+	  char what[64];
+
+	  length_variant = base;
+	  length_variant.payload = lengths[i];
+	  length_variant.tagging = taggings[j];
+
+	  snprintf (what, sizeof (what), "payload length %u, %s", lengths[i], tagging_names[j]);
+	  hash_eth_expect_same (vm, &failures, fn, &base, &length_variant, hash_name, what);
+	}
     }
 
   /* Tagged IPv4 followed the located ethertype before the fix, because the
