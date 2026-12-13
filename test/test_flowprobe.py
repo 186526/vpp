@@ -761,6 +761,12 @@ class StatelessAfterStateful(MethodHolder):
         self.logger.info("FFP_TEST_START_STATELESS_AFTER_STATEFUL")
         self.pkts = []
 
+        # Capture the collector from the start.  The stateful report sends a
+        # template once it is added, and that template is read below and
+        # discarded, so the template verified after the switch belongs to the
+        # stateless report.
+        self.pg_enable_capture([self.collector])
+
         # Start in the stateful mode.  This allocates the hash table, the
         # flow pool and the per worker timer wheels, and leaves the single
         # stateless entry of each thread unallocated.
@@ -775,10 +781,18 @@ class StatelessAfterStateful(MethodHolder):
         )
         ipfix.add_vpp_config()
 
+        ipfix_decoder = IPFIXDecoder()
+        self.vapi.ipfix_flush()
+        stateful_template_id = ipfix.verify_templates(ipfix_decoder, count=1)[0]
+
         # The parameters may only change while no interface has the feature
         # enabled, so disabling the only one is the supported way into the
         # stateless mode.
         ipfix.disable_flowprobe_feature()
+
+        # Re-arming the capture empties the pcap, so only what the stateless
+        # report sends from here on is read.
+        self.pg_enable_capture([self.collector])
 
         # active_timer 0 is the stateless mode: no flow is kept between
         # packets, and every packet is exported on its own.
@@ -787,13 +801,17 @@ class StatelessAfterStateful(MethodHolder):
 
         ipfix.enable_flowprobe_feature()
 
-        ipfix_decoder = IPFIXDecoder()
         self.vapi.ipfix_flush()
         templates = ipfix.verify_templates(ipfix_decoder, count=1)
+        self.assertNotEqual(
+            templates[0],
+            stateful_template_id,
+            "the stateless report must send a template of its own",
+        )
 
         # The datapath dereferences the stateless entry of its thread for
-        # every packet.  That vector was never allocated in this process, so
-        # a missing initialisation faults here.
+        # every packet.  That vector is only allocated when the feature is
+        # enabled in the stateless mode; without it the first packet faults.
         self.send_packet_and_get_flow(ipfix_decoder, templates[0])
 
         # Switch back to the stateful mode.  It must reuse the tables that
